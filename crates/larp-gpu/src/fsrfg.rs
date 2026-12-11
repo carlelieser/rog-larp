@@ -314,7 +314,9 @@ impl Context {
             let mut handle: ffx::Context = std::ptr::null_mut();
             // SAFETY: a chain of descriptions that live until the call returns;
             // no allocation callbacks.
-            let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            let result = crate::vramtrace::traced(crate::vramtrace::Site::Ffx, || unsafe {
+                (api.create)(&mut handle, &mut desc.header, std::ptr::null())
+            });
             Ok((result, handle))
         };
         // AMD's runtime only: DittoSR's answers no version query.
