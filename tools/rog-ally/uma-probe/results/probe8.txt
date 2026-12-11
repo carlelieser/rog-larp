@@ -1,0 +1,11 @@
+device: UMA false, CacheCoherentUMA false
+    [start] vram_used 519 MB, gtt_used 156 MB, MemAvailable 7770 MB
+write-watched 512 MB: true
+    [written] vram_used 519 MB, gtt_used 174 MB, MemAvailable 6713 MB
+protect + discard 512 MB: discard result 0, 41.0 ms
+    [protected and discarded] vram_used 519 MB, gtt_used 174 MB, MemAvailable 7161 MB
+ReadProcessMemory of a protected page: Err(Error { code: HRESULT(0x8007012B), message: "Read/WriteProcessMemory partially completed." }) (0 bytes)
+8192 reads of protected pages: 8192 faults handled, 0 wrong, 9.1 us per fault
+    [after the faults] vram_used 519 MB, gtt_used 174 MB, MemAvailable 7120 MB
+write to a protected page: kept 66 (0x42), rest of page intact true
+GetWriteWatch afterwards: result 0, 131072 pages written

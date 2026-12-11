@@ -1,0 +1,30 @@
+device: UMA false, CacheCoherentUMA false
+    [start] vram_used 519 MB, gtt_used 158 MB, MemAvailable 7862 MB
+
+== UPLOAD
+  GPU reads CPU writes through the tiles: OK
+  CPU reads GPU writes: OK
+  CPU read of 64 MB: 0.1 GB/s (550 us for a 64 KiB page)
+  CPU write of 64 MB: 18.6 GB/s
+  GPU copy from it: 19.9 GB/s
+
+== CUSTOM write-back L0
+  GPU reads CPU writes through the tiles: OK
+  CPU reads GPU writes: OK
+  CPU read of 64 MB: 2.5 GB/s (26 us for a 64 KiB page)
+  CPU write of 64 MB: 12.0 GB/s
+  GPU copy from it: 20.9 GB/s
+
+== CUSTOM write-combine L0
+  GPU reads CPU writes through the tiles: OK
+  CPU reads GPU writes: OK
+  CPU read of 64 MB: 0.1 GB/s (546 us for a 64 KiB page)
+  CPU write of 64 MB: 18.8 GB/s
+  GPU copy from it: 11.9 GB/s
+
+== GPU_UPLOAD
+  GPU reads CPU writes through the tiles: OK
+  CPU reads GPU writes: OK
+  CPU read of 64 MB: 0.1 GB/s (554 us for a 64 KiB page)
+  CPU write of 64 MB: 18.2 GB/s
+  GPU copy from it: 20.4 GB/s

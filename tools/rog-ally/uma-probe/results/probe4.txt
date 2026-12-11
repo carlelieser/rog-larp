@@ -1,0 +1,10 @@
+device: UMA false, CacheCoherentUMA false
+    [start] vram_used 510 MB, gtt_used 167 MB, MemAvailable 7862 MB
+tiled resources tier D3D12_TILED_RESOURCES_TIER(4)
+reserved buffer, flags NONE: ok
+reserved buffer, flags ALLOW_CROSS_ADAPTER: ok
+reserved buffer, flags UAV: ok
+UpdateTileMappings onto imported heaps, then a submission: Ok("ok")
+GPU reads through the tiles: OK
+CPU write after mapping seen by the GPU: true
+tiles unmapped and heaps released: device ok

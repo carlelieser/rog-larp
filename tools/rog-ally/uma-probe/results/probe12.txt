@@ -1,0 +1,32 @@
+device: UMA false, CacheCoherentUMA false
+    [start] vram_used 77 MB, gtt_used 530 MB, MemAvailable 6989 MB
+== allocators kept forever (as now)
+  frame  50: non-local +51 MB
+  frame 100: non-local +66 MB
+  frame 150: non-local +72 MB
+  frame 200: non-local +74 MB
+  frame 250: non-local +73 MB
+  frame 300: non-local +74 MB
+  recording a frame (after frame 50): mean 5.63 ms, 99th 6.61, max 6.82
+  allocators replaced 0, 0.000 ms each to make
+  released: non-local +1 MB
+== allocators replaced every 60 resets
+  frame  50: non-local +51 MB
+  frame 100: non-local +66 MB
+  frame 150: non-local +72 MB
+  frame 200: non-local +29 MB
+  frame 250: non-local +61 MB
+  frame 300: non-local +70 MB
+  recording a frame (after frame 50): mean 5.63 ms, 99th 6.94, max 7.49
+  allocators replaced 3, 4.531 ms each to make
+  released: non-local +1 MB
+== allocators replaced every 20 resets
+  frame  50: non-local +51 MB
+  frame 100: non-local +44 MB
+  frame 150: non-local +35 MB
+  frame 200: non-local +24 MB
+  frame 250: non-local +44 MB
+  frame 300: non-local +47 MB
+  recording a frame (after frame 50): mean 5.64 ms, 99th 6.87, max 7.60
+  allocators replaced 12, 3.679 ms each to make
+  released: non-local +1 MB

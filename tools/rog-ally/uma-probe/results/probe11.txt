@@ -1,0 +1,17 @@
+device: UMA false, CacheCoherentUMA false
+    [start] vram_used 81 MB, gtt_used 523 MB, MemAvailable 7186 MB
+  start                                                local     0  non-local    17
+    [start] vram_used 81 MB, gtt_used 540 MB, MemAvailable 7169 MB
+  16 allocators made                                   local    16  non-local    18
+  4 allocators recorded 4 x 50k dispatches             local    16  non-local    69
+  8 allocators recorded 4 x 50k dispatches             local    16  non-local   120
+  12 allocators recorded 4 x 50k dispatches            local    16  non-local   171
+  16 allocators recorded 4 x 50k dispatches            local    16  non-local   222
+  all submitted and finished                           local    17  non-local   223
+    [submitted] vram_used 98 MB, gtt_used 745 MB, MemAvailable 6957 MB
+  lists released                                       local    17  non-local   223
+  allocators reset                                     local    17  non-local    84
+    [reset] vram_used 98 MB, gtt_used 606 MB, MemAvailable 6957 MB
+  reset, light use, reset again                        local    17  non-local    84
+  allocators released                                  local    17  non-local    19
+    [released] vram_used 98 MB, gtt_used 541 MB, MemAvailable 6957 MB

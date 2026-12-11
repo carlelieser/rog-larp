@@ -1,0 +1,36 @@
+device: UMA false, CacheCoherentUMA false
+    [start] vram_used 565 MB, gtt_used 180 MB, MemAvailable 7430 MB
+
+== 1. correctness (64 MB)
+OpenExistingHeapFromAddress(64 MB): ok in 1.537 ms
+  heap: size 64 MB, type D3D12_HEAP_TYPE(4), cpu page D3D12_CPU_PAGE_PROPERTY(3), pool D3D12_MEMORY_POOL(1), flags D3D12_HEAP_FLAGS(225)
+  placed buffer, flags NONE: FAILED Error { code: HRESULT(0x80070057), message: "Invalid parameter." }
+  placed buffer, flags ALLOW_CROSS_ADAPTER: ok
+  placed buffer, flags ALLOW_CROSS_ADAPTER|UAV: ok
+  placed buffer, flags UAV: FAILED Error { code: HRESULT(0x80070057), message: "Invalid parameter." }
+  GPU reads CPU-written memory: OK
+  GPU reads CPU writes made after the import: OK
+  CPU sees GPU writes in its own memory: OK
+
+== 2. GPU read speed (256 MB, best of 6)
+  imported (process memory)   shader read   48.3 GB/s (5.55 ms)   copy   23.2 GB/s (11.59 ms)
+  default heap                shader read   49.1 GB/s (5.47 ms)   copy   23.3 GB/s (11.50 ms)
+  upload heap                 shader read   49.1 GB/s (5.46 ms)   copy   23.3 GB/s (11.52 ms)
+
+== 3. limits
+  address 64 KiB into an allocation: FAILED Error { code: HRESULT(0x80070057), message: "Invalid parameter." }
+  address 4 KiB into an allocation: FAILED Error { code: HRESULT(0x80070057), message: "Invalid parameter." }
+  64 MB reserved, first 32 committed: FAILED Error { code: HRESULT(0x80070057), message: "Invalid parameter." }
+  64 MB reserved, 16..48 committed, import at 16: FAILED Error { code: HRESULT(0x80070057), message: "Invalid parameter." }
+  512 imports of 64 KiB: 0 failed, 36.2 us each; placed buffers 0.5 us each (512 made)
+  releasing them: 8.4 us each
+  2 GB import:
+    [before] vram_used 582 MB, gtt_used 198 MB, MemAvailable 7308 MB
+    [allocated and written] vram_used 582 MB, gtt_used 198 MB, MemAvailable 5648 MB
+    import ok in 307.5 ms
+    [imported] vram_used 586 MB, gtt_used 2246 MB, MemAvailable 5645 MB
+    [read by the GPU] vram_used 586 MB, gtt_used 2250 MB, MemAvailable 5647 MB
+    [heap released] vram_used 582 MB, gtt_used 202 MB, MemAvailable 5662 MB
+    [memory freed] vram_used 582 MB, gtt_used 202 MB, MemAvailable 7693 MB
+
+done

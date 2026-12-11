@@ -1,0 +1,26 @@
+device: UMA false, CacheCoherentUMA false
+    [start] vram_used 581 MB, gtt_used 176 MB, MemAvailable 7669 MB
+
+== P1. placeholders
+  placeholder reserve 64 MB: ok
+  split [16, 48) MB: Ok("ok")
+  replace with MEM_REPLACE_PLACEHOLDER|COMMIT|WRITE_WATCH: ok at +16 MB
+    import: ok, heap 32 MB
+    GPU reads it: OK
+    back to a placeholder: Ok("ok")
+  replace with MEM_REPLACE_PLACEHOLDER|COMMIT: ok at +16 MB
+    import: ok, heap 32 MB
+    GPU reads it: OK
+    back to a placeholder: Ok("ok")
+  coalesce the three placeholders: Ok("ok")
+  2000 block cycles (64 KiB..1 MB): 0 failed; per cycle: split 5.0 us, commit 3.8 us, import+place 93.8 us, release 7.1 us, back to placeholder+coalesce 25.1 us
+
+== plain
+  120 frames reading 64 MB: submit-to-done median 7.36 ms, worst 28.92 ms; GPU time median 5.90 ms; reads checked: OK
+
+== write-watched, reset each frame
+  GetWriteWatch: result 0, 16384 pages written since the last reset
+  120 frames reading 64 MB: submit-to-done median 19.97 ms, worst 26.92 ms; GPU time median 5.90 ms; reads checked: OK
+
+== VirtualProtect each frame
+  120 frames reading 64 MB: submit-to-done median 13.08 ms, worst 14.22 ms; GPU time median 5.89 ms; reads checked: OK

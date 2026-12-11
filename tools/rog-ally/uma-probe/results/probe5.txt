@@ -1,0 +1,9 @@
+device: UMA false, CacheCoherentUMA false
+    [start] vram_used 508 MB, gtt_used 164 MB, MemAvailable 7869 MB
+     0 live imports (+0 ms to make): a small submission, submit-to-done median 0.085 ms, worst 1.355 ms
+  1000 live imports (+32 ms to make): a small submission, submit-to-done median 1.422 ms, worst 3.750 ms
+  4000 live imports (+120 ms to make): a small submission, submit-to-done median 9.626 ms, worst 15.781 ms
+ 10000 live imports (+220 ms to make): a small submission, submit-to-done median 28.831 ms, worst 39.782 ms
+ 20000 live imports (+332 ms to make): a small submission, submit-to-done median 51.051 ms, worst 68.252 ms
+ 35000 live imports (+462 ms to make): a small submission, submit-to-done median 91.865 ms, worst 118.020 ms
+released all in 427 ms

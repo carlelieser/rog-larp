@@ -1,0 +1,40 @@
+device: UMA false, CacheCoherentUMA false
+    [start] vram_used 521 MB, gtt_used 156 MB, MemAvailable 7838 MB
+    [start] vram_used 521 MB, gtt_used 174 MB, MemAvailable 7822 MB
+view A mapped into a placeholder at the placeholder's address: true
+CPU: a write through A reads back through B: true
+    [section written] vram_used 521 MB, gtt_used 174 MB, MemAvailable 7768 MB
+import of view B: ok
+    [imported] vram_used 521 MB, gtt_used 238 MB, MemAvailable 7759 MB
+    GPU got [
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+], expected [
+    0x1f,
+    0x9e3779d0,
+    0x3c6ef381,
+    0xdaa66d32,
+]; zero words 16777216
+GPU reads through B what was written through A: 16777216 WRONG words
+    GPU got [
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+], expected [
+    0x4d,
+    0x9e3779d0,
+    0x3c6ef381,
+    0xdaa66d32,
+]; zero words 16777216
+GPU sees later writes through A: 16777216 WRONG words
+GPU write through B: A reads 0x4d, B reads 0x4d (0xabababab if seen)
+submission reading B, before: 0.63 ms
+after VirtualProtect round trip on A: 0.36 ms
+DiscardVirtualMemory on 16 MB of A: 0; next submission 0.49 ms
+  after the discard, A reads 0xd880001f, B reads 0xd880001f (kept: 0xd880001f)
+    [after discard] vram_used 522 MB, gtt_used 254 MB, MemAvailable 7750 MB
+view A unmapped back to a placeholder: Ok("ok"); next submission 0.34 ms
+    [all released] vram_used 522 MB, gtt_used 190 MB, MemAvailable 7797 MB

@@ -1,0 +1,33 @@
+device: UMA false, CacheCoherentUMA false
+    [start] vram_used 454 MB, gtt_used 165 MB, MemAvailable 7622 MB
+  start                                        local     0/6186  non-local    17/3110 
+    [start] vram_used 454 MB, gtt_used 183 MB, MemAvailable 7646 MB
+  1024 MB of 128 MB DEFAULT heaps              local  1024/6526  non-local    18/2769 
+    [1024 MB of 128 MB DEFAULT heaps] vram_used 1478 MB, gtt_used 183 MB, MemAvailable 7645 MB
+  2048 MB of 128 MB DEFAULT heaps              local  2048/6609  non-local    18/2686 
+    [2048 MB of 128 MB DEFAULT heaps] vram_used 2502 MB, gtt_used 183 MB, MemAvailable 7645 MB
+  3072 MB of 128 MB DEFAULT heaps              local  3072/6609  non-local    18/2686 
+    [3072 MB of 128 MB DEFAULT heaps] vram_used 3526 MB, gtt_used 183 MB, MemAvailable 7644 MB
+  4096 MB of 128 MB DEFAULT heaps              local  4096/6609  non-local    18/2693 
+    [4096 MB of 128 MB DEFAULT heaps] vram_used 4064 MB, gtt_used 662 MB, MemAvailable 7151 MB
+  filled: 4224 MB in 128 MB heaps              local  4224/6609  non-local    18/2693 
+    [filled: 4224 MB in 128 MB heaps] vram_used 4064 MB, gtt_used 790 MB, MemAvailable 7023 MB
+  4000 made, 1500 live short + 87 kept (396 MB live) local  4624/6609  non-local    18/2693 
+    [4000 made, 1500 live short + 87 kept (396 MB live)] vram_used 4076 MB, gtt_used 1178 MB, MemAvailable 6631 MB
+  8000 made, 1500 live short + 197 kept (424 MB live) local  4656/6609  non-local    18/2693 
+    [8000 made, 1500 live short + 197 kept (424 MB live)] vram_used 4075 MB, gtt_used 1211 MB, MemAvailable 6599 MB
+  12000 made, 1500 live short + 281 kept (445 MB live) local  4672/6609  non-local    19/2693 
+    [12000 made, 1500 live short + 281 kept (445 MB live)] vram_used 4075 MB, gtt_used 1227 MB, MemAvailable 6582 MB
+  16000 made, 1500 live short + 367 kept (466 MB live) local  4704/6609  non-local    19/2693 
+    [16000 made, 1500 live short + 367 kept (466 MB live)] vram_used 4075 MB, gtt_used 1259 MB, MemAvailable 6550 MB
+  20000 made, 1500 live short + 481 kept (495 MB live) local  4720/6609  non-local    19/2692 
+    [20000 made, 1500 live short + 481 kept (495 MB live)] vram_used 4076 MB, gtt_used 1275 MB, MemAvailable 6533 MB
+  24000 made, 1500 live short + 579 kept (519 MB live) local  4752/6609  non-local    19/2693 
+    [24000 made, 1500 live short + 579 kept (519 MB live)] vram_used 4075 MB, gtt_used 1307 MB, MemAvailable 6496 MB
+  heap creations refused: 0
+  short-lived freed, 579 kept (144 MB)         local  4752/6609  non-local    19/2693 
+    [short-lived freed, 579 kept (144 MB)] vram_used 4075 MB, gtt_used 1307 MB, MemAvailable 6495 MB
+  all small freed                              local  4224/6609  non-local    19/2405 
+    [all small freed] vram_used 4059 MB, gtt_used 811 MB, MemAvailable 6938 MB
+  all freed                                    local     0/3630  non-local    19/1833 
+    [all freed] vram_used 3659 MB, gtt_used 811 MB, MemAvailable 6938 MB
