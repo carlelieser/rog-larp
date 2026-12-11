@@ -138,7 +138,8 @@ if [[ -n "${UMU_HOLD:-}" ]]; then
 fi
 exit "${UMU_RC:-0}"
 EOF
-chmod +x "$BIN"/*
+# Only the stubs written here: the links point at the system's own tools.
+find "$BIN" -maxdepth 1 -type f -exec chmod +x {} +
 
 # --- a launcher checkout the scripts can run in ------------------------------
 

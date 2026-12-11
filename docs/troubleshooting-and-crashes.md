@@ -10,11 +10,12 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 |---|---|---|---|
 | **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower Texture Detail in `F10`, delete `Larp\cache`; leave `stream_budget` at default or 2500 on 8–12 GB cards (not lower, see `+0x2279daa` in section 3). |
 | **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from `play.log` when reporting the hang. |
-| **`-1073741819`** | `0xC0000005` | Access violation | If `crashes.log` names `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B for the AMD build. |
+| **`-1073741819`** | `0xC0000005` | Access violation | Check the unhandled exception in `crashes.log`. For `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B. For `larp-image-…dll+0x56edab` reading `0xe` on Windows, see section 2F. |
 | **`-1073740791`** | `0xC0000409` | Abort | Check the last diagnostic in `play.log` or `crashes.log` first. If it says `(WaterTarget): no host copy of the texture; stopping`, follow section 2C. |
 | **`-1073741515`** | `0xC0000135` | Windows could not find a DLL that `larp.exe` needs to start | Install the [Microsoft Visual C++ 2015-2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe), then start Larp again. Restart Windows only if the installer asks. Don't download single DLL files from other sites. If it still happens, start `series-s.cmd` or `series-x.cmd` from a complete FULL package instead of a third-party launcher, and say in your report whether that works. |
 | **`78`** | `0x4E` | larp's own stop: the GPU lacks a capability larp needs (`host device: unsupported GPU` in `play.log`). Either it does not support `SV_Barycentrics` or mesh shaders (SM 6.6), or it has no DirectX ray tracing | Not supported (see the GTX 10-Series entry in section 4). If the log line names `SV_Barycentrics` or mesh shaders, nothing bypasses it: there is no fallback. Only for the ray tracing stop does `LARP_ALLOW_NO_RT=1` run anyway; expect a crash in 3D scenes. Under Wine/Proton these answers come from vkd3d-proton: keep it and the Vulkan driver current, and check `VKD3D_CONFIG` for `nodxr`. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
+| **`-805306369`** | `0xCFFFFFFF` | Windows ended `larp.exe` after it stopped responding ("larp.exe is not responding" closed, by you or by Windows): a **hang**, not a crash, so there is no crash address | Before closing the window, wait about 30 s: if the title's own watchdog ends it first, the exit is `0x80000003` at `+0x2215c35`/`+0x23cf683` (section 3), and with `set LARP_STACKS_AT_KILL=1` `play.log` shows what every thread was stuck on. Report with `larp zip-logs`, the last lines of `play.log`, what you were doing, and whether sound kept playing. |
 
 ---
 
@@ -29,7 +30,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
     *(Use `--mb 1024` on 8 GB cards.)* Verify it applied by running `& "C:\path\to\Larp\bin\larp.exe" nv-profile`.
   - Make sure **Resizable BAR** is enabled in BIOS and Windows **Hardware-Accelerated GPU Scheduling (HAGS)** is on.
 - **NVIDIA, removal minutes into play with the shader heap already set:** the log line `no breadcrumbs (... 0x887A0004)` in older builds is *not* the reason (it only means device-removed data was off); the reason is the `0x887A0005` after it. To find which part of the layer goes with the removal, run one change at a time from a `cmd` window in the `Larp` folder, each until it crashes or clearly outlasts the usual time:
-  1. `set LARP_D3D12_DRED=1` — no change in behaviour; the log then names the command and faulting address. Attach that `play.log` to the issue. If it says no list was in flight and no page fault, the device was removed outside larp's command lists: check the shader heap above first.
+  1. Enable `LARP_D3D12_DRED=1` and confirm that `play.log` says `device-removed data on`. Attach that log, including the submission count, breadcrumbs and any fault address. If the breadcrumbs are `[]` and no address is reported, the cause is still unknown. On NVIDIA, include the shader heap size reported at startup.
   2. `set LARP_BYTE_VIEWS=0` — buffer views by element instead of the 1.620 byte-offset views.
   3. `set LARP_SHADER_REPLACE=0` — no replacement shaders (first start rebuilds the affected pipelines).
   Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
@@ -38,6 +39,10 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   A separate Intel Xe2 shader-correctness change is proposed in [#4533](https://github.com/larpcity/larp/pull/4533): a TGSM-only LDS fence, safer constant-selector permutation lowering, and an Intel-specific shader-cache key. It does not claim to fix the RT-off placed-buffer lifetime fault described here.
   A community B580 v4.1 build reduced the frequency of failures, but its B570 bisect reproduced page faults within roughly 1.5–3 minutes when individual command-memory, list-cut, per-list-allocation, or mesh-rest guards were disabled; a run with the guards enabled still faulted. These are mitigations, not a confirmed root fix, and those switches are specific to that community build.
   Set `LARP_D3D12_DRED=1`, test RT on and off separately, and attach `zip-logs` with the GPU, driver, build, and RT state. Intel's DRED runtime may return `PageFaultVA` without its top 16 bits; current LARP logs show the raw address and its sign-extended `(read as ...)` form.
+- **Intel Arc frame generation & OptiScaler / XeFG ([#5521](https://github.com/larpcity/larp/issues/5521)):**
+  - Larp's DLSS Super Resolution and DLSS Frame Generation paths require NVIDIA NGX (`_nvngx.dll` / `nvngx.dll`), which is not available on Intel Arc. Because no DLSS-G inputs are produced on Arc, OptiScaler's DLSS-G → XeFG route generates no frames (`DLSS not there: no NGX core` in `play.log`).
+  - Use the built-in **FSR** or **MVFG** frame generators (`frame_generator = fsr` or `mvfg`) with `upscaler = fsr` instead.
+  - On Arc B580, scenes are typically draw-call bound rather than fill-rate bound, and overly aggressive LOD reductions (e.g. `object_detail_distance 0.5` + `small_cull_threshold 2` + `grass_lod 0.25`) have been observed to worsen frame pacing and trigger `igfxnd` driver resets.
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Larp\cache` after updating drivers or `larp.exe`.
@@ -46,6 +51,8 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **Which D3D12 runtime runs:** larp.exe asks Windows for the Agility SDK runtime in `bin\D3D12\` (1.620). If that `D3D12Core.dll` is missing, or is another version, larp uses Windows' own runtime or the file's version, and says so in the log (`D3D12 runtime: asking Windows for SDK version ...`). To bisect a device removal, `set LARP_AGILITY=0` runs on Windows' own D3D12 runtime instead (it also turns byte-offset buffer views off).
 
 ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT
+These steps apply when the unhandled exception in `crashes.log` names `amdxc64.dll` during compilation. For a title-image read at `+0x56edab`, see section 2F.
+
 - **Cause:** AMD's `amdxc64.dll` shader compiler had two null-pointer crashes on RDNA 3/4 drivers:
   1. When a buffer's `getDimensions` size query shared a uniform heap handle with the buffer's loads.
   2. When compiling pixel shader `cad3ecfdcdcf2a7d` (breakable-glass alpha prepass).
@@ -72,7 +79,15 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 ### E. Command Prompt Opens and Closes Immediately
 - **Cause:** Either `configure.cmd` was never run (`no game-dir.txt`), `game-dir.txt` points to the wrong folder (no `game_scarlett_master.exe`), `options.ini` has an invalid value (`frame_rate` only accepts `30`, `40`, or `60`), or you double-clicked `larp.exe` directly.
 - **Fix:** Run `configure.cmd` first, check `Larp\options.ini`, and run `series-s.cmd` from an open Command Prompt window to read any error message printed.
+- If the [v1.2.4 Windows NVIDIA FULL launcher](https://github.com/larpcity/larp/releases/tag/v1.2.4) stops with `options.ini: not an option`, check the key against the original `options.ini` from the same ZIP. For `wave_lanes = 32` or `wave_lanes = default`, put `;` at the start of that line in `Larp\options.ini`, save, and rerun the same Series S or Series X launcher.
+- The [v1.3.0 Windows NVIDIA and AMD FULL launchers](https://github.com/larpcity/larp/releases/tag/v1.3.0) warn `skipped, not an option of this version` and continue past an unknown key. If the window still closes, look for the next error in the open Command Prompt. An invalid value for a supported key such as `frame_rate` can still stop the launcher.
 - **If the error says `options.ini: not an option: game_dir =`:** remove the `game_dir` line from `options.ini`. The launcher does not accept the game path as an `options.ini` setting; select the folder with `configure.cmd` (which writes `game-dir.txt`). When launching `larp.exe` directly, the equivalent runtime setting is the `LARP_GAME_DIR` environment variable.
+
+### F. Title-image read at `+0x56edab` on Windows
+
+Look for an unhandled exception at `larp-image-b99f876b74d4a77f.dll+0x56edab` reading `0xe`. Windows logs from the RX 6600, RX 9070 XT and GeForce RTX 3060 12 GB share the next two title frames, `+0x258e252` and `+0x1def3d3`. On the RX 9070 XT and RTX 3060, the startup pipeline queue had already drained. [RX 6600 report](https://github.com/larpcity/larp/issues/1618) · [RX 9070 XT logs](https://github.com/larpcity/larp/issues/2559#issuecomment-7488571634) · [RTX 3060 log](https://github.com/larpcity/larp/issues/4606)
+
+On `v1.2.3-amd.2`, the startup message ending in `(LARP_COMPILER_GUARD=0: not)` means the guard setting is on. It handles near-null access violations in `amdxc64.dll` while a pipeline worker is compiling. For a matching title-image read, attach the output of `bin\larp.exe zip-logs` to [tracking issue #2801](https://github.com/larpcity/larp/issues/2801) with the build commit and the point at which the crash occurred. The cause is still under investigation.
 
 ---
 
@@ -99,12 +114,16 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Fix:**
   1. Update to a recent build that supports `2560x1440` / `1440p`, `1920x1080` / `1080p`, `1664x936` / `936p`, and `1280x720` / `720p` on Series X, or delete `resolution = ...` from `Larp\data\7952987A\settings.ini` to reset to console default.
   2. You can also keep output resolution higher and lower **`Upscaler Scale`** in the `F10` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
-  3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)).
+  3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)). Use one or the other, not both: with one of these resolutions larp patches the game's display mode itself, and it exits with `unexpected SDR mode` if another mod such as VI-Ultrawide has already changed it.
 
 ### `+0x2473e88` — Crashes Seconds After the First Frame, at a High Render Size
 - **Registers:** `rcx = 0x80000000`, `rax` above it (for example `0x975d0000`)
 - **Exact Cause:** The title's render-target alias pool is full: the render targets it needs at one step (`rax`) are more than the pool larp gives it (`rcx`, 2 GiB in v1.3.0 and v1.3.1-rc.2). Seen on Series X at `3840x2160` with `upscaler_mode = native` and every `[untested]` quality option at `ultra`.
 - **Fix:** Fixed on the v1.3.1 release lines from v1.3.1-rc.3 (v1.3.1-linux-rc.3 on Linux): the pool is now as large as the title can count (4 GiB less 64 KiB; addresses only, no memory). On an older build, lower the render size (`upscaler_mode = quality` or `balanced`) or set the `[untested]` quality options in `settings.ini` back to `default`.
+
+### Green/Red Fringes Along Water Edges or Colored Blocks in Focus (≤10 GB Cards)
+- **Cause:** On cards whose DXGI local budget is under 10 GiB, larp automatically enables shared memory for the render-target alias pool (`LARP_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM. Discarded render targets read without a fresh write can sample leftover data from other pool members, causing green/red fringes along water/object edges ([#5320](https://github.com/larpcity/larp/issues/5320)) or green/yellow blocks in Focus on Series S ([#4307](https://github.com/larpcity/larp/pull/4307)).
+- **Workaround:** Set `LARP_ALIAS_SHARE=0` (in `launch.ps1` / `user.env` or your shell) to give each alias-pool target its own backing memory.
 
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
@@ -169,6 +188,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - **NVIDIA GPUs with 12 GB VRAM running Series X:** if card memory is exhausted while entering the world, try `LARP_WINE_NO_SPARSE=0` for one run (export it in the shell before starting `linux/run.sh`). This restores reserved/tiled buffers; one RTX 5070 12 GB A/B report measured about 0.2–0.6 GiB less whole-card use ([#897](https://github.com/larpcity/larp/issues/897)). Treat this as a per-system workaround, not a new default: `LARP_WINE_NO_SPARSE=1` remains the NVIDIA Wine default to avoid a known Proton/vkd3d-proton GPU-VA mapping failure (`intermapRegisterDmaMapping`). If that failure appears, switch back to `1`.
   - **AMD RDNA 2 / RADV warm-cache corruption (`#732`):** set `LARP_PIPELINE_BLOBS=0` in `linux.env` (skips disk blob deserialization while keeping `created-pipelines.bin` and Mesa's cache).
   - **AMD RADV copy queue (opt-in, `#498`):** set `LARP_RADV_TRANSFER_QUEUE=1` (or `RADV_EXPERIMENTAL=transfer_queue`) on Mesa RADV — reported ~2x frame-time improvement on RX 7900 XTX.
+  - **AMD RADV compute ring timeout (`ring comp_1.1.0 timeout` after 10–90 min, `#4402`):** `journalctl -k` shows `amdgpu: ring comp_1.1.0 timeout` followed by a `vkd3d_queue` crash, traced to vkd3d-proton's zero-fill allocation clears. As a per-system diagnostic/workaround, export `VKD3D_CONFIG=memory_allocator_skip_clear` (combine with existing flags via comma if `VKD3D_CONFIG` is already set). In controlled A/B runs on an RX 7800 XT (Mesa 26.3.1, vkd3d-proton 3.2), this eliminated compute-ring hangs across 200+ minutes of play. Treat as an opt-in workaround, not a default.
   - **AMD RDNA 4 (RX 9060 / 9070) on RADV, device removed after a few minutes of play with ray tracing on (`#1761`):** `journalctl -k` shows an `amdgpu` GPUVM read fault from the `TCP` client (often at address `0x0`) and/or `ring gfx_0.0.0 timeout`, then larp reports `0x887A0005`. On Mesa 26.2.x, export `RADV_DEBUG=bvh4` before starting `linux/run.sh`: RADV then builds ray-tracing acceleration structures in the RDNA 3 BVH4 layout instead of the RDNA 4 BVH8 one. On five RX 9070 XT systems this ran from 15 minutes to almost 2 hours per session without a fault (over 3 hours in total on one of them), against a fault within 3 to 30 minutes without it, at about the same frame rate. Mesa 26.3 has RDNA 4 BVH fixes that 26.2.x lacks: on one RX 9070 XT, Mesa 26.3.1 ran an hour without a fault and without the variable. Treat `bvh4` as a per-system workaround, not a default.
   - `Unable to read VR Path Registry ... openvrpaths.vrpath` (`#472`) is harmless on non-VR setups — do not install SteamVR; inspect earlier `play.log` lines for the actual error.
 - **AMD Radeon `0x887A0006` / `0x887A0005` (`-2005270523`) at World Entry:**
