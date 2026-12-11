@@ -223,6 +223,48 @@ fn title_used() -> Option<usize> {
     Some(used)
 }
 
+/// With each report of the runtime's (`larp_gpu::on_every_report`), at
+/// most once a minute and only while the title's memory is tracked
+/// (`LARP_TITLE_MEMORY=title`): the title's own memory ([`title_used`]) by
+/// kind, beside what the process has committed. The rest of the process's
+/// figure is the layer's, the runtime's and the driver's: on a machine
+/// whose card shares the PC's memory, that split says which side to cut.
+pub(crate) fn memory_line() {
+    use std::time::{Duration, Instant};
+    if !tracking() {
+        return;
+    }
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let Some(used) = title_used() else { return };
+    let heap = HEAP_BYTES.load(Ordering::Relaxed);
+    let physical = PHYSICAL_BYTES.load(Ordering::Relaxed);
+    let reserved = used.saturating_sub(heap + physical);
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    let process = counters.PagefileUsage;
+    tracing::info!(
+        title_mb = used >> 20,
+        reservations_mb = reserved >> 20,
+        heap_mb = heap >> 20,
+        physical_mb = physical >> 20,
+        process_mb = process >> 20,
+        not_title_mb = process.saturating_sub(reserved + heap) >> 20,
+        resident_mb = counters.WorkingSetSize >> 20,
+        "title memory: the title's own beside the process's committed"
+    );
+}
+
 /// `LARP_TITLE_MEMORY=title`: tell the title its own memory as what it uses
 /// ([`title_used`]). Otherwise (`process`, the default) all the process has
 /// committed, as before.

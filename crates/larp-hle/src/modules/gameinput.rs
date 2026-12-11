@@ -1006,7 +1006,10 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
-        larp_gpu::on_every_report(stats::report);
+        larp_gpu::on_every_report(|| {
+            stats::report();
+            super::xmem::memory_line();
+        });
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
         std::thread::spawn(move || {
