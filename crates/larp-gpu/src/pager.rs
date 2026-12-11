@@ -367,7 +367,13 @@ fn set_budget(budget: u64) {
 /// costs neither, so the carve-out needs no figure of its own. The budget
 /// rises by [`ADAPT_STEP`] where the title asked for more than it had
 /// (hand-outs refused since the last look) and the headroom holds more than
-/// [`RAISE_ROOM`]; falls by a step where the headroom is gone; never under
+/// [`RAISE_ROOM`]; falls by a step where the headroom is gone, but never
+/// under what the pool holds now: a budget under the pool's use frees
+/// nothing (the title keeps what it was handed) and only refuses what it
+/// asks next. On the Ally the available memory once fell under its reserve
+/// for something else's sake; the budget fell 2912 to 2400 MB, the pool
+/// gave back 280 MB, the available memory stayed where it was and the
+/// title was refused 35 million hand-outs a minute. Never under
 /// [`AUTO_FLOOR`] (the least the title was seen to live with) nor over the
 /// title's own. A budget asked for at launch stays as asked.
 struct Adapt {
@@ -393,11 +399,14 @@ const RAM_RESERVE: u64 = 1536 << 20;
 const GTT_RESERVE: u64 = 768 << 20;
 
 /// The step of the adaptive budget: the new budget for `budget` given the
-/// headroom (negative: past the reserves) and whether the title asked for
-/// more than it had since the last look, between `floor` and `ceiling`.
-fn adapt_step(budget: u64, headroom: i64, wanted: bool, floor: u64, ceiling: u64) -> u64 {
+/// pool's use `used`, the headroom (negative: past the reserves) and
+/// whether the title asked for more than it had since the last look,
+/// between `floor` and `ceiling`. It falls no lower than `used` (rounded up
+/// to 64 KiB), so it stops the pool's growth and never refuses what the
+/// pool already holds.
+fn adapt_step(budget: u64, used: u64, headroom: i64, wanted: bool, floor: u64, ceiling: u64) -> u64 {
     let to = if headroom < 0 {
-        budget.saturating_sub(ADAPT_STEP)
+        budget.saturating_sub(ADAPT_STEP).max((used + 0xFFFF) & !0xFFFF).min(budget)
     } else if wanted && headroom > RAISE_ROOM as i64 {
         budget + ADAPT_STEP
     } else {
@@ -512,7 +521,7 @@ pub(crate) fn adapt_tick() {
     let Some((available, gtt_used, gtt_total)) = linux_memory() else { return };
     let headroom = (available as i64 - RAM_RESERVE as i64).min(gtt_total as i64 - gtt_used as i64 - GTT_RESERVE as i64);
     let (used, budget) = title_use();
-    let to = adapt_step(budget, headroom, wanted, AUTO_FLOOR, OWN[0].load(Relaxed));
+    let to = adapt_step(budget, used, headroom, wanted, AUTO_FLOOR, OWN[0].load(Relaxed));
     if to != budget {
         set_budget(to);
         BUDGET_FROM.store(BUDGET_ADAPTIVE, Relaxed);
@@ -1566,19 +1575,31 @@ mod tests {
         const MIB: u64 = 1 << 20;
         let (floor, ceiling) = (AUTO_FLOOR, 3977 * MIB & !0xFFFF);
         let room = RAISE_ROOM as i64 + 1;
+        let none = 0;
         // Wanted, with room: one step up.
-        assert_eq!(adapt_step(floor, room, true, floor, ceiling), floor + ADAPT_STEP);
+        assert_eq!(adapt_step(floor, none, room, true, floor, ceiling), floor + ADAPT_STEP);
         // Not wanted, or too little room: held.
-        assert_eq!(adapt_step(floor, room, false, floor, ceiling), floor);
-        assert_eq!(adapt_step(floor + ADAPT_STEP, RAISE_ROOM as i64, true, floor, ceiling), floor + ADAPT_STEP);
-        assert_eq!(adapt_step(floor + ADAPT_STEP, 0, true, floor, ceiling), floor + ADAPT_STEP);
+        assert_eq!(adapt_step(floor, none, room, false, floor, ceiling), floor);
+        assert_eq!(adapt_step(floor + ADAPT_STEP, none, RAISE_ROOM as i64, true, floor, ceiling), floor + ADAPT_STEP);
+        assert_eq!(adapt_step(floor + ADAPT_STEP, none, 0, true, floor, ceiling), floor + ADAPT_STEP);
         // Past the reserves: one step down, never under the floor.
-        assert_eq!(adapt_step(floor + 3 * ADAPT_STEP, -1, true, floor, ceiling), floor + 2 * ADAPT_STEP);
-        assert_eq!(adapt_step(floor, -(1 << 30), true, floor, ceiling), floor);
+        assert_eq!(adapt_step(floor + 3 * ADAPT_STEP, none, -1, true, floor, ceiling), floor + 2 * ADAPT_STEP);
+        assert_eq!(adapt_step(floor, none, -(1 << 30), true, floor, ceiling), floor);
+        // Past the reserves, never under the pool's use: the Ally's 18:43
+        // (2912 MB budget, 2674 MB in use) falls to the use and holds there.
+        let (budget, used) = (2912 * MIB, 2674 * MIB);
+        let mut b = budget;
+        for _ in 0..20 {
+            b = adapt_step(b, used, -35 * MIB as i64, true, floor, ceiling);
+        }
+        assert_eq!(b, used);
+        // A use not on 64 KiB rounds up; a use over the budget leaves it.
+        assert_eq!(adapt_step(used + ADAPT_STEP / 2, used + 1, -1, true, floor, ceiling), used + 0x10000);
+        assert_eq!(adapt_step(budget, budget + MIB, -1, true, floor, ceiling), budget);
         // Never over the title's own.
-        assert_eq!(adapt_step(ceiling - MIB, room, true, floor, ceiling), ceiling);
+        assert_eq!(adapt_step(ceiling - MIB, none, room, true, floor, ceiling), ceiling);
         // A title's own under the floor leaves the floor.
-        assert_eq!(adapt_step(floor, room, true, floor, floor - ADAPT_STEP), floor);
+        assert_eq!(adapt_step(floor, none, room, true, floor, floor - ADAPT_STEP), floor);
         assert_eq!(ADAPT_STEP & 0xFFFF, 0);
     }
 
