@@ -23,6 +23,30 @@
 //! mark. The lists the card may still run hold their
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
+//!
+//! **Refreshed, on a card that shares the PC's memory.** An allocator's
+//! memory is the command buffers of the lists recorded from it, and under
+//! vkd3d-proton (RADV) a reset keeps a part of each: about a third, and the
+//! command buffers are reused for later lists, each keeping the largest
+//! stream it has held. A list heavy one frame lands on another command
+//! buffer the next, so what an allocator kept by its resets only rises, to
+//! a plateau of every command buffer's largest. On the ROG Ally that memory
+//! is the PC's (the card's shared segment, GTT): in a 25-minute session the
+//! shared segment rose 490 MB over the layer's pools, in steps at heavy
+//! scenes, with no allocator made. Measured there (vkd3d-proton 3.2, RADV):
+//! 64 lists of 50,000 dispatches took 205 MB of shared memory, a reset kept
+//! 66 MB, only the allocators' release gave it back; an allocator reused 300
+//! frames with two heavy lists of 24 at random places rose from 51 to 74 MB
+//! and stayed, replaced after 20 resets it stayed at 24-51 MB, recording no
+//! slower (5.63 against 5.64 ms a frame).
+//!
+//! So where the host device shares the PC's memory (`LARP_ALLOCATOR_REFRESH`
+//! overrides), an allocator reset [`REFRESH_AFTER`] times is replaced at its
+//! next reset by a new one, and one left in its thread's pool for
+//! [`IDLE_FRAMES`] frames is let go. Making an allocator takes about 4 ms
+//! there, and its release gives its memory back: both are done by a
+//! thread of their own ([`spares`]), which keeps a few new allocators ready;
+//! a replacement with none ready waits for the next reset.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -70,6 +94,25 @@ impl<T> Home<T> {
     }
 }
 
+impl Home<Arc<Pooled>> {
+    /// The allocator at the bottom of the pool of `kind` (the least lately
+    /// used: the pool is taken from the top) goes, if no list was opened on
+    /// it for [`IDLE_FRAMES`] frames: released on the spares' thread.
+    fn let_go_idle(&self, kind: usize, frame: u64, free_count: &AtomicUsize) {
+        let gone = {
+            let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+            let idle = by_kind[kind].first().is_some_and(|p| lock(p).frame + IDLE_FRAMES < frame);
+            if !idle {
+                return;
+            }
+            free_count.fetch_sub(1, Relaxed);
+            by_kind[kind].remove(0)
+        };
+        IDLE_GONE.fetch_add(1, Relaxed);
+        spares::retire(gone);
+    }
+}
+
 /// Reset allocators currently held across all threads' [`Home`] pools.
 static FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -79,6 +122,8 @@ struct Pooled {
     kind: usize,
     home: Weak<Home<Arc<Pooled>>>,
     state: Mutex<State>,
+    /// Its resets since it was made ([`REFRESH_AFTER`]).
+    resets: AtomicU64,
 }
 
 // SAFETY: D3D12 allocators may be used from any thread; every use of this
@@ -157,7 +202,164 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
+    let resets = pooled.resets.fetch_add(1, Relaxed) + 1;
+    if resets >= REFRESH_AFTER
+        && refresh()
+        && let Some(allocator) = spares::take(kind)
+    {
+        // Its memory kept by the resets goes with it, on the spares' thread.
+        let new = Arc::new(Pooled {
+            allocator,
+            kind,
+            home: pooled.home.clone(),
+            // Unused so far, as of now (not let go idle at once).
+            state: Mutex::new(State { frame: crate::queue::presented(), ..State::default() }),
+            resets: AtomicU64::new(0),
+        });
+        COUNTS[ALIVE].fetch_add(1, Relaxed);
+        REFRESHED.fetch_add(1, Relaxed);
+        spares::retire(pooled);
+        home.push(kind, new, &FREE_COUNT);
+        return;
+    }
     home.push(kind, pooled, &FREE_COUNT);
+}
+
+/// Resets after which an allocator is replaced ([module comment](self)).
+const REFRESH_AFTER: u64 = 20;
+/// Frames an allocator may lie unused in its thread's pool before it is let go.
+const IDLE_FRAMES: u64 = 600;
+
+/// Allocators replaced, and let go idle, since the start.
+static REFRESHED: AtomicU64 = AtomicU64::new(0);
+static IDLE_GONE: AtomicU64 = AtomicU64::new(0);
+
+/// 0 undecided, 1 off, 2 on.
+static REFRESH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether allocators are refreshed: where the host device shares the PC's
+/// memory, or as `LARP_ALLOCATOR_REFRESH` says. Fixed at the first answer
+/// with the host device made.
+fn refresh() -> bool {
+    match REFRESH.load(Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    let Some(host) = crate::host::host_if_initialized() else { return false };
+    let on = match std::env::var_os("LARP_ALLOCATOR_REFRESH") {
+        Some(_) => larp_core::switch::on("LARP_ALLOCATOR_REFRESH"),
+        None => host.is_uma(),
+    };
+    if REFRESH.compare_exchange(0, if on { 2 } else { 1 }, Relaxed, Relaxed).is_ok() && on {
+        tracing::info!(
+            "command allocators refreshed: one reset {REFRESH_AFTER} times is replaced, one unused {IDLE_FRAMES} frames \
+             let go, so the command memory their resets keep does not pile up in the PC's memory \
+             (LARP_ALLOCATOR_REFRESH=0 to keep them)"
+        );
+    }
+    REFRESH.load(Relaxed) == 2
+}
+
+/// New allocators made, and old ones released, by a thread of their own:
+/// each takes milliseconds in the driver.
+mod spares {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator;
+
+    use super::{KINDS, Pooled};
+
+    /// New allocators kept ready, by kind.
+    const READY: usize = 2;
+
+    #[derive(Default)]
+    struct Work {
+        ready: [Vec<ID3D12CommandAllocator>; 2],
+        retired: Vec<Arc<Pooled>>,
+        started: bool,
+    }
+    // SAFETY: D3D12 allocators are free-threaded; a retired one is used by
+    // nothing (no lease, no thread holds it).
+    unsafe impl Send for Work {}
+
+    static WORK: Mutex<Work> = Mutex::new(Work { ready: [Vec::new(), Vec::new()], retired: Vec::new(), started: false });
+    static WAKE: Condvar = Condvar::new();
+
+    fn work() -> std::sync::MutexGuard<'static, Work> {
+        WORK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A new allocator of `kind`, if one is ready; the thread makes another.
+    pub(super) fn take(kind: usize) -> Option<ID3D12CommandAllocator> {
+        let mut w = work();
+        start(&mut w);
+        let got = w.ready[kind].pop();
+        WAKE.notify_one();
+        got
+    }
+
+    /// Tests: `allocator` is ready for a replacement.
+    #[cfg(test)]
+    pub(super) fn ready(kind: usize, allocator: ID3D12CommandAllocator) {
+        work().ready[kind].push(allocator);
+    }
+
+    /// Tests: allocators retired and not yet released.
+    #[cfg(test)]
+    pub(super) fn retired_waiting() -> usize {
+        work().retired.len()
+    }
+
+    /// An allocator no lease and no thread holds, released on the thread.
+    pub(super) fn retire(pooled: Arc<Pooled>) {
+        let mut w = work();
+        start(&mut w);
+        w.retired.push(pooled);
+        WAKE.notify_one();
+    }
+
+    fn start(w: &mut Work) {
+        if w.started {
+            return;
+        }
+        w.started = true;
+        let made = std::thread::Builder::new().name("larp-allocators".into()).spawn(run);
+        if made.is_err() {
+            tracing::warn!("command allocators: their thread could not start; none is refreshed");
+        }
+    }
+
+    fn run() {
+        loop {
+            let (retired, want) = {
+                let mut w = work();
+                while w.retired.is_empty() && w.ready.iter().all(|r| r.len() >= READY) {
+                    w = WAKE.wait(w).unwrap_or_else(|e| e.into_inner());
+                }
+                let want: Vec<usize> = (0..2).filter(|&k| w.ready[k].len() < READY).collect();
+                (std::mem::take(&mut w.retired), want)
+            };
+            // Released here, with no lock held.
+            drop(retired);
+            for kind in want {
+                let Some(host) = crate::host::host() else {
+                    // No host device (yet): ready ones come from elsewhere.
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    continue;
+                };
+                crate::made::at(if kind == super::COPY { "copy command allocator" } else { "command allocator" }, 0);
+                // SAFETY: plain object creation.
+                match unsafe { host.device.CreateCommandAllocator::<ID3D12CommandAllocator>(KINDS[kind]) } {
+                    Ok(a) => work().ready[kind].push(a),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "command allocators: a spare could not be made; refreshing pauses");
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A thread's allocators for the frame, by kind, and its affine free pool.
@@ -214,6 +416,87 @@ mod tests {
         assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-1"));
         assert_eq!(light.pop(COPY, &free_count), Some("light-copy"));
         assert_eq!(free_count.load(Relaxed), 0);
+    }
+
+    /// A real device (vkd3d-proton under Wine): an allocator reset
+    /// `REFRESH_AFTER` times is replaced by a ready one at its next reset and
+    /// released on the spares' thread; one unused `IDLE_FRAMES` frames at the
+    /// bottom of its pool is let go; a recently used one stays.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn allocators_are_replaced_after_their_resets_and_let_go_idle() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicU64;
+
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12CommandAllocator, ID3D12Device};
+
+        use super::{ALIVE, COUNTS, FREE_COUNT, IDLE_FRAMES, IDLE_GONE, KINDS, Pooled, REFRESH, REFRESH_AFTER, REFRESHED, State, free, spares};
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice");
+        let device = device.expect("a device");
+        // SAFETY: plain object creation.
+        let make = || unsafe { device.CreateCommandAllocator::<ID3D12CommandAllocator>(KINDS[DIRECT]) }.expect("an allocator");
+        REFRESH.store(2, Relaxed);
+        let home = Arc::new(Home::new());
+        let pooled = |frame: u64| {
+            COUNTS[ALIVE].fetch_add(1, Relaxed);
+            Arc::new(Pooled {
+                allocator: make(),
+                kind: DIRECT,
+                home: Arc::downgrade(&home),
+                state: Mutex::new(State { frame, ..State::default() }),
+                resets: AtomicU64::new(0),
+            })
+        };
+        let first = pooled(0);
+        let first_raw = first.allocator.clone();
+        let spare = make();
+        let spare_raw = spare.clone();
+        spares::ready(DIRECT, spare);
+        let refreshed = REFRESHED.load(Relaxed);
+        free(first);
+        for _ in 1..REFRESH_AFTER {
+            let p = home.pop(DIRECT, &FREE_COUNT).expect("back in its pool");
+            assert_eq!(p.allocator, first_raw, "kept until {REFRESH_AFTER} resets");
+            free(p);
+        }
+        let p = home.pop(DIRECT, &FREE_COUNT).expect("back in its pool");
+        assert_eq!(p.allocator, spare_raw, "replaced by the ready one at reset {REFRESH_AFTER}");
+        assert_eq!(REFRESHED.load(Relaxed), refreshed + 1);
+        assert_eq!(p.resets.load(Relaxed), 0);
+        drop(first_raw);
+        // The old one is released on the spares' thread.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while spares::retired_waiting() > 0 && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(spares::retired_waiting(), 0);
+        // Idle: the bottom one, unused since frame 0, goes at frame IDLE_FRAMES + 1;
+        // one used at that frame stays.
+        home.push(DIRECT, pooled(0), &FREE_COUNT);
+        home.push(DIRECT, p, &FREE_COUNT);
+        let gone = IDLE_GONE.load(Relaxed);
+        home.let_go_idle(DIRECT, IDLE_FRAMES + 1, &FREE_COUNT);
+        assert_eq!(IDLE_GONE.load(Relaxed), gone + 1);
+        let left = home.pop(DIRECT, &FREE_COUNT).expect("the used one stays");
+        assert_eq!(left.allocator, spare_raw);
+        assert!(home.pop(DIRECT, &FREE_COUNT).is_none());
+        home.push(DIRECT, left, &FREE_COUNT);
+        // Recently used (frame IDLE_FRAMES + 1): not let go.
+        lock_frame(&home, IDLE_FRAMES + 1);
+        home.let_go_idle(DIRECT, IDLE_FRAMES + 2, &FREE_COUNT);
+        assert_eq!(IDLE_GONE.load(Relaxed), gone + 1);
+        REFRESH.store(0, Relaxed);
+    }
+
+    fn lock_frame(home: &Home<Arc<super::Pooled>>, frame: u64) {
+        let by_kind = home.by_kind.lock().unwrap();
+        for p in &by_kind[DIRECT] {
+            super::lock(p).frame = frame;
+        }
     }
 
     #[test]
@@ -325,6 +608,11 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// taken by a thread (`taken`) or by one list alone.
 fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> windows::core::Result<Arc<Pooled>> {
     let kept = home.and_then(|h| h.pop(kind, &FREE_COUNT));
+    if let Some(h) = home
+        && refresh()
+    {
+        h.let_go_idle(kind, crate::queue::presented(), &FREE_COUNT);
+    }
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -340,6 +628,7 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
                 kind,
                 home: home.map(Arc::downgrade).unwrap_or_default(),
                 state: Mutex::default(),
+                resets: AtomicU64::new(0),
             })
         }
     };
@@ -414,12 +703,29 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {} alive, {free} of them reset and free, {} replaced and {} let go idle since the start; host lists not sent \
+         as they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
+        REFRESHED.load(Relaxed),
+        IDLE_GONE.load(Relaxed),
         skipped as f64 / frames,
     );
+}
+
+/// For the layer's memory line (`crate::hostmem`): the allocators alive,
+/// and those replaced and let go since the start, where they are refreshed.
+pub(crate) fn line() -> String {
+    if REFRESH.load(Relaxed) != 2 {
+        return String::new();
+    }
+    format!(
+        "; command allocators (LARP_ALLOCATOR_REFRESH): {} alive, {} replaced and {} let go idle since the start",
+        COUNTS[ALIVE].load(Relaxed),
+        REFRESHED.load(Relaxed),
+        IDLE_GONE.load(Relaxed)
+    )
 }
