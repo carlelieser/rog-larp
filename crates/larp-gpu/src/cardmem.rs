@@ -307,10 +307,24 @@ pub(crate) fn pack_copies() -> bool {
         Some(&pack) => pack,
         None => figures().is_some_and(|f| {
             *BY_CARD.get_or_init(|| {
-                packs_on(crate::host::host().is_some_and(|h| h.is_amd()), crate::host::on_wine(), f.budget)
+                let amd = crate::host::host().is_some_and(|h| h.is_amd());
+                let uma = packs_on_uma(amd, crate::host::is_uma_if_ready());
+                if uma {
+                    tracing::info!("title memory copies: packed into shared heaps (an AMD card sharing the PC's memory)");
+                }
+                packs_on(amd, crate::host::on_wine(), f.budget) || uma
             })
         }),
     })
+}
+
+/// [`pack_copies`]' rule for an AMD APU (UMA), Windows or Wine: there the card's memory is the
+/// PC's, and a run on a ROG Ally (Z1 Extreme, vkd3d-proton) grew memory no pool counts by ~60 MB
+/// a minute, in step with the committed copies made (0.67 MB of lasting growth per MB made),
+/// until the GPU could map no more and the session ended. Packed, the copies' heaps go with their
+/// last copy, as on Windows' driver.
+fn packs_on_uma(amd: bool, uma: bool) -> bool {
+    amd && uma
 }
 
 /// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
@@ -429,6 +443,11 @@ mod tests {
         // as before.
         assert!(!packs_on(true, true, gb(6) + (512 << 20)));
         assert!(!packs_on(true, true, gb(10) - 1));
+        // An AMD APU packs, under Wine as on Windows; other UMA cards and AMD cards with memory of
+        // their own go by `packs_on`.
+        assert!(packs_on_uma(true, true));
+        assert!(!packs_on_uma(true, false));
+        assert!(!packs_on_uma(false, true));
         assert!(!packs_on(false, true, gb(6)));
     }
 }
