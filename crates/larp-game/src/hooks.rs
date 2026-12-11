@@ -1386,6 +1386,28 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    pub slot_pool: Option<SlotPool>,
+}
+
+/// A fixed pool of 0x9660-byte objects (`apps/larp` `hooks.rs` `slot_pool`). Its taker
+/// (`title+0x8F_65B0`, reached from 28 jumps to `title+0x8F_6560` and four to
+/// `title+0x8F_6570`) pops the free list and, when it is empty (the head's index 0x1FFFE),
+/// goes to an `int3` (`title+0x8F_67E7`): the title stops there. On the ROG Ally it did so
+/// after 2 minutes at a 2200 MB stream budget and after 6.5 minutes in another session, the
+/// crash log saying `TileHeap` with room in it. The pool's
+/// capacity is a value of the title's configuration (by the name hash 0x2B868553, read at
+/// `title+0x5AD_A160`), passed to the title's generic pool init.
+#[derive(Debug, Clone, Copy)]
+pub struct SlotPool {
+    /// The generic pool init `(pool, capacity, element size)`: 596 callers, one of them with
+    /// this pool's element size.
+    pub init: Function,
+    /// Offset in the image of the global holding the pool's address. The pool: storage
+    /// (+0x00), element size (u32 +0x08), capacity (u32 +0x0C), live count (u32 +0x10), free
+    /// list head (+0x20, its low 17 bits an index, 0x1FFFE empty).
+    pub global: usize,
+    /// The element size that names this pool at the init.
+    pub element: u32,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -1815,6 +1837,12 @@ const HOOKS: &[Hooks] = &[Hooks {
     bvh_free: Some(Function { rva: 0xBF_AFB0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] }),
     bvh_arena: Some(0x842_0808),
     bvh_alloc_fail: Some(0x840_DB20),
+    // push r15; push r14; push rsi.
+    slot_pool: Some(SlotPool {
+        init: Function { rva: 0x16C_BE00, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+        global: 0x99A_AD38,
+        element: 0x9660,
+    }),
     // mov rax, rcx; sub rax, [the pool's base], RIP-relative.
     view_pool_free: Some(Function {
         rva: 0x4FB_0580,

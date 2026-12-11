@@ -383,6 +383,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
     // The pool budget first, where it adapts to the machine's memory.
     crate::pager::adapt_tick();
+    crate::titlepool::sample();
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let (p, seen) = &mut *g;

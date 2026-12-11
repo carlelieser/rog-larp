@@ -537,6 +537,83 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
     original(allocator, at)
 }
 
+/// The title's generic pool init as it was, and the element size that names the pool of
+/// [`slot_pool`].
+static POOL_INIT: AtomicUsize = AtomicUsize::new(0);
+static SLOT_ELEMENT: AtomicUsize = AtomicUsize::new(0);
+
+/// The most bytes [`slot_pool`] adds to the pool.
+const SLOT_POOL_ADDED: u64 = 128 << 20;
+
+/// The capacity [`slot_pool`] gives a pool of `capacity` elements of `element` bytes: four
+/// times as many, the bytes added at most [`SLOT_POOL_ADDED`], under the free list's
+/// 17-bit index (0x1FFFE is its empty mark).
+fn slot_pool_capacity(capacity: u32, element: u32) -> u32 {
+    let added = (u64::from(capacity) * 3).min(SLOT_POOL_ADDED / u64::from(element.max(1)));
+    (u64::from(capacity) + added).min(0x1_FFFD) as u32
+}
+
+/// In place of the title's generic pool init `(pool, capacity, element size)`: the pool of
+/// [`slot_pool`] is made with more room, every other as it was.
+extern "system" fn pool_init(pool: u64, capacity: u32, element: u32) -> u64 {
+    let mut capacity = capacity;
+    if element as usize == SLOT_ELEMENT.load(Ordering::Relaxed) && capacity > 0 {
+        let more = slot_pool_capacity(capacity, element);
+        tracing::info!(
+            capacity,
+            to = more,
+            mb = (u64::from(more - capacity) * u64::from(element)) >> 20,
+            "title pool of {element:#x}-byte objects: room for more (its taker stops the title when it is empty; \
+             LARP_SLOT_POOL=0: the title's own)"
+        );
+        capacity = more;
+    }
+    // SAFETY: the function as it was, with its arguments; its `rax` is passed back.
+    let original: extern "system" fn(u64, u32, u32) -> u64 = unsafe { std::mem::transmute(POOL_INIT.load(Ordering::Acquire)) };
+    original(pool, capacity, element)
+}
+
+/// Gives the title's pool of 0x9660-byte objects (`larp_game::hooks::SlotPool`) more room in
+/// the image at `base`, and has `larp_gpu::titlepool` watch it: its taker stops the title at
+/// a break when it is empty. `LARP_SLOT_POOL=0` leaves its size the title's (it is still
+/// watched). Call before the title runs.
+pub fn slot_pool(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.slot_pool) else { return };
+    larp_gpu::titlepool::watch(base + p.global);
+    if std::env::var_os("LARP_SLOT_POOL").is_some() && !larp_core::switch::on("LARP_SLOT_POOL") {
+        tracing::info!("title pool of {:#x}-byte objects: the title's own size (LARP_SLOT_POOL=0)", p.element);
+        return;
+    }
+    // SAFETY: the image is mapped at `base`; the entry's bytes are read.
+    if unsafe { std::slice::from_raw_parts((base + p.init.rva) as *const u8, p.init.entry.len()) } != p.init.entry {
+        tracing::warn!("hook: the pool init at title+{:#x} is not the code the table names", p.init.rva);
+        return;
+    }
+    SLOT_ELEMENT.store(p.element as usize, Ordering::Relaxed);
+    let hook = pool_init as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry
+    // compared above, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + p.init.rva, p.init.entry, p.init.rip_relative, hook, &POOL_INIT) } {
+        Ok(()) => tracing::debug!("hook: the pool init at title+{:#x}", p.init.rva),
+        Err(e) => tracing::warn!("hook: the pool init at title+{:#x} not placed: {e}", p.init.rva),
+    }
+}
+
+#[cfg(test)]
+mod slot_pool_tests {
+    use super::slot_pool_capacity;
+
+    #[test]
+    fn the_slot_pool_grows_fourfold_within_its_added_bytes_and_index() {
+        // Small: four times.
+        assert_eq!(slot_pool_capacity(256, 0x9660), 1024);
+        // Large: at most 128 MB more (3486 elements of 0x9660 bytes).
+        assert_eq!(slot_pool_capacity(4096, 0x9660), 4096 + (128 << 20) / 0x9660);
+        // Under the free list's 17-bit index.
+        assert_eq!(slot_pool_capacity(0x1_F000, 1), 0x1_FFFD);
+    }
+}
+
 /// Gives the title's write-combined heap and its alias pool room past the
 /// console's (`larp_game::hooks::Capacities`), in the image at `base`,
 /// if it is a build we have them for. Both are sized for the console's
