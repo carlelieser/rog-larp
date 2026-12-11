@@ -18611,6 +18611,12 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
+    /// The host GPU adapter's PCI vendor id (0 where unknown).
+    pub(crate) fn vendor(&self) -> u32 {
+        // SAFETY: a plain query of the adapter's description.
+        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).map_or(0, |d| d.VendorId)
+    }
+
     /// Whether the host GPU adapter is an AMD GPU ([`amd_adapter`]).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter

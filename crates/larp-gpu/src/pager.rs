@@ -210,12 +210,14 @@ static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
 const BUDGET_TITLES: u8 = 0;
 const BUDGET_ASKED: u8 = 1;
 const BUDGET_AUTO: u8 = 2;
+const BUDGET_ADAPTIVE: u8 = 3;
 
 /// [`BUDGET_FROM`] in words, for the refusal line.
 fn budget_from(from: u8) -> &'static str {
     match from {
         BUDGET_ASKED => "asked for at launch",
         BUDGET_AUTO => "automatic for this card's memory",
+        BUDGET_ADAPTIVE => "adapting to the machine's memory",
         _ => "the title's own",
     }
 }
@@ -266,6 +268,7 @@ fn lower_budget() {
         return;
     }
     let mut categories = [[0u64; 2]; CATEGORIES];
+    OWN[0].store(own, Relaxed);
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
         // SAFETY: the title's ten budgets, eight bytes each, in its mapped
@@ -273,6 +276,7 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
+            OWN[1 + i].store(c[0], Relaxed);
             c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
             at.write_volatile(c[1]);
         }
@@ -317,6 +321,219 @@ pub fn not_reserved(len: usize) {
         len = format_args!("{len:#x}"),
         "streamed memory: the arena could not be reserved; the pager's windows stay unset"
     );
+}
+
+/// The title's own pool budget and category budgets, as its init set them,
+/// before [`lower_budget`] lowered them (0 until then).
+static OWN: [AtomicU64; 1 + CATEGORIES] = [const { AtomicU64::new(0) }; 1 + CATEGORIES];
+
+/// Sets the pool budget to `budget` and each category's to its own in the
+/// same ratio to the title's own pool budget ([`OWN`]). Plain aligned
+/// stores, with no lock: the pager reads the pool's at every hand-out
+/// ([`Locked::budget`]), the title's fit reads the categories'.
+fn set_budget(budget: u64) {
+    let t = title();
+    let own = OWN[0].load(Relaxed);
+    if own == 0 {
+        return;
+    }
+    for i in 0..CATEGORIES {
+        let c = OWN[1 + i].load(Relaxed);
+        let to = ((u128::from(c) * u128::from(budget) / u128::from(own)) as u64) & !0xFFFF;
+        // SAFETY: the title's category budgets, eight bytes each in its image.
+        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(to) };
+    }
+    // SAFETY: the title's pool budget, eight bytes in its image.
+    unsafe { (t.budget as *mut u64).write_volatile(budget & !0xFFFF) };
+}
+
+/// The adaptive pool budget on a UMA host under Wine (`LARP_STREAM_BUDGET_ADAPT`).
+///
+/// On a card that shares the PC's memory the budget the title may stream to
+/// is a question of the machine's memory, which moves through the session:
+/// the layer's and the title's working sets grow on entering the world, the
+/// carve-out the firmware keeps for the GPU fills and then spills into the
+/// PC's memory (GTT), and the GTT has a hard limit of its own (on the ROG
+/// Ally 5818 MB; a session ended there with the kernel refusing GPU
+/// submissions). A budget fixed at the start cannot know any of that, and
+/// a fixed one too low starves the title: on the Ally at 2400 MB the pager
+/// refused 12 to 17 million hand-outs a minute with far textures thinned
+/// to the last level the whole session (`crate::cardmem`'s pressure).
+///
+/// So the budget follows what Linux reports, read through Wine's drive Z:
+/// every [`ADAPT_EVERY`]: the headroom is the least of the system's
+/// available memory over [`RAM_RESERVE`] and the GTT left under its limit
+/// over [`GTT_RESERVE`]. What the GPU takes while its carve-out has room
+/// costs neither, so the carve-out needs no figure of its own. The budget
+/// rises by [`ADAPT_STEP`] where the title asked for more than it had
+/// (hand-outs refused since the last look) and the headroom holds more than
+/// [`RAISE_ROOM`]; falls by a step where the headroom is gone; never under
+/// [`AUTO_FLOOR`] (the least the title was seen to live with) nor over the
+/// title's own. A budget asked for at launch stays as asked.
+struct Adapt {
+    at: std::time::Instant,
+    refused: u64,
+    /// The least and most budget since the last line, and when it was.
+    low: u64,
+    high: u64,
+    said: std::time::Instant,
+}
+
+static ADAPT: Mutex<Option<Adapt>> = Mutex::new(None);
+/// 0 undecided, 1 off, 2 on.
+static ADAPT_ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+const ADAPT_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+const ADAPT_STEP: u64 = 64 << 20;
+const RAISE_ROOM: u64 = 4 * ADAPT_STEP;
+/// The system's available memory kept free. On the Ally at 2400 MB it went
+/// as low as 1855 MB with the session sound.
+const RAM_RESERVE: u64 = 1536 << 20;
+/// The GTT kept free under its limit.
+const GTT_RESERVE: u64 = 768 << 20;
+
+/// The step of the adaptive budget: the new budget for `budget` given the
+/// headroom (negative: past the reserves) and whether the title asked for
+/// more than it had since the last look, between `floor` and `ceiling`.
+fn adapt_step(budget: u64, headroom: i64, wanted: bool, floor: u64, ceiling: u64) -> u64 {
+    let to = if headroom < 0 {
+        budget.saturating_sub(ADAPT_STEP)
+    } else if wanted && headroom > RAISE_ROOM as i64 {
+        budget + ADAPT_STEP
+    } else {
+        budget
+    };
+    to.clamp(floor, ceiling.max(floor))
+}
+
+/// Linux's figures for [`Adapt`]: the system's available memory, and the
+/// GTT's use and limit of the adapter's DRM device, in bytes.
+fn linux_memory() -> Option<(u64, u64, u64)> {
+    linux_memory_of(drm_device()?)
+}
+
+fn linux_memory_of(dir: &str) -> Option<(u64, u64, u64)> {
+    let available = std::fs::read_to_string("Z:\\proc\\meminfo").ok()?.lines().find_map(|l| {
+        let kb = l.strip_prefix("MemAvailable:")?.trim().trim_end_matches("kB").trim().parse::<u64>().ok()?;
+        Some(kb << 10)
+    })?;
+    let read = |name: &str| std::fs::read_to_string(format!("{dir}{name}")).ok()?.trim().parse::<u64>().ok();
+    Some((available, read("mem_info_gtt_used")?, read("mem_info_gtt_total")?))
+}
+
+/// The sysfs folder (through drive Z:) of the host adapter's amdgpu device:
+/// of the DRM devices of its vendor with GTT figures, the one with the
+/// least carve-out (an APU's beside a discrete card's). Found once.
+fn drm_device() -> Option<&'static str> {
+    static FOUND: OnceLock<Option<String>> = OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            drm_device_of(crate::host::host()?.vendor())
+        })
+        .as_deref()
+}
+
+/// [`drm_device`] for the PCI vendor `vendor`.
+fn drm_device_of(vendor: u32) -> Option<String> {
+            (0..16)
+                .filter_map(|card| {
+                    let dir = format!("Z:\\sys\\class\\drm\\card{card}\\device\\");
+                    let read = |name: &str| std::fs::read_to_string(format!("{dir}{name}")).ok();
+                    let id = read("vendor")?;
+                    let id = u32::from_str_radix(id.trim().trim_start_matches("0x"), 16).ok()?;
+                    read("mem_info_gtt_total")?;
+                    let vram = read("mem_info_vram_total")?.trim().parse::<u64>().ok()?;
+                    (id == vendor).then_some((vram, dir))
+                })
+                .min_by_key(|(vram, _)| *vram)
+                .map(|(_, dir)| dir)
+}
+
+/// Whether the budget adapts: a UMA host under Wine whose budget the layer
+/// chose (none asked for at launch) and whose memory figures Linux gives,
+/// unless `LARP_STREAM_BUDGET_ADAPT` says otherwise. Fixed at the first
+/// answer after the arena is open.
+fn adapt_on() -> bool {
+    match ADAPT_ON.load(Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    if ARENA[1].load(Relaxed) == 0 {
+        return false;
+    }
+    let Some(host) = crate::host::host() else { return false };
+    let wanted = match std::env::var_os("LARP_STREAM_BUDGET_ADAPT") {
+        Some(_) => larp_core::switch::on("LARP_STREAM_BUDGET_ADAPT"),
+        None => host.is_uma(),
+    };
+    let asked = ASKED.load(Relaxed) != 0;
+    let figures = linux_memory();
+    let on = wanted && !asked && crate::host::on_wine() && OWN[0].load(Relaxed) != 0 && figures.is_some();
+    if ADAPT_ON.compare_exchange(0, if on { 2 } else { 1 }, Relaxed, Relaxed).is_ok() {
+        if on {
+            let (available, gtt_used, gtt_total) = figures.unwrap_or_default();
+            tracing::info!(
+                available_mb = available >> 20,
+                gtt_used_mb = gtt_used >> 20,
+                gtt_total_mb = gtt_total >> 20,
+                floor_mb = AUTO_FLOOR >> 20,
+                ceiling_mb = OWN[0].load(Relaxed) >> 20,
+                "streamed memory: the pool budget adapts to the machine's memory (this host shares it with the GPU): \
+                 up while the title asks for more and the memory holds, down when the system's available memory or \
+                 the GTT's room runs low (LARP_STREAM_BUDGET_ADAPT=0: fixed)"
+            );
+        } else if wanted && asked {
+            tracing::info!("streamed memory: a budget was asked for at launch; it stays fixed (stream_budget = default to let it adapt)");
+        }
+    }
+    ADAPT_ON.load(Relaxed) == 2
+}
+
+/// Steps the adaptive budget ([`Adapt`]) at most once every [`ADAPT_EVERY`];
+/// called as each frame begins (`crate::frame`).
+pub(crate) fn adapt_tick() {
+    if ADAPT_ON.load(Relaxed) == 1 || !adapt_on() {
+        return;
+    }
+    let Ok(mut g) = ADAPT.try_lock() else { return };
+    let now = std::time::Instant::now();
+    let refused_total = REFUSED_TOTAL.load(Relaxed);
+    let a = g.get_or_insert_with(|| {
+        let (_, budget) = title_use();
+        Adapt { at: now, refused: refused_total, low: budget, high: budget, said: now }
+    });
+    if now.duration_since(a.at) < ADAPT_EVERY {
+        return;
+    }
+    a.at = now;
+    let wanted = refused_total > a.refused;
+    a.refused = refused_total;
+    let Some((available, gtt_used, gtt_total)) = linux_memory() else { return };
+    let headroom = (available as i64 - RAM_RESERVE as i64).min(gtt_total as i64 - gtt_used as i64 - GTT_RESERVE as i64);
+    let (used, budget) = title_use();
+    let to = adapt_step(budget, headroom, wanted, AUTO_FLOOR, OWN[0].load(Relaxed));
+    if to != budget {
+        set_budget(to);
+        BUDGET_FROM.store(BUDGET_ADAPTIVE, Relaxed);
+    }
+    a.low = a.low.min(to);
+    a.high = a.high.max(to);
+    if now.duration_since(a.said) >= REFUSALS_EVERY {
+        tracing::info!(
+            budget_mb = to >> 20,
+            low_mb = a.low >> 20,
+            high_mb = a.high >> 20,
+            used_mb = used >> 20,
+            available_mb = available >> 20,
+            gtt_used_mb = gtt_used >> 20,
+            headroom_mb = headroom >> 20,
+            "streamed memory: the adaptive pool budget over the last minute"
+        );
+        a.said = now;
+        a.low = to;
+        a.high = to;
+    }
 }
 
 fn title() -> &'static Title {
@@ -1331,6 +1548,39 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// Under Wine on an AMD machine: the figures the adaptive budget reads
+    /// come through drive Z: and make sense.
+    #[test]
+    #[ignore = "requires Wine on Linux with an amdgpu device"]
+    fn linux_memory_figures_are_read_through_wine() {
+        let dir = drm_device_of(0x1002).expect("an amdgpu device in sysfs");
+        let (available, gtt_used, gtt_total) = linux_memory_of(&dir).expect("the figures");
+        assert!(available > 256 << 20, "available {available}");
+        assert!(gtt_total > 1 << 30 && gtt_used <= gtt_total, "gtt {gtt_used} of {gtt_total}");
+        println!("{dir}: available {} MB, GTT {} of {} MB", available >> 20, gtt_used >> 20, gtt_total >> 20);
+    }
+
+    #[test]
+    fn the_adaptive_budget_rises_only_when_wanted_with_room_and_stays_in_its_range() {
+        const MIB: u64 = 1 << 20;
+        let (floor, ceiling) = (AUTO_FLOOR, 3977 * MIB & !0xFFFF);
+        let room = RAISE_ROOM as i64 + 1;
+        // Wanted, with room: one step up.
+        assert_eq!(adapt_step(floor, room, true, floor, ceiling), floor + ADAPT_STEP);
+        // Not wanted, or too little room: held.
+        assert_eq!(adapt_step(floor, room, false, floor, ceiling), floor);
+        assert_eq!(adapt_step(floor + ADAPT_STEP, RAISE_ROOM as i64, true, floor, ceiling), floor + ADAPT_STEP);
+        assert_eq!(adapt_step(floor + ADAPT_STEP, 0, true, floor, ceiling), floor + ADAPT_STEP);
+        // Past the reserves: one step down, never under the floor.
+        assert_eq!(adapt_step(floor + 3 * ADAPT_STEP, -1, true, floor, ceiling), floor + 2 * ADAPT_STEP);
+        assert_eq!(adapt_step(floor, -(1 << 30), true, floor, ceiling), floor);
+        // Never over the title's own.
+        assert_eq!(adapt_step(ceiling - MIB, room, true, floor, ceiling), ceiling);
+        // A title's own under the floor leaves the floor.
+        assert_eq!(adapt_step(floor, room, true, floor, floor - ADAPT_STEP), floor);
+        assert_eq!(ADAPT_STEP & 0xFFFF, 0);
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
