@@ -221,6 +221,9 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
         crate::finals::make(Class::Streamed, start, end, title, "a placement");
     }
     give_up(&given);
+    // Placed buffers' bytes held once: their arena pages too
+    // (`crate::onecopy`).
+    crate::pieces::placed();
 }
 
 /// The content of `pages` (title memory, committed; sorted, apart) goes back

@@ -229,6 +229,9 @@ struct Piece {
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    /// Its bytes were written by the CPU into memory the CPU maps
+    /// (`crate::onecopy`): the arena's pages under it may be given back.
+    one: bool,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
@@ -301,6 +304,10 @@ struct State {
     next_id: u64,
     large_made: u64,
     own_made: u64,
+    /// Placed buffers' pieces held once (`crate::onecopy`) since the last
+    /// placement, by address and id: their arena pages are given back at
+    /// the next ([`placed`]).
+    fresh: Vec<(u64, u64)>,
 }
 // SAFETY: D3D12 objects are free-threaded; the upload mapping is written
 // only by the thread that cut its range.
@@ -517,6 +524,11 @@ impl State {
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
+        // Arena pages given back for it get their bytes back while it still
+        // has them (its units rest from here on).
+        if p.one {
+            crate::onecopy::piece_gone(p.id, true);
+        }
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
@@ -734,6 +746,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
+                one: false,
                 span,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -751,7 +764,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
+    if !(crate::onecopy::on() && write_once(address, id, system, len, kind)) {
+        go_up(address, id, system, len, 0);
+    }
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
@@ -785,6 +800,110 @@ pub fn ended(object: usize, system: usize) {
         None if crate::pager::in_arena(system, 1) => add(ENDED_NO_PIECE, 1),
         None => {}
     }
+}
+
+/// The bytes of new piece `id` at `address`, `len` bytes of the system copy
+/// at `system`, written by the CPU straight into its memory where every
+/// chunk under it is memory the CPU maps (`crate::onecopy`): no upload
+/// memory, no copy on a queue. Nothing on the card reads the piece's units
+/// yet (they rested until the submissions that could were done). A placed
+/// buffer's piece written so is held once: its arena pages are given back
+/// at the next placement ([`placed`]). False where it could not be done
+/// (the caller sends the bytes up as before); true too for a piece gone
+/// meanwhile.
+fn write_once(address: u64, id: u64, system: usize, len: usize, kind: Kind) -> bool {
+    let _zone = larp_tracy::zone!("pieces: written in place");
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return false };
+    let Some(p) = s.pieces.get(&address).filter(|p| p.id == id) else { return true };
+    let Some(sparse) = s.buffers.get(&p.slot).and_then(|b| b.sparse.clone()) else { return false };
+    let offset = p.offset;
+    // Where each part of it lies for the CPU, all first: none written
+    // where any lacks it.
+    let mut parts = Vec::new();
+    let mut done = 0u64;
+    while done < len as u64 {
+        let Some((at, n)) = sparse.cpu(offset + done) else { return false };
+        let n = n.min(len as u64 - done);
+        parts.push((at, done as usize, n as usize));
+        done += n;
+    }
+    for &(at, from, n) in &parts {
+        // SAFETY: the piece's bytes in its chunks' mapping, held by its span
+        // under this lock.
+        let into = unsafe { std::slice::from_raw_parts_mut(at, n) };
+        if !crate::host::read_title((system + from) as *const u8, into) {
+            add(UNREADABLE, 1);
+        }
+    }
+    if let Some(p) = s.pieces.get_mut(&address) {
+        p.one = true;
+    }
+    if kind == Kind::Placed {
+        s.fresh.push((address, id));
+    }
+    true
+}
+
+/// A placed buffer's piece's system range, as parts the CPU sees each
+/// contiguously: `(from, to, where its bytes are, id)`, for
+/// `crate::onecopy::covered`. Empty for one not held once, or written by
+/// a program (its bytes are not the system copy's).
+fn one_parts(s: &State, p: &Piece, out: &mut Vec<(usize, usize, usize, u64)>) {
+    if !p.one || p.written || p.kind != Kind::Placed {
+        return;
+    }
+    let Some(sparse) = s.buffers.get(&p.slot).and_then(|b| b.sparse.as_ref()) else { return };
+    let mut done = 0usize;
+    while done < p.used {
+        let Some((at, n)) = sparse.cpu(p.offset + done as u64) else { return };
+        let n = (n as usize).min(p.used - done);
+        out.push((p.system + done, p.system + done + n, at as usize, p.id));
+        done += n;
+    }
+}
+
+/// The title placed a streamed resource (`crate::streamed::placed`): the
+/// load that made the placed buffers' pieces since the last is done, and the
+/// arena pages wholly under pieces held once give their content back
+/// (`crate::onecopy`).
+pub(crate) fn placed() {
+    if !crate::onecopy::on() {
+        return;
+    }
+    let _zone = larp_tracy::zone!("pieces: arena pages held once given back");
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return };
+    let fresh = std::mem::take(&mut s.fresh);
+    let mut pages: Vec<(usize, Vec<crate::onecopy::Seg>)> = Vec::new();
+    let mut parts = Vec::new();
+    for (address, id) in fresh {
+        let Some(p) = s.pieces.get(&address).filter(|p| p.id == id && p.one && !p.written) else { continue };
+        let (a, b) = (p.system, p.system + p.used);
+        parts.clear();
+        for other in s.meeting(a, b) {
+            if let Some(o) = s.pieces.get(&other) {
+                one_parts(s, o, &mut parts);
+            }
+        }
+        // A page under a piece that is not held once keeps its bytes.
+        let others_not_one: Vec<(usize, usize)> = s
+            .meeting(a, b)
+            .into_iter()
+            .filter_map(|o| s.pieces.get(&o))
+            .filter(|o| !o.one || o.written || o.kind != Kind::Placed)
+            .map(|o| (o.system, o.system + o.used.max(1)))
+            .collect();
+        for (page, segs) in crate::onecopy::covered(a, b, &parts) {
+            let end = page + crate::onecopy::PAGE;
+            if others_not_one.iter().all(|&(x, y)| y <= page || end <= x) {
+                pages.push((page, segs));
+            }
+        }
+    }
+    pages.sort_by_key(|(page, _)| *page);
+    pages.dedup_by_key(|(page, _)| *page);
+    crate::onecopy::give_up(pages);
 }
 
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
@@ -922,6 +1041,9 @@ pub(crate) fn released(system: usize, len: usize) {
     }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
+    // Its pages given back are the arena's again, with no bytes: the pieces
+    // released below have none to give them.
+    crate::onecopy::forget(system, len);
     for address in s.meeting(system, system + len.max(1)) {
         s.release(address);
         add(RELEASED, 1);

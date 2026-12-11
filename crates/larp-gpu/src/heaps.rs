@@ -95,6 +95,42 @@ impl Kind {
 struct Heap {
     heap: ID3D12Heap,
     free: Free,
+    /// A [`Kind::Shared`] heap's bytes as the CPU sees them: a buffer placed
+    /// over the whole heap, mapped once, and the address of its first byte.
+    /// Pieces of the heap with no buffer of their own ([`Tiles`]) are
+    /// written and read there (`crate::onecopy`).
+    cpu: Option<(ID3D12Resource, usize)>,
+}
+
+/// A [`Kind::Shared`] heap's bytes mapped for the CPU ([`Heap::cpu`]): a
+/// buffer over all of it, placed and mapped. `None` (said once) where the
+/// host refuses either.
+fn whole_view(device: &ID3D12Device, heap: &ID3D12Heap) -> Option<(ID3D12Resource, usize)> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: HEAP,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a heap of ours, a buffer of its size at its start: buffers
+    // over the same memory need no aliasing barrier to be read or written
+    // by the CPU.
+    let placed = unsafe { device.CreatePlacedResource(heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) };
+    let buffer = placed.ok().and(made);
+    let mut at: *mut c_void = std::ptr::null_mut();
+    // SAFETY: a buffer of a write-back heap the CPU may map, mapped whole.
+    let mapped = buffer.as_ref().is_some_and(|b| unsafe { b.Map(0, None, Some(&mut at)) }.is_ok() && !at.is_null());
+    if !mapped {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("a shared heap could not be mapped whole for the CPU (said once)"));
+        return None;
+    }
+    Some((buffer?, at as usize))
 }
 
 impl Heap {
@@ -203,7 +239,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
-fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64, Option<usize>)> {
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -221,7 +257,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
-            return Some((h.heap.clone(), i, at));
+            let cpu = h.cpu.as_ref().map(|&(_, base)| base + at as usize);
+            return Some((h.heap.clone(), i, at, cpu));
         }
         if pool.refused {
             return None;
@@ -263,9 +300,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
+    let cpu = if kind == Kind::Shared { whole_view(device, &heap) } else { None };
+    let cpu_base = cpu.as_ref().map(|&(_, base)| base);
     let made = Heap {
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
+        cpu,
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -279,7 +319,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.len() - 1
         }
     };
-    Some((heap, number, 0))
+    Some((heap, number, 0, cpu_base))
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -389,7 +429,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = piece_len(size)?;
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at, _) = take(device, kind, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -459,6 +499,9 @@ pub(crate) struct Tiles {
     len: u64,
     kind: Kind,
     pool: crate::hostmem::Pool,
+    /// Where the CPU sees its first byte: a [`Kind::Shared`] heap's (its
+    /// mapping, [`Heap::cpu`]), valid while this is held.
+    cpu: Option<usize>,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -476,6 +519,12 @@ impl Tiles {
     pub(crate) fn at(&self) -> u64 {
         self.at
     }
+
+    /// Where the CPU reads and writes its bytes: a [`Kind::Shared`] heap's
+    /// piece, mapped; `None` for other kinds.
+    pub(crate) fn cpu(&self) -> Option<*mut u8> {
+        self.cpu.map(|at| at as *mut u8)
+    }
 }
 
 impl Drop for Tiles {
@@ -492,9 +541,9 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at, cpu) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
+    Some(Tiles { heap, number, at, len, kind, pool, cpu })
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the

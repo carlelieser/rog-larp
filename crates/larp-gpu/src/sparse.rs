@@ -381,6 +381,20 @@ impl Sparse {
         &self.resource
     }
 
+    /// Where the CPU reads and writes the byte at `at` (from its start), and
+    /// how many bytes from there lie on in the same chunk: where its chunk
+    /// has memory the CPU maps (`crate::heaps::Kind::Shared`). Valid while a
+    /// span over it is held.
+    pub(crate) fn cpu(&self, at: u64) -> Option<(*mut u8, u64)> {
+        let r = registry();
+        let entry = r.buffers.get(&self.id)?;
+        let c = u32::try_from(at / self.chunk).ok()?;
+        let base = entry.chunks.get(&c)?.tiles.cpu()?;
+        let within = at % self.chunk;
+        // SAFETY: inside the chunk's piece of its heap's mapping.
+        Some((unsafe { base.add(within as usize) }, self.chunk - within))
+    }
+
     /// A span of the `len` bytes at `at` (from its start): every chunk they touch counts a user
     /// more, and one with no memory takes a piece of a heap now. `None` (counted, said once)
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
@@ -397,7 +411,14 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            // Streamed geometry's chunks lie where the CPU writes them too
+            // when its bytes are held once (`crate::onecopy`).
+            let kind = if self.class == Class::Geometry && crate::onecopy::on() {
+                crate::heaps::Kind::Shared
+            } else {
+                crate::heaps::Kind::Card
+            };
+            match crate::heaps::tiles(&host.device, kind, self.class.pool(), self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));

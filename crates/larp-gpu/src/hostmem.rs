@@ -521,7 +521,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool) {
             0 => String::new(),
             n => format!("; {n} objects not counted (they took no private data)"),
         },
-        crate::cardmem::line(&a, kept)
+        format!("{}{}", crate::cardmem::line(&a, kept), crate::onecopy::line())
     ));
     if memory_line() {
         tracing::info!(process_private_mb = crate::host::private_bytes() >> 20, "{text}");

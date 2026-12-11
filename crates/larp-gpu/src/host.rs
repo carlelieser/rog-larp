@@ -14977,6 +14977,9 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// [`read`]; in place ([`crate::safecopy`]) only with `in_place` (the
 /// destination is memory of ours) and where the source is known readable.
 fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
+    // Arena pages whose bytes are held once by their pieces get them back
+    // first: the kernel's read fails on them (`crate::onecopy`).
+    crate::onecopy::ensure(src as usize, len);
     // In place, with no call into the system (`crate::safecopy`), where
     // the source is known readable; else the kernel, as before.
     if in_place && crate::safecopy::read(src, dst, len) {
@@ -15041,6 +15044,8 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // is copied in place, and checks that its destination is writable
     // first. So there the write is a read from the host copy into the
     // title page.
+    // As in `read_to`, for the destination.
+    crate::onecopy::ensure(dst as usize, len);
     let wine = on_wine();
     let write = |at: usize, n: usize| {
         let from = src.wrapping_add(at - dst as usize);
