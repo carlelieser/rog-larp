@@ -451,6 +451,104 @@ fn load_effects_beside(loader: &str) {
     }
 }
 
+/// A check in AMD's upscaler library of whether one of its FSR 4 models runs
+/// on a device: where it is, its first bytes, and the code put over them.
+struct ModelCheck {
+    rva: usize,
+    entry: &'static [u8],
+    answer: [u8; 3],
+}
+
+/// The upscaler library 4.1.2 (SDK 2.4.0) has FSR 4's INT8 model in two
+/// sizes, under one version id, and takes the first whose check passes: the
+/// full one on RDNA 3 desktop chips, the Lite one on a few APU families.
+/// With `LARP_FSR_MODEL=lite` the Lite model's check answers yes and the full
+/// one's no. On a Z1 Extreme (RDNA 3, told to the library as a desktop chip
+/// by Proton) 960x540 to 1920x1080 takes 3.9 ms with it, 5.5 to 6.8 without.
+const LITE_CHECKS: [ModelCheck; 2] = [
+    // The Lite model: `mov al, 1; ret`.
+    ModelCheck {
+        rva: 0x7CD0,
+        entry: &[
+            0x48, 0x83, 0xEC, 0x48, 0x48, 0x8B, 0xC2, 0x48, 0x85, 0xD2, 0x74, 0x5D,
+            0x48, 0x8D, 0x54, 0x24, 0x20, 0x48, 0x8B, 0xC8, 0xE8, 0x97, 0x3F, 0x00,
+            0x00, 0x8B, 0x54, 0x24, 0x34, 0x44, 0x0F, 0xB6, 0xC0, 0x8B, 0x44, 0x24,
+            0x30, 0x81, 0xFA, 0x96, 0x00, 0x00, 0x00,
+        ],
+        answer: [0xB0, 0x01, 0xC3],
+    },
+    // The full INT8 model: `xor al, al; ret`.
+    ModelCheck {
+        rva: 0x9960,
+        entry: &[
+            0x40, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x8B, 0x05, 0x93, 0x76, 0x63,
+            0x03, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x44, 0x24, 0x40, 0x48, 0x8B, 0xDA,
+            0x48, 0x85, 0xD2, 0x0F, 0x84, 0xB5, 0x00, 0x00,
+        ],
+        answer: [0x30, 0xC0, 0xC3],
+    },
+];
+
+/// Whether `LARP_FSR_MODEL` asks for the Lite model; any other word but
+/// `auto` is warned about.
+fn lite_asked(value: Option<&str>) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("lite") => true,
+        None | Some("" | "auto") => false,
+        Some(other) => {
+            tracing::warn!("LARP_FSR_MODEL={other} is neither lite nor auto: the FidelityFX runtime chooses the model");
+            false
+        }
+    }
+}
+
+/// Has the upscaler library loaded at `module` choose FSR 4's Lite model
+/// ([`LITE_CHECKS`]). Changes nothing unless both checks are the known ones.
+///
+/// # Safety
+/// `module` is a loaded library of `size` mapped bytes, none of whose code
+/// runs yet.
+unsafe fn choose_lite(module: usize, size: usize) -> Result<(), String> {
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    for check in &LITE_CHECKS {
+        let known = check.rva + check.entry.len() <= size
+            // SAFETY: inside the mapped library.
+            && unsafe { std::slice::from_raw_parts((module + check.rva) as *const u8, check.entry.len()) } == check.entry;
+        if !known {
+            return Err("not the upscaler library 4.1.2 of FidelityFX SDK 2.4.0".to_owned());
+        }
+    }
+    for check in &LITE_CHECKS {
+        let at = (module + check.rva) as *mut u8;
+        let mut old = 0;
+        // SAFETY: the library's own code, compared above; its protection is put back.
+        unsafe {
+            if VirtualProtect(at.cast(), check.answer.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return Err("its code could not be made writable".to_owned());
+            }
+            std::ptr::copy_nonoverlapping(check.answer.as_ptr(), at, check.answer.len());
+            VirtualProtect(at.cast(), check.answer.len(), old, &mut old);
+        }
+    }
+    Ok(())
+}
+
+/// [`choose_lite`] on the upscaler library, if it is loaded.
+fn choose_lite_loaded() -> Result<(), String> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let name = wide(EFFECTS[0]);
+    // SAFETY: a terminated name; the module stays loaded for the run.
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) } as usize;
+    if module == 0 {
+        return Err(format!("{} is not loaded", EFFECTS[0]));
+    }
+    // SAFETY: a loaded library's headers (`SizeOfImage`), and no context was made yet.
+    unsafe {
+        let pe = module + ((module + 0x3C) as *const u32).read_unaligned() as usize;
+        choose_lite(module, ((pe + 0x50) as *const u32).read_unaligned() as usize)
+    }
+}
+
 fn load(library: Library) -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
@@ -460,6 +558,12 @@ fn load(library: Library) -> Result<String, String> {
     }
     if library == Library::Amd {
         load_effects_beside(&path);
+        if lite_asked(std::env::var("LARP_FSR_MODEL").ok().as_deref()) {
+            match choose_lite_loaded() {
+                Ok(()) => tracing::info!("FSR: FSR 4 runs its INT8 Lite model (LARP_FSR_MODEL=lite)"),
+                Err(e) => tracing::warn!("FSR: LARP_FSR_MODEL=lite not done: {e}; the runtime chooses the model"),
+            }
+        }
     }
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the libraries the
@@ -539,5 +643,45 @@ mod path_tests {
             library_path_in(Library::Ditto, quoted).as_deref(),
             Ok(r"D:\My Games\dittosr\amd_fidelityfx_dx12.dll")
         );
+    }
+}
+
+#[cfg(test)]
+mod lite_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_word_lite_asks_for_the_lite_model() {
+        assert!(lite_asked(Some(" Lite ")));
+        for other in [None, Some(""), Some("auto"), Some("full")] {
+            assert!(!lite_asked(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_library_with_one_unknown_check_is_left_as_it_is() {
+        let mut image = vec![0u8; 0xA000];
+        let lite = &LITE_CHECKS[0];
+        image[lite.rva..lite.rva + lite.entry.len()].copy_from_slice(lite.entry);
+        let before = image.clone();
+        // SAFETY: our own bytes.
+        assert!(unsafe { choose_lite(image.as_ptr() as usize, image.len()) }.is_err());
+        // SAFETY: as above, cut short before the checks.
+        assert!(unsafe { choose_lite(image.as_ptr() as usize, 0x1000) }.is_err());
+        assert!(image == before);
+    }
+
+    #[test]
+    #[ignore = "needs AMD's upscaler library (its path in LARP_TEST_FSR_UPSCALER)"]
+    fn the_shipped_library_is_made_to_choose_lite() {
+        let path = wide(&std::env::var("LARP_TEST_FSR_UPSCALER").expect("the path"));
+        // SAFETY: a terminated path.
+        let module = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(path.as_ptr()) } as usize;
+        assert_ne!(module, 0);
+        assert_eq!(choose_lite_loaded(), Ok(()));
+        for check in &LITE_CHECKS {
+            // SAFETY: the loaded library's code.
+            assert_eq!(unsafe { std::slice::from_raw_parts((module + check.rva) as *const u8, 3) }, check.answer);
+        }
     }
 }
