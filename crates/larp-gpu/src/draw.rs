@@ -4838,19 +4838,19 @@ impl State {
     }
 
     /// The picture's depth, for an image of reflections of `size` (half the
-    /// picture's). In cutscenes the miss program's place holds none, but
-    /// another of the frame's table does.
+    /// picture's), by its place in the frame's table
+    /// (`crate::norays::depth_places`).
     fn picture_depth(&self, size: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
-        use crate::norays::{MISS_DEPTH, depth_read};
+        use crate::norays::{depth_places, depth_read};
         let fits = |d: &D3D12_RESOURCE_DESC| {
             depth_read(d.Format).is_some()
                 && d.Width.abs_diff(size.Width * 2) <= 1
                 && u64::from(d.Height).abs_diff(u64::from(size.Height) * 2) <= 1
         };
-        std::iter::once(MISS_DEPTH)
-            .chain((0..1600u32).step_by(8).map(|offset| (0, offset)))
-            .find_map(|at| self.table_image(at).filter(|(_, d)| fits(d)))
-            .map(|(r, _)| r)
+        let (place, (depth, d)) =
+            depth_places().find_map(|at| Some((at, self.table_image((0, at)).filter(|(_, d)| fits(d))?)))?;
+        once!(place, format = d.Format.0, "ray tracing off: the scene's depth for reflections");
+        Some(depth)
     }
 
     /// What the estimate writes over the sky's light on see-through surfaces.

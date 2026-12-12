@@ -196,9 +196,21 @@ pub(crate) const DEPTH: u32 = 59;
 /// Where `CS_CacheScreenSpaceRadiance` writes (slot and place).
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the miss program writes the reflected light (half the picture's
-/// size) and reads the depth it is given.
+/// size).
 pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
-pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
+/// Places of the scene's depth in the table the reflections' programs have at
+/// slot 0: as the scene has it, and a copy with a flag in its sign.
+const SCENE_DEPTHS: [u32; 2] = [752, 808];
+/// There too, of the picture's size and a depth's format, but only there
+/// with water in view: the depth of the water's surface (the programs take
+/// the water's height from it), 0 wherever there is none. Taken for the
+/// scene's, all of the picture is sky and nothing is reflected.
+const WATER_DEPTHS: [u32; 2] = [1000, 608];
+/// Where to look for the scene's depth in that table, in turn.
+pub(crate) fn depth_places() -> impl Iterator<Item = u32> {
+    let others = (0..1600).step_by(8).filter(|at| !WATER_DEPTHS.contains(at) && !SCENE_DEPTHS.contains(at));
+    SCENE_DEPTHS.into_iter().chain(others)
+}
 /// Of the program that gives see-through surfaces the probes' light or the
 /// sky's: the register of its image of light, of what is asked for each of
 /// its texels (a direction, and at the top which program is to answer), and
@@ -428,7 +440,8 @@ bool broken(float3 c) { return any((asuint(c) & 0x7f800000u) == 0x7f800000u); }
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
-    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    // One of the title's copies has a flag in the sign ([`SCENE_DEPTHS`]).
+    float d = abs(depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0)));
     float z = min(near / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
@@ -1310,6 +1323,14 @@ mod tests {
         }
     }
 
+    /// The water's depth is never taken for the scene's.
+    #[test]
+    fn the_scenes_depth_first_and_never_the_waters() {
+        let places: Vec<u32> = depth_places().collect();
+        assert_eq!(places[..2], [752, 808]);
+        assert!(!places.contains(&1000) && !places.contains(&608));
+    }
+
     /// Every eight cells around a point have one whose room a draw takes, and
     /// all name that room's probe, with the bit of a cell without one clear.
     #[test]
@@ -1474,6 +1495,13 @@ mod tests {
         let asked = filled(DXGI_FORMAT_R32_UINT, half, true, &|x, _| if x < WIDE / 4 { 2 << 29 | 0x80_0800 } else { 0x80_0800 });
         let blue = 0x1e0 << 22;
         let mirrored = filled(DXGI_FORMAT_R11G11B10_FLOAT, half, true, &|_, _| blue);
+        // Reflections by the depth of water that is nowhere, and by the
+        // scene's with the flag in its sign.
+        let dry = filled(DXGI_FORMAT_R32_FLOAT, (WIDE, HIGH), false, &|_, _| 0);
+        let signed = filled(DXGI_FORMAT_R32_FLOAT, (WIDE, HIGH), false, &|_, y| {
+            if y < sky { 0 } else { (-0.1f32 / 4.0).to_bits() }
+        });
+        let [by_water, by_signed] = [0; 2].map(|_| filled(DXGI_FORMAT_R11G11B10_FLOAT, half, true, &|_, _| 0));
         // An exposure of 2, and readers that multiply a probe by 4.
         let (exposure, data) = host.upload_buffer(Pool::Upload, 16).expect("an upload buffer");
         // SAFETY: inside the mapped buffer.
@@ -1489,6 +1517,8 @@ mod tests {
                 far: None,
             },
             Work::Miss { depth: depth.clone(), image: reflected.clone() },
+            Work::Miss { depth: dry, image: by_water.clone() },
+            Work::Miss { depth: signed, image: by_signed.clone() },
             Work::Sky { depth, surface, asked, image: mirrored.clone() },
         ] {
             let list = host.new_list().unwrap();
@@ -1566,6 +1596,8 @@ mod tests {
         let mid = reflected[(200 * WIDE / 2 + 50) as usize];
         println!("reflected {mid:#x}");
         assert!(mid & 0x7ff > 0x200, "no reflected red on the left: {mid:#x}");
+        assert!(read(&by_water, half).iter().all(|&v| v == 0), "by the water's depth something is reflected");
+        assert_eq!(read(&by_signed, half), reflected, "the flag in the depth's sign changes the reflections");
         let mirrored = read(&mirrored, half);
         let (probes, rays) = (mirrored[(200 * WIDE / 2 + 50) as usize], mirrored[(200 * WIDE / 2 + 400) as usize]);
         println!("see-through {probes:#x}, left to rays {rays:#x}");
