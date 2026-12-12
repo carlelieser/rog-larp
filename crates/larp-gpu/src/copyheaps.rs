@@ -81,7 +81,8 @@ struct Filling {
     cutter: Cutter,
 }
 
-static FILLING: Mutex<Option<Filling>> = Mutex::new(None);
+/// By whether the CPU maps it (`crate::host::Host::direct_writes`).
+static FILLING: [Mutex<Option<Filling>>; 2] = [const { Mutex::new(None) }; 2];
 
 /// Copies placed in heaps here, heaps made, and copies made committed for a
 /// place refused.
@@ -91,14 +92,14 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// A place for a copy of `size` bytes: a heap and the offset in it. A new
 /// heap where the one being filled has no room.
-fn place(size: u64) -> Option<(ID3D12Heap, u64)> {
-    let mut filling = FILLING.lock().unwrap_or_else(|e| e.into_inner());
+fn place(size: u64, mapped: bool) -> Option<(ID3D12Heap, u64)> {
+    let mut filling = FILLING[usize::from(mapped)].lock().unwrap_or_else(|e| e.into_inner());
     if let Some(f) = filling.as_mut()
         && let Some(offset) = f.cutter.cut(size)
     {
         return Some((f.heap.clone(), offset));
     }
-    let heap = crate::host::host()?.buffer_heap(Pool::Copies, SLAB)?;
+    let heap = crate::host::host()?.buffer_heap(Pool::Copies, SLAB, mapped)?;
     crate::host::name(&heap, || "small host copies, a heap of them".to_owned());
     if HEAPS.fetch_add(1, Relaxed) == 0 {
         tracing::info!(
@@ -119,12 +120,17 @@ fn place(size: u64) -> Option<(ID3D12Heap, u64)> {
 /// The buffer of a copy of `size` bytes, placed by `make` in a heap shared
 /// with other copies at the offset given, where copies are packed
 /// (`crate::cardmem::pack_copies`) and it is small enough. `None` where it
-/// is not packed: the caller makes it committed.
-pub(crate) fn buffer(size: u64, make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+/// is not packed: the caller makes it committed. With `mapped` the heap is
+/// one the CPU maps.
+pub(crate) fn buffer(
+    size: u64,
+    mapped: bool,
+    make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>,
+) -> Option<ID3D12Resource> {
     if !packed(size) || !crate::cardmem::pack_copies() {
         return None;
     }
-    let placed = place(size).and_then(|(heap, offset)| make(&heap, offset).filter(|buffer| hold(buffer, &heap)));
+    let placed = place(size, mapped).and_then(|(heap, offset)| make(&heap, offset).filter(|buffer| hold(buffer, &heap)));
     match placed {
         Some(_) => PLACED.fetch_add(1, Relaxed),
         None => REFUSED.fetch_add(1, Relaxed),

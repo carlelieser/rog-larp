@@ -18978,6 +18978,64 @@ impl Host {
         }
     }
 
+    /// Whether the CPU writes the copies it feeds (the fed graphics heap,
+    /// buffer objects, taken buffers) in place, in the card's memory it maps,
+    /// instead of into upload memory the copy queue copies from.
+    ///
+    /// On a card that shares the PC's memory those are the same memory, and
+    /// the copy was the same bytes moved twice: on a ROG Ally 51 MB in 1,600
+    /// copies a frame. (The waits on the copy queue cost nothing of their
+    /// own in that run: the card stood 0.50 ms before each submission of the
+    /// layer's, behind such a wait or not.) The bytes land earlier than by
+    /// the copy queue, which waited for no submission either
+    /// ([`Host::copy_send`]): what keeps a list still to run from them is
+    /// the title's own order in both, as on the console, where the CPU
+    /// writes the memory the card reads.
+    ///
+    /// Where the host is UMA and has GPU upload heaps;
+    /// `LARP_UMA_DIRECT_WRITES=0` keeps the copies.
+    pub(crate) fn direct_writes(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            if !self.is_uma() {
+                return false;
+            }
+            if std::env::var_os("LARP_UMA_DIRECT_WRITES").is_some() && !larp_core::switch::on("LARP_UMA_DIRECT_WRITES") {
+                tracing::info!("LARP_UMA_DIRECT_WRITES=0: the CPU's bytes go to the card's copies by the copy queue");
+                return false;
+            }
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: a plain query into a struct of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            let on = asked.is_ok() && options.GPUUploadHeapSupported.as_bool();
+            if on {
+                tracing::info!(
+                    "the card shares the PC's memory: the CPU writes the graphics heap's, buffer objects' and taken \
+                     buffers' bytes in place, with no copy on the copy queue (LARP_UMA_DIRECT_WRITES=0 for the copies)"
+                );
+            }
+            on
+        })
+    }
+
+    /// The bytes of `buffer`, of a heap made `mapped`, as the CPU sees them
+    /// (write-combined: to write, not to read), for as long as it lives.
+    pub(crate) fn written_in_place(buffer: &ID3D12Resource) -> Option<*mut u8> {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: mapping a live buffer whole; a buffer stays mapped until
+        // it is destroyed.
+        match unsafe { buffer.Map(0, None, Some(&mut data)) } {
+            Ok(()) if !data.is_null() => Some(data.cast()),
+            _ => None,
+        }
+    }
+
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state, counted in `pool`
     /// (`crate::hostmem`).
@@ -19037,6 +19095,7 @@ impl Host {
         &self,
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
+        mapped: bool,
     ) -> Option<ID3D12Resource> {
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = D3D12_RESOURCE_DESC1 {
@@ -19059,7 +19118,7 @@ impl Host {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
-                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let heap = D3D12_HEAP_PROPERTIES { Type: card_heap_type(mapped), ..Default::default() };
                 device.CreateCommittedResource3(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
@@ -19094,16 +19153,17 @@ impl Host {
     /// placed in the heap shows the same bytes from another first byte
     /// ([`Host::uav_buffer_from`]), also one from below the buffer's.
     /// Zeroed, as a committed buffer is: the heap is new and made zeroed.
-    /// The heap is counted in `pool` (`crate::hostmem`).
+    /// The heap is counted in `pool` (`crate::hostmem`). With `mapped` the
+    /// CPU may map the buffer ([`Host::direct_writes`]).
     #[track_caller]
-    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64, lead: u64, mapped: bool) -> Option<(ID3D12Resource, ID3D12Heap)> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: lead.saturating_add(size).max(1),
             Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
+                Type: card_heap_type(mapped),
                 ..Default::default()
             },
             Alignment: 0,
@@ -19129,16 +19189,17 @@ impl Host {
     /// A heap of `bytes` in the card's memory for buffers only, made zeroed,
     /// counted in `pool` (`crate::hostmem`) until the host destroys it: for
     /// buffers placed in it by its maker ([`Host::uav_buffer_from`],
-    /// [`Host::owned_title_buffer`]).
+    /// [`Host::owned_title_buffer`]). With `mapped` the CPU may map them
+    /// ([`Host::direct_writes`]).
     #[track_caller]
-    pub(crate) fn buffer_heap(&self, pool: Pool, bytes: u64) -> Option<ID3D12Heap> {
+    pub(crate) fn buffer_heap(&self, pool: Pool, bytes: u64, mapped: bool) -> Option<ID3D12Heap> {
         crate::made::at("card heap", bytes);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(bytes, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: bytes.max(1),
             Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
+                Type: card_heap_type(mapped),
                 ..Default::default()
             },
             Alignment: 0,
@@ -19192,6 +19253,12 @@ impl Host {
             }
         }
     }
+}
+
+/// The heap type of buffers in the card's memory, `mapped` for ones the CPU
+/// maps ([`Host::direct_writes`]).
+fn card_heap_type(mapped: bool) -> D3D12_HEAP_TYPE {
+    if mapped { D3D12_HEAP_TYPE_GPU_UPLOAD } else { D3D12_HEAP_TYPE_DEFAULT }
 }
 
 /// For adapters without device-removed data (the software one): the last

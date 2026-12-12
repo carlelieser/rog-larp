@@ -11,7 +11,9 @@
 //! caller's thread, and a copy of them into the card buffer is queued.
 //! Ahead of every host submission the copies queued so far go to the copy
 //! queue (`crate::host`, `Host::copy_send`), and the submission's queue
-//! waits for them (`Host::behind_copies`). Nothing comes back from the card
+//! waits for them (`Host::behind_copies`). On a card that shares the PC's
+//! memory the CPU writes the bytes straight into the card buffer instead, and
+//! nothing is queued or waited for (`Host::direct_writes`). Nothing comes back from the card
 //! and nothing is compared: the card's own writes live in the card buffer
 //! alone, and the ranges the card alone writes (the title's frame heaps 4
 //! and 5, [`cards_own`]) are never a copy's destination.
@@ -488,6 +490,9 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
+    /// Where the CPU writes the card buffer in place (its address; 0: the
+    /// bytes go by upload memory and the copy queue). Set at the fill.
+    direct: usize,
     queued: Vec<Queued>,
     pending_small: Vec<SmallWrite>,
     pending_min_at: u64,
@@ -514,6 +519,7 @@ struct Feed {
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
+    direct: 0,
     queued: Vec::new(),
     pending_small: Vec::new(),
     pending_min_at: u64::MAX,
@@ -794,6 +800,22 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
+        if self.direct != 0 {
+            // Taken in one section of the lock, so a later announcement's
+            // bytes land later. (With the check: into the model, from there.)
+            let into = (self.direct + (from - start)) as *mut u8;
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[from - start..to - start];
+                take(from, beside.as_mut_ptr(), byte_len);
+                // SAFETY: the card buffer's mapping, which holds the heap's
+                // range, apart from the model.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), into, byte_len) };
+                return Ok(());
+            }
+            take(from, into, byte_len);
+            return Ok(());
+        }
         if coalesce_on() && byte_len <= SMALL_MAX {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
@@ -886,6 +908,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
+        feed.direct = shadow.direct().map_or(0, |p| p as usize);
         if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
@@ -920,7 +943,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         drop(made);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+             title's announcements {}; nothing compared, nothing fetched back, no guards",
+            if shadow.direct().is_some() { "in place" } else { "through the copy queue" }
         );
         return true;
     }
