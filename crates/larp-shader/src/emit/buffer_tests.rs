@@ -1262,7 +1262,10 @@ mod gpu {
                 let lo_bits = if f32::from_bits(c1).total_cmp(&f32::from_bits(c2)).is_le() { c1 } else { c2 };
                 for ((_, b_res), (backend, f_res)) in base.iter().zip(fast.iter()) {
                     for (&[a, ..], (&g0, &g1)) in single_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
-                        if f32::from_bits(a).is_nan() {
+                        if (c1 | c2) & 0x7FFF_FFFF == 0 {
+                            // Between -0 and +0 the clamp is not used.
+                            assert_eq!(g1, g0, "{backend} med3 {label} input {a:#010x}: fast={g1:#010x}, base={g0:#010x}");
+                        } else if f32::from_bits(a).is_nan() {
                             if (lo_bits & 0x7FFF_FFFF) == 0 && (c2 & 0x7FFF_FFFF) == 0 && *backend == "warp" {
                                 assert_eq!(g1 & 0x7FFF_FFFF, 0, "warp med3 {label} NaN input {a:#010x}: got {g1:#010x}");
                             } else {
@@ -1330,20 +1333,23 @@ mod gpu {
         }
 
         #[test]
-        fn wave32_non_nvidia_keeps_host_float_disabled_while_nvidia_enables_it() {
-            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, false), 0);
-            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, true), 0b111);
-            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b101, true), 0b101);
+        fn the_float_fast_paths_go_by_the_hosts_vendor() {
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, false, false), 0);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, true, false), 0b111);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b101, true, false), 0b101);
+            // AMD: not `legacy_mul`'s, whose full form Mesa makes one instruction.
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, false, true), 0b101);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0, false, true), 0);
 
             let max_body = [vop2(0x10, 0, 2, vgpr(1))];
             let prev_wave = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(true));
             let base_w32 = with_float_bits(0, || build_valu_cs(&max_body).dxil);
             let non_nv_w32 = with_float_bits(
-                crate::emit::lower::resolve_host_float_bits(0b111, false),
+                crate::emit::lower::resolve_host_float_bits(0b111, false, false),
                 || build_valu_cs(&max_body).dxil,
             );
             let nv_w32 = with_float_bits(
-                crate::emit::lower::resolve_host_float_bits(0b111, true),
+                crate::emit::lower::resolve_host_float_bits(0b111, true, false),
                 || build_valu_cs(&max_body).dxil,
             );
             crate::emit::lower::TEST_HOST_WAVE32.set(prev_wave);

@@ -3370,17 +3370,16 @@ fn create() -> windows::core::Result<Host> {
         }
         crate::vramtrace::set_adapter(adapter.as_ref());
         // NVIDIA's graphics stages read user data at rows the driver cannot know
-        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
-        // `LARP_HOST_FLOAT` only acts there too.
+        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
         let nvidia = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
-        if nvidia && larp_shader::emit::host_float_bits() != 0 {
+        if larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
-                "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+                "the host's own float forms (LARP_HOST_FLOAT: 1 FMax/FMin, 2 legacy_mul (NVIDIA), 4 med3 clamp)"
             );
         }
         if native {

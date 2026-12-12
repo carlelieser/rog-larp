@@ -4555,13 +4555,22 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.replace(bits)
 }
 
-pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
-    if is_nvidia { raw_bits & 0b111 } else { 0 }
+/// The float fast-paths a host takes of `raw_bits`. NVIDIA: all. AMD: the maximum and
+/// minimum (bit 0) and the clamp (bit 2), whose instructions are the console's own:
+/// `v_max_f32` and `v_min_f32` order -0 below +0, and Mesa makes the clamp one
+/// `v_med3_f32`. Not `legacy_mul`'s (bit 1): Mesa makes `v_mul_legacy_f32`'s equivalent of
+/// the form with both compares, which the shortcut takes one of. Other hosts: none.
+pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool, is_amd: bool) -> u32 {
+    match (is_nvidia, is_amd) {
+        (true, _) => raw_bits & 0b111,
+        (_, true) => raw_bits & 0b101,
+        _ => 0,
+    }
 }
 
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Defaults to `7` (`0b111`) on NVIDIA (and `0` on non-NVIDIA
-/// via [`resolve_host_float_bits`]); override with `LARP_HOST_FLOAT=0` (off) or `1..7`.
+/// bit 2: med3 clamp). Defaults to every one the host takes
+/// ([`resolve_host_float_bits`]); override with `LARP_HOST_FLOAT=0` (off) or `1..7`.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
@@ -4580,7 +4589,7 @@ pub fn host_float_bits() -> u32 {
             }
         }).unwrap_or(0b111)
     });
-    resolve_host_float_bits(bits, host_nvidia())
+    resolve_host_float_bits(bits, host_nvidia(), host_is_amd())
 }
 
 #[cfg(test)]
@@ -4604,8 +4613,8 @@ thread_local! {
 }
 
 /// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
-/// user-data rows (`super::shader::USER_ZERO` says why), and `LARP_HOST_FLOAT` acts only
-/// there ([`host_float_bits`]).
+/// user-data rows (`super::shader::USER_ZERO` says why), and take every float fast-path
+/// ([`host_float_bits`]).
 pub fn set_host_nvidia(nvidia: bool) {
     HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
 }
@@ -7581,7 +7590,7 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        // NVIDIA native FMax/FMin (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4).
+        // The host's own FMax/FMin, NVIDIA's and AMD's (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4).
         // Also unconditionally skip the 9-op -0/+0 ordering fixup whenever (-0, +0) is
         // impossible: identical operands, either operand a non-zero non-subnormal constant,
         // or both operands provably non-negative (sign bit 0).
@@ -7890,6 +7899,8 @@ impl<'a> Lower<'a> {
             if let Some((v, k1, k2, x, y)) = ordered
                 && !x.is_nan()
                 && !y.is_nan()
+                // (between -0 and +0 RADV gives a NaN's clamp the other zero)
+                && (x != 0.0 || y != 0.0)
             {
                 let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
                 let raised = self.binary(35, v, lo);
