@@ -34,9 +34,21 @@
 //!   ([`Role::Sky`]);
 //! - the pixel programs of see-through surfaces look the light around them up
 //!   in the world's cache themselves, and here every look-up found nothing:
-//!   in the shade they were black (the screen of the phone). They are lent a
-//!   cache of one probe, the estimate's mean light ([`Reader`], [`lent`]).
-//!   The title's own cache stays as it is.
+//!   in the shade they were black. They are lent a cache of two probes
+//!   ([`Reader`], [`lent`]): the title's own light of the open at the camera,
+//!   and for rooms the estimate's mean. The title's own cache stays as it is.
+//!
+//! In the open the light is the title's, not the estimate ([`Far`]). It
+//! keeps a map of the light around the camera, worked out without rays from
+//! the sky and the sunlit ground (`CS_AmbientMap*`, `CS_LightMap`): 7 layers
+//! that are the 27 coefficients of a probe, by place. Its own resolves take
+//! it wherever their caches of rays end. What the camera looks at does not
+//! change it. The estimate, which does follow the camera, is left to rooms
+//! (bit 3 of the stencil plane, as the title's final gather reads it).
+//!
+//! The estimate lights the picture it is worked out from, so its share of
+//! that light must not be above 1 ([`SHARE`]): at 1.8, a view that sends back
+//! over 5/9 of its light grew brighter every frame, until all was white fog.
 //!
 //! The estimate is from Victory's GTX 1660 fork (`ambient.rs`, GPL-3.0-or-
 //! later) as larpcity/larp#3083 and #3084 ported it; the shade in creases is
@@ -56,6 +68,15 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
 
 use crate::host::{HostList, host};
+
+macro_rules! once {
+    ($($args:tt)*) => {{
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::warn!($($args)*);
+        }
+    }};
+}
 
 /// Whether this run traces rays, once it is said.
 static ON: OnceLock<bool> = OnceLock::new();
@@ -81,6 +102,9 @@ pub(crate) fn off() -> bool {
 pub(crate) enum Role {
     /// Not run.
     Skip,
+    /// Not run; the frame's table it is given has the title's light of the
+    /// open for the resolve ([`Far`]).
+    Table,
     /// The estimate's light is written in its place.
     Resolve,
     /// Run, and the light it keeps is taken for the estimate.
@@ -122,6 +146,9 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 }
 
 fn named(name: &[u8]) -> Option<Role> {
+    if name.starts_with(b"CS_ScreenProbes_ResolveGBuffer_") {
+        return Some(Role::Table);
+    }
     if name.starts_with(b"CS_ScreenProbes_TemporalResolve_") {
         return Some(Role::Resolve);
     }
@@ -220,15 +247,17 @@ pub(crate) fn reader(used: &[larp_shader::UsedResource]) -> Option<Reader> {
     Some(Reader { drawn: (drawn.slot, drawn.table_offset_dwords) })
 }
 
-/// What cell `i` says for a draw in `room`: the first probe, in that room.
+/// What cell `i` says for a draw in `room`: a probe, in that room.
 /// Of eight cells around a point half have each parity, so where the room is
 /// not known every other cell says outside and the rest some room.
+/// The first probe is the open's, the second the rooms'.
 fn cell(room: u32, i: usize) -> u32 {
+    let inside = |room: u32| room << 17 | u32::from(room != 0);
     match room & UNKNOWN_ROOM {
         VEHICLE => 1 << 31,
         ANY_ROOM => 0,
-        UNKNOWN_ROOM => ((i & 1) as u32) << 17,
-        room => (room & 0xfff) << 17,
+        UNKNOWN_ROOM => inside((i & 1) as u32),
+        room => inside(room & 0xfff),
     }
 }
 
@@ -248,10 +277,10 @@ pub(crate) fn lent() -> Option<Lent> {
         return None;
     }
     let pass = pass()?;
-    Some(Lent { probe: pass.probe.clone(), probe_bytes: 64, sight: pass.sight.clone() })
+    Some(Lent { probe: pass.probe.clone(), probe_bytes: 2 * 56, sight: pass.sight.clone() })
 }
 
-/// Cells (a multiple of two) that all have the probe lent, in `room`. The
+/// Cells (a multiple of two) that all have a probe lent, in `room`. The
 /// rooms drawn last are kept; a list keeps those it reads.
 pub(crate) fn cells(room: u32, count: usize) -> Option<(ID3D12Resource, u32)> {
     const ROOMS: usize = 32;
@@ -283,6 +312,61 @@ pub(crate) fn cells(room: u32, count: usize) -> Option<(ID3D12Resource, u32)> {
     Some((buffer, count as u32))
 }
 
+/// Places of the title's map of the light in the open and what its readers
+/// need with it, in the table all `CS_ScreenProbes_*` have at slot 0: the map
+/// and the frame's constants (a structure of [`FRAME_BYTES`]); the exposure;
+/// the stencil plane (bit 3 of its second channel: inside a room).
+pub(crate) const FAR_MAP: u32 = 552;
+pub(crate) const FRAME: u32 = 224;
+pub(crate) const FRAME_BYTES: u64 = 2044;
+pub(crate) const FAR_EXPOSURE: u32 = 184;
+pub(crate) const STENCIL: u32 = 464;
+/// In the frame's constants: where the map lies (offset and scale of a place
+/// relative to the camera), then at 0x7e0 the light the title adds in rooms.
+pub(crate) const FRAME_MAP: u64 = 0x7cc;
+/// By register, at slot 1 of the resolve: the camera (a structure of 288
+/// bytes), the surfaces' normals, and the probes' constants, with the
+/// distances of the rooms' light from [`ROOM_LIGHT`] on.
+pub(crate) const CAMERA: u32 = 16;
+pub(crate) const NORMALS: u32 = 397;
+pub(crate) const PROBE_CONSTANTS: u32 = 3;
+pub(crate) const ROOM_LIGHT: u64 = 0x1a0;
+
+/// The table last noted and the frame it was for.
+static NOTED: Mutex<(u64, u64)> = Mutex::new((0, u64::MAX));
+
+/// The frame's table (slot 0) of a program left out that reads the map.
+pub(crate) fn note_table(table: u64) {
+    *NOTED.lock().unwrap_or_else(|e| e.into_inner()) = (table, crate::queue::presented());
+}
+
+/// That table, if it is of this frame.
+pub(crate) fn noted_table() -> Option<u64> {
+    let (table, frame) = *NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    (frame == crate::queue::presented()).then_some(table)
+}
+
+/// A texture of [`Far`]: the title's view of it (a test's: all of a texture).
+#[derive(Debug)]
+pub(crate) enum Seen {
+    Title(crate::descriptor::View),
+    #[cfg(test)]
+    Whole(ID3D12Resource),
+}
+
+/// The title's own light of the open, for the resolve to take.
+pub(crate) struct Far {
+    /// The title's views of the map, the stencil plane and the normals.
+    pub(crate) views: [Seen; 3],
+    /// Host addresses: the frame's constants from [`FRAME_MAP`] on, the
+    /// camera, the exposure, and the probes' constants from [`ROOM_LIGHT`] on
+    /// (none: the title's light in rooms is left out).
+    pub(crate) frame: u64,
+    pub(crate) camera: u64,
+    pub(crate) exposure: u64,
+    pub(crate) room_light: Option<u64>,
+}
+
 /// The format a shader reads the see-through surfaces' depth as, and whether
 /// that is one of floats.
 pub(crate) fn surface_read(format: DXGI_FORMAT) -> Option<(DXGI_FORMAT, bool)> {
@@ -297,9 +381,10 @@ pub(crate) fn surface_read(format: DXGI_FORMAT) -> Option<(DXGI_FORMAT, bool)> {
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
 
-/// The share of the estimate the light takes (Victory's GTX 1660 preset; the
-/// estimate alone is dark, as it has one bounce), and reflections'.
-const SHARE: f32 = 1.8;
+/// The share of the estimate the light takes, and reflections'. Not above 1:
+/// the picture the estimate is worked out from has this light in it, so that
+/// it has every bounce already, and with more it feeds itself.
+const SHARE: f32 = 1.0;
 const REFLECTED: f32 = 1.0;
 /// Strength and radius (metres) of the shade in creases.
 const SHADE: [f32; 2] = [1.0, 0.6];
@@ -323,13 +408,18 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float fresh; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float unused;
+    float follow;
+    // Bit 0: the title's map of the light in the open is there; bit 1: the
+    // light it adds in rooms is; bit 2: the frame's exposure is.
+    uint has;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
-// CELLS + 1 on where they are.
+// CELLS + 1 on where they are, and last the slow mean without exposure.
 RWStructuredBuffer<float4> cells : register(u1);
-// Three a point: red, green and blue, each a mean and a direction.
+#define MEAN (2 * CELLS + 1)
+// Four a point: red, green and blue, each a mean and a direction; then 1 for
+// a point in the open.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
@@ -343,6 +433,74 @@ float3 seen(int2 p, float2 size) {
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
+
+#if defined(FAR) || defined(KEEP)
+// The frame's exposure: in y what the picture's light is multiplied by, in z
+// what a reader of the world's cache or of the map multiplies a probe by.
+StructuredBuffer<float4> exposure : register(t2);
+#endif
+
+#ifdef FAR
+StructuredBuffer<float> frame : register(t3);
+StructuredBuffer<float> camera : register(t4);
+StructuredBuffer<float> room_light : register(t5);
+Texture2DArray<float4> far_map : register(t6);
+Texture2D<uint2> stencil : register(t7);
+Texture2D<float4> normals : register(t8);
+static const float PI = 3.14159265;
+
+bool open_at(int2 p) { return (has & 1) != 0 && (stencil.Load(int3(p, 0)).y & 8) == 0; }
+
+// The camera's axes in the world (z up), as the place on the picture (-1 to
+// 1, up positive) and the distance take them.
+float3 axis_x() { return float3(camera[4], camera[7], camera[10]); }
+float3 axis_y() { return float3(camera[5], camera[8], camera[11]); }
+float3 axis_z() { return float3(camera[6], camera[9], camera[12]); }
+
+// The point seen at a texel, in the world's axes from the camera.
+float3 from_camera(int2 p, float2 size) {
+    float z = camera[2] / (camera[3] + 1.0 - depth.Load(int3(p, 0)));
+    float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
+    return z * (axis_x() * ndc.x - axis_y() * ndc.y + axis_z());
+}
+
+struct Probe { float4 c[7]; };
+// The map at a place relative to the camera.
+Probe far_at(float2 place) {
+    uint w, h, layers;
+    far_map.GetDimensions(w, h, layers);
+    float2 size = float2(w, h);
+    float2 at = clamp((place * frame[2] + float2(frame[0], frame[1])) * size - 0.5, 0.0, size - 1.0);
+    int2 a = int2(floor(at));
+    int2 b = min(a + 1, int2(size) - 1);
+    float2 f = at - float2(a);
+    Probe found;
+    for (int k = 0; k < 7; k++) {
+        float4 c = lerp(lerp(far_map.Load(int4(a, k, 0)), far_map.Load(int4(b.x, a.y, k, 0)), f.x),
+                        lerp(far_map.Load(int4(a.x, b.y, k, 0)), far_map.Load(int4(b, k, 0)), f.x), f.y);
+        found.c[k] = any((asuint(c) & 0x7f800000u) == 0x7f800000u) ? 0.0 : c;
+    }
+    return found;
+}
+// What falls on a surface of normal `n`, as the title's resolves work it out
+// of such a probe: the first three coefficients are the mean's, then those
+// of x, y, z, xz, yz, xy by colour, and of z squared.
+float3 falls(Probe p, float3 n) {
+    float3 m = 0.886227 * p.c[0].rgb;
+    m += 1.023328 * n.x * float3(p.c[0].w, p.c[1].w, p.c[2].w);
+    m += 1.023328 * n.y * p.c[1].rgb;
+    m += 1.023328 * n.z * p.c[2].rgb;
+    // The three products as one: written one by one, Wine's compiler takes
+    // the first (x and z) for the second (y and z) too.
+    float3 two = n.xyx * n.zzy * 0.858086;
+    m += two.x * p.c[3].rgb;
+    m += two.y * p.c[4].rgb;
+    m += two.z * p.c[5].rgb;
+    m += 0.429043 * (n.x * n.x - n.y * n.y) * float3(p.c[3].w, p.c[4].w, p.c[5].w);
+    m += (0.743125 * n.z * n.z - 0.247708) * p.c[6].rgb;
+    return max(m, 0.0);
+}
+#endif
 
 #ifdef KEEP
 RWTexture2D<float3> radiance : register(u0);
@@ -365,52 +523,63 @@ void keep(uint3 at : SV_DispatchThreadID) {
 void mean() {
     float3 sum = 0;
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
-    float4 was = cells[CELLS];
+    float4 was = cells[MEAN];
     float3 now = sum / CELLS;
+    // Without the exposure, so that its changes are none of the light's.
+    float y = (has & 4) != 0 && exposure[0].y > 0.0 ? exposure[0].y : 1.0;
+    now /= y;
     // `follow` is 1 for the first mean: the buffer is new and its contents
     // undefined, so the mean before is not read at all.
-    cells[CELLS] = float4(follow < 1.0 && was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    float3 kept = follow < 1.0 && was.a > 0.0 ? lerp(was.rgb, now, follow) : now;
+    cells[MEAN] = float4(kept, 1.0);
+    cells[CELLS] = float4(kept * y, 1.0);
 }
 #endif
 
 #ifdef LEND
-// The frame's exposure: in y what the light kept has been multiplied by, in z
-// what a reader of the world's cache multiplies a probe by.
-StructuredBuffer<float4> exposure : register(t2);
-// The probe as the readers load it (56 bytes: halves, nine coefficients of
-// three colours, the mean first), and from word 16 on the slow mean, without
-// exposure.
+// The probes as the readers load them (56 bytes: halves, nine coefficients of
+// three colours, the mean first): the open's, then the rooms'.
+#define ROOMS 14
 RWStructuredBuffer<uint> probe : register(u6);
 // How far the probe sees in every direction.
 RWTexture2D<float> sight : register(u3);
-// The bits of a half at or just below `v`, 0 for one too small to matter.
+// The bits of a half next to `v` towards 0, 0 for one too small to matter.
 uint half_of(float v) {
-    if (!(v >= 6.2e-5)) return 0;
-    uint bits = asuint(min(v, 65504.0));
-    return (((bits >> 23) - 112) << 10) | ((bits >> 13) & 0x3ff);
+    if (!(abs(v) >= 6.2e-5)) return 0;
+    uint bits = asuint(min(abs(v), 65504.0));
+    return (((bits >> 23) - 112) << 10) | ((bits >> 13) & 0x3ff) | (v < 0.0 ? 0x8000 : 0);
 }
 [numthreads(1, 1, 1)]
 void lend() {
     float4 e = exposure[0];
-    float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
-    float3 was = float3(asfloat(probe[16]), asfloat(probe[17]), asfloat(probe[18]));
-    // As `mean`, but of light as it is, so that a change of the exposure
-    // is no change of the light.
-    float3 now = e.y > 0.0 ? sum / CELLS / e.y : was;
-    float3 lit = fresh > 0.0 || broken(was) ? now : lerp(was, now, 0.04);
-    lit = broken(lit) ? 0.0 : max(lit, 0.0);
-    probe[16] = asuint(lit.r);
-    probe[17] = asuint(lit.g);
-    probe[18] = asuint(lit.b);
+    float3 lit = cells[MEAN].rgb;
     // A reader takes 0.886 of the mean's coefficient for the light that
     // falls on a surface: pi times the mean.
     float3 c = e.z > 0.0 ? lit * level * (3.14159265 / 0.886227) / e.z : 0.0;
-    probe[0] = half_of(c.r) | (half_of(c.g) << 16);
-    probe[1] = half_of(c.b);
-    for (uint k = 2; k < 14; k++) probe[k] = 0;
+    uint first = half_of(c.r) | (half_of(c.g) << 16);
+    uint second = half_of(c.b);
+    probe[ROOMS] = first;
+    probe[ROOMS + 1] = second;
+    for (uint k = 2; k < 14; k++) probe[ROOMS + k] = 0;
+    // Until the resolve has the map's ([`Far`]), the open's is the same.
+    if (fresh > 0.0) {
+        probe[0] = first;
+        probe[1] = second;
+        for (uint j = 2; j < 14; j++) probe[j] = 0;
+    }
     sight[uint2(0, 0)] = 65504.0;
 }
+#ifdef FAR
+// The map where the camera is: its seven texels are a probe as it is.
+[numthreads(1, 1, 1)]
+void lend_far() {
+    Probe p = far_at(0.0);
+    for (uint k = 0; k < 7; k++) {
+        probe[2 * k] = half_of(p.c[k].r) | (half_of(p.c[k].g) << 16);
+        probe[2 * k + 1] = half_of(p.c[k].b) | (k < 6 ? half_of(p.c[k].a) << 16 : 0);
+    }
+}
+#endif
 #endif
 
 #ifdef PLACE
@@ -426,7 +595,24 @@ void place(uint3 at : SV_DispatchThreadID) {
 [numthreads(8, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    int2 texel = int2((float2(at.xy) + 0.5) * size / float2(PX, PY));
+    uint at0 = (at.y * PX + at.x) * 4;
+#ifdef FAR
+    if (open_at(texel)) {
+        // The map's light as a mean and a direction in the camera's axes.
+        Probe o = far_at(from_camera(texel, size).xy);
+        float by = exposure[0].y * exposure[0].z;
+        float3x3 axes = float3x3(normalize(axis_x()), normalize(axis_y()), normalize(axis_z()));
+        float3 mean = max(o.c[0].rgb, 0.0) * (0.282095 * by);
+        float to = 0.271442 * by;
+        points[at0] = float4(mul(axes, float3(o.c[0].w, o.c[1].r, o.c[2].r)) * to, mean.r);
+        points[at0 + 1] = float4(mul(axes, float3(o.c[1].w, o.c[1].g, o.c[2].g)) * to, mean.g);
+        points[at0 + 2] = float4(mul(axes, float3(o.c[2].w, o.c[1].b, o.c[2].b)) * to, mean.b);
+        points[at0 + 3] = 1.0;
+        return;
+    }
+#endif
+    float3 p = seen(texel, size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
@@ -447,7 +633,7 @@ void gather(uint3 at : SV_DispatchThreadID) {
     whole = max(whole, 1e-6);
     light /= whole;
     toward /= whole;
-    uint at0 = (at.y * PX + at.x) * 3;
+    points[at0 + 3] = 0.0;
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
@@ -504,16 +690,17 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
     float4 sr = 0, sg = 0, sb = 0;
-    float sum = 0;
+    float sum = 0, out_there = 0;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-        uint at0 = (q.y * PX + q.x) * 3;
+        uint at0 = (q.y * PX + q.x) * 4;
         sr += wgt * points[at0];
         sg += wgt * points[at0 + 1];
         sb += wgt * points[at0 + 2];
+        out_there += wgt * points[at0 + 3].x;
         sum += wgt;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
@@ -521,7 +708,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    found = lerp(found, cells[CELLS].rgb, 0.2 * (1.0 - out_there / sum)) * level;
     reflected[at.xy] = broken(found) ? 0.0 : max(found, 0.0);
 }
 #endif
@@ -597,6 +784,25 @@ void raise(uint3 at : SV_DispatchThreadID) {
         }
         open = saturate(1.0 - strength * 2.0 * sum / N);
     }
+    bool thin = (flags.Load(int3(p, 0)).y & 8) != 0;
+#ifdef FAR
+    if (open_at(p)) {
+        // In the open: the title's own light there, by the surface's normal.
+        Probe o = far_at(from_camera(p, size).xy);
+        uint4 raw = uint4(normals.Load(int3(p, 0)) * 255.0 + 0.5);
+        uint bits = raw.x | (raw.y << 8) | (raw.z << 16);
+        float3 m = float3(float2(bits & 0xfff, bits >> 12) / 2047.5 - 1.0, 0.0);
+        m.z = 1.0 - abs(m.x) - abs(m.y);
+        float fold = saturate(-m.z);
+        m.x += m.x >= 0.0 ? -fold : fold;
+        m.y += m.y >= 0.0 ? -fold : fold;
+        m = normalize(m);
+        float by = exposure[0].y * exposure[0].z / PI;
+        light[p] = form(falls(o, m) * by * open);
+        through[p] = form(thin ? falls(o, -m) * by : 0.0);
+        return;
+    }
+#endif
     // Between the four points around, those at its own depth first; which
     // four is dithered a little.
     float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
@@ -609,15 +815,26 @@ void raise(uint3 at : SV_DispatchThreadID) {
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-        uint at0 = (q.y * PX + q.x) * 3;
+        uint at0 = (q.y * PX + q.x) * 4;
+        // In a room, next to a door: the room's points first.
+        w *= points[at0 + 3].x > 0.0 ? 0.02 : 1.0;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
         sb += w * points[at0 + 2];
         sum += w;
     }
     sr /= sum; sg /= sum; sb /= sum;
-    light[p] = form(along(sr, sg, sb, n) * open);
-    bool thin = (flags.Load(int3(p, 0)).y & 8) != 0;
+    float3 room = 0;
+#ifdef FAR
+    if ((has & 3) == 3) {
+        // The light the title's final gather adds in rooms, by distance.
+        float a = saturate(c.z * room_light[0] + room_light[1]);
+        float b = saturate(c.z * room_light[2] + room_light[3]);
+        room = max(float3(frame[5], frame[6], frame[7]), 0.0) * (lerp(a, b, room_light[14]) * exposure[0].y);
+        room = broken(room) ? 0.0 : room;
+    }
+#endif
+    light[p] = form((along(sr, sg, sb, n) + room) * open);
     through[p] = form(thin ? along(sr, sg, sb, -n) : 0.0);
 }
 #endif
@@ -625,12 +842,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
-const POINT_BYTES: u64 = 80 * 45 * 48;
-/// Bytes of the buffer of the probe lent.
+const CELL_BYTES: u64 = (2 * CELLS + 2) * 16;
+const POINT_BYTES: u64 = 80 * 45 * 64;
+/// Bytes of the buffer of the probes lent.
 const PROBE_BYTES: u64 = 256;
-/// The views of one use: t0, t1, then u0, u3, u4, u5.
-const VIEWS: u32 = 6;
+/// The views of one use: t0, t1, then u0, u3, u4, u5, then t6, t7, t8.
+const VIEWS: u32 = 9;
 /// Uses the heap has room for before the first is written over: far more
 /// than the frames in flight make (4 a frame).
 const USES: u32 = 256;
@@ -640,10 +857,12 @@ struct Pass {
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
     lend: ID3D12PipelineState,
+    lend_far: ID3D12PipelineState,
     place: ID3D12PipelineState,
-    gather: ID3D12PipelineState,
-    /// With the packed images, and with those of floats.
-    raise: [ID3D12PipelineState; 2],
+    /// Without the title's light of the open ([`Far`]), and with it.
+    gather: [ID3D12PipelineState; 2],
+    /// The same, each with the packed images and with those of floats.
+    raise: [[ID3D12PipelineState; 2]; 2],
     reflect: ID3D12PipelineState,
     /// The same for see-through surfaces, their depth as integers or floats.
     sky: [ID3D12PipelineState; 2],
@@ -677,6 +896,7 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
         range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0),
         range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0),
         range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 3),
+        range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 6),
     ];
     let table = D3D12_ROOT_PARAMETER {
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
@@ -698,6 +918,9 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 2),
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 6),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 3),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 4),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 5),
         ],
     )
 }
@@ -742,10 +965,14 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     };
     let keep = pipeline(&["KEEP"], s!("keep"))?;
     let mean = pipeline(&["KEEP"], s!("mean"))?;
-    let lend = pipeline(&["LEND"], s!("lend"))?;
+    let lend = pipeline(&["LEND", "KEEP"], s!("lend"))?;
+    let lend_far = pipeline(&["LEND", "FAR"], s!("lend_far"))?;
     let place = pipeline(&["PLACE"], s!("place"))?;
-    let gather = pipeline(&["GATHER"], s!("gather"))?;
-    let raise = [pipeline(&["RAISE", "PACKED"], s!("raise"))?, pipeline(&["RAISE"], s!("raise"))?];
+    let gather = [pipeline(&["GATHER"], s!("gather"))?, pipeline(&["GATHER", "FAR"], s!("gather"))?];
+    let raise = [
+        [pipeline(&["RAISE", "PACKED"], s!("raise"))?, pipeline(&["RAISE"], s!("raise"))?],
+        [pipeline(&["RAISE", "PACKED", "FAR"], s!("raise"))?, pipeline(&["RAISE", "FAR"], s!("raise"))?],
+    ];
     let reflect = pipeline(&["REFLECT"], s!("reflect_light"))?;
     let sky = [
         pipeline(&["REFLECT", "SKY"], s!("reflect_light"))?,
@@ -770,6 +997,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         keep,
         mean,
         lend,
+        lend_far,
         place,
         gather,
         raise,
@@ -816,6 +1044,8 @@ pub(crate) enum Work {
         /// The light, the light through, the caustics (all packed or all
         /// floats, as the light's format is), and the caustics' history.
         images: [Option<ID3D12Resource>; 4],
+        /// The title's light of the open; none: the estimate everywhere.
+        far: Option<Far>,
     },
     Miss { depth: ID3D12Resource, image: ID3D12Resource },
     /// The light of see-through surfaces, with their own depth and what is
@@ -833,7 +1063,7 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
     let none = [None, None, None, None];
     let (which, level, depth, flags, images) = match work {
         Work::Radiance { image, .. } => (0, SHARE, None, None, [Some(image), Some(&pass.sight), None, None]),
-        Work::Resolve { depth, flags, images } => {
+        Work::Resolve { depth, flags, images, .. } => {
             let mut of = none;
             for (to, image) in of.iter_mut().zip(images) {
                 *to = image.as_ref();
@@ -902,6 +1132,36 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
     if exposure.is_some() && !LENT.load(Ordering::Relaxed) {
         words[1] = 1.0f32.to_bits();
     }
+    // The title's views of what the open's light takes, made in our heap.
+    let mut far = match work {
+        Work::Resolve { far, .. } => far.as_ref(),
+        _ => None,
+    };
+    if let Some(of) = far {
+        for (i, view) in of.views.iter().enumerate() {
+            let made = match view {
+                Seen::Title(view) => crate::descriptor::host::title_view(view, cpu(6 + i as u32)),
+                #[cfg(test)]
+                Seen::Whole(texture) => {
+                    // SAFETY: a slot of our heap and a live texture.
+                    unsafe { host.device.CreateShaderResourceView(texture, None, cpu(6 + i as u32)) };
+                    Some(texture.clone())
+                }
+            };
+            match made {
+                Some(resource) => list.keep(&resource),
+                None => {
+                    once!(which = i, view = ?view, "ray tracing off: a view of the title's light of the open could not be made, the estimate stands for it");
+                    far = None;
+                    break;
+                }
+            }
+        }
+    }
+    let has = u32::from(far.is_some())
+        | u32::from(far.is_some_and(|f| f.room_light.is_some())) << 1
+        | u32::from(exposure.is_some()) << 2;
+    words[9] = has;
     list.keep(&pass.views);
     list.keep(&pass.cells);
     list.keep(&pass.points);
@@ -956,6 +1216,14 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
         l.SetComputeRootDescriptorTable(1, table);
         l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
+        // What a use has not is not read ([`has`]), but a view has to be there.
+        let none = pass.cells.GetGPUVirtualAddress();
+        let exposed = exposure.or(far.map(|f| f.exposure)).unwrap_or(none);
+        l.SetComputeRootShaderResourceView(4, exposed);
+        l.SetComputeRootUnorderedAccessView(5, pass.probe.GetGPUVirtualAddress());
+        l.SetComputeRootShaderResourceView(6, far.map_or(none, |f| f.frame));
+        l.SetComputeRootShaderResourceView(7, far.map_or(none, |f| f.camera));
+        l.SetComputeRootShaderResourceView(8, far.and_then(|f| f.room_light).unwrap_or(none));
         let run = |pso: &ID3D12PipelineState, x, y| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, 1);
@@ -966,9 +1234,7 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
             Work::Radiance { .. } => {
                 run(&pass.keep, 8, 9);
                 run(&pass.mean, 1, 1);
-                if let Some(exposure) = exposure {
-                    l.SetComputeRootShaderResourceView(4, exposure);
-                    l.SetComputeRootUnorderedAccessView(5, pass.probe.GetGPUVirtualAddress());
+                if exposure.is_some() {
                     run(&pass.lend, 1, 1);
                     // For the draws of this list and later ones to read.
                     let read = [&pass.probe, &pass.sight].map(|r| {
@@ -980,8 +1246,17 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
             }
             Work::Resolve { .. } => {
                 run(&pass.place, 8, 9);
-                run(&pass.gather, 80 / 8, 45u32.div_ceil(2));
-                run(&pass.raise[usize::from(!packed(of.Format))], wide, high);
+                let open = usize::from(far.is_some());
+                run(&pass.gather[open], 80 / 8, 45u32.div_ceil(2));
+                run(&pass.raise[open][usize::from(!packed(of.Format))], wide, high);
+                if far.is_some() && LENT.load(Ordering::Relaxed) {
+                    run(&pass.lend_far, 1, 1);
+                    l.ResourceBarrier(&[crate::host::transition(
+                        &pass.probe,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )]);
+                }
             }
             // With the points of the frame before: the miss program runs
             // before the resolve, and to gather them twice costs more than
@@ -1013,6 +1288,7 @@ mod tests {
         ] {
             assert_eq!(role(skipped), Some(Role::Skip), "{skipped}");
         }
+        assert_eq!(role("CS_ScreenProbes_ResolveGBuffer_2972c805_Wrapped"), Some(Role::Table));
         for resolve in ["CS_ScreenProbes_TemporalResolve_ReflectiveCaustics_a911b49c_Wrapped", "CS_ScreenProbes_TemporalResolve_CB_a1c765aa_Wrapped"] {
             assert_eq!(role(resolve), Some(Role::Resolve));
         }
@@ -1035,14 +1311,15 @@ mod tests {
     }
 
     /// Every eight cells around a point have one whose room a draw takes, and
-    /// all name the first probe, with the bit of a cell without one clear.
+    /// all name that room's probe, with the bit of a cell without one clear.
     #[test]
     fn a_cell_for_every_room() {
         let room = |v: u32| if v >> 31 == 1 { VEHICLE } else { v >> 17 & 0xfff };
         for of in [0, 1, 37, 0xfff, VEHICLE] {
             for i in 0..4 {
                 let v = cell(of, i);
-                assert_eq!((room(v), v & 0x1ffff, v >> 29 & 1), (of, 0, 0), "{of:#x}");
+                let probe = u32::from(!matches!(of, 0 | VEHICLE));
+                assert_eq!((room(v), v & 0x1ffff, v >> 29 & 1), (of, probe, 0), "{of:#x}");
             }
         }
         let unknown = [cell(UNKNOWN_ROOM, 6), cell(UNKNOWN_ROOM, 7)].map(room);
@@ -1055,9 +1332,13 @@ mod tests {
         for (parts, entry) in [
             ("#define KEEP\n", s!("keep")),
             ("#define KEEP\n", s!("mean")),
-            ("#define LEND\n", s!("lend")),
+            ("#define LEND\n#define KEEP\n", s!("lend")),
+            ("#define LEND\n#define FAR\n", s!("lend_far")),
             ("#define PLACE\n", s!("place")),
             ("#define GATHER\n", s!("gather")),
+            ("#define GATHER\n#define FAR\n", s!("gather")),
+            ("#define RAISE\n#define PACKED\n#define FAR\n", s!("raise")),
+            ("#define RAISE\n#define FAR\n", s!("raise")),
             ("#define RAISE\n#define PACKED\n", s!("raise")),
             ("#define RAISE\n", s!("raise")),
             ("#define REFLECT\n", s!("reflect_light")),
@@ -1137,6 +1418,7 @@ mod tests {
     #[test]
     #[ignore = "requires D3D12: the card runs the estimate"]
     fn the_estimate_on_the_card() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         use crate::hostmem::Pool;
         let host = host().expect("a D3D12 host");
         let filled = |format, (w, h): (u32, u32), write, texel: &dyn Fn(u32, u32) -> u32| {
@@ -1204,6 +1486,7 @@ mod tests {
                 depth: depth.clone(),
                 flags: Some(flags),
                 images: [Some(light.clone()), Some(through.clone()), Some(caustics.clone()), None],
+                far: None,
             },
             Work::Miss { depth: depth.clone(), image: reflected.clone() },
             Work::Sky { depth, surface, asked, image: mirrored.clone() },
@@ -1233,20 +1516,8 @@ mod tests {
                 at.cast::<f32>().read()
             };
             assert_eq!(sight, 65504.0);
-            let list = host.new_list().unwrap();
-            // SAFETY: as above.
-            unsafe { list.list.CopyBufferRegion(&back, 0, &lent.probe, 0, 64) };
-            list.close();
-            host.execute(&[&list]);
-            list.release();
-            // SAFETY: the copy has run.
-            let words = unsafe {
-                let mut at = std::ptr::null_mut();
-                back.Map(0, None, Some(&mut at)).unwrap();
-                at.cast::<[u32; 14]>().read()
-            };
-            let half = |h: u32| (1.0 + (h & 0x3ff) as f32 / 1024.0) * ((h >> 10 & 31) as f32 - 15.0).exp2();
-            let falls = [words[0] & 0xffff, words[0] >> 16].map(|h| half(h) * 0.886_227 * 4.0);
+            let words = probes(host)[1];
+            let falls = [words[0] & 0xffff, words[0] >> 16].map(|h| super::tests::half(h) * 0.886_227 * 4.0);
             let wanted = 3.141_59 * (0.5 / 2.0) * SHARE;
             println!("falls on a see-through surface {falls:?}, wanted {wanted}");
             assert!(falls.iter().all(|f| (f - wanted).abs() < 0.02 * wanted), "{falls:?} for {wanted}");
@@ -1300,5 +1571,256 @@ mod tests {
         println!("see-through {probes:#x}, left to rays {rays:#x}");
         assert!(probes & 0x7ff > 0x200 && probes >> 22 == 0, "the sky is still in it: {probes:#x}");
         assert_eq!(rays, blue, "a texel of the rays' was written");
+    }
+
+    /// The estimate's buffers are one set: one test at a time.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    /// The half `h` as a number.
+    fn half(h: u32) -> f32 {
+        let size = (1.0 + (h & 0x3ff) as f32 / 1024.0) * ((h >> 10 & 31) as f32 - 15.0).exp2();
+        if h & 0x7fff == 0 { 0.0 } else if h >> 15 & 1 == 1 { -size } else { size }
+    }
+
+    /// The probes lent, 14 words each.
+    fn probes(host: &crate::host::Host) -> [[u32; 14]; 2] {
+        let lent = lent().expect("a probe");
+        let back = host.read_back_buffer(crate::hostmem::Pool::Upload, 256).expect("a readback buffer");
+        let list = host.new_list().unwrap();
+        // SAFETY: live buffers of these sizes; the list is open, and has run
+        // when the mapping is read.
+        unsafe {
+            list.list.CopyBufferRegion(&back, 0, &lent.probe, 0, lent.probe_bytes);
+            list.close();
+            host.execute(&[&list]);
+            list.release();
+            let mut at = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut at)).unwrap();
+            at.cast::<[[u32; 14]; 2]>().read()
+        }
+    }
+
+    /// A texture of `layers` layers filled with `texel(x, y, layer)`.
+    fn full<T: Copy>(
+        host: &crate::host::Host,
+        format: DXGI_FORMAT,
+        (w, h, layers): (u32, u32, u16),
+        write: bool,
+        texel: &dyn Fn(u32, u32, u32) -> T,
+    ) -> ID3D12Resource {
+        let size = size_of::<T>() as u32;
+        let pitch = (w * size).next_multiple_of(256);
+        let one = (pitch * h).next_multiple_of(512);
+        let (up, data) =
+            host.upload_buffer(crate::hostmem::Pool::Upload, u64::from(one) * u64::from(layers)).expect("an upload buffer");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(w),
+            Height: h,
+            DepthOrArraySize: layers,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: if write { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut made: Option<ID3D12Resource> = None;
+        let list = host.new_list().unwrap();
+        // SAFETY: plain creations; writes inside the mapped buffer; copies of
+        // the footprints written there into the texture just made.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+                .unwrap();
+            let image = made.clone().unwrap();
+            for layer in 0..u32::from(layers) {
+                for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+                    data.cast::<u8>().add((layer * one + y * pitch + x * size) as usize).cast::<T>().write_unaligned(texel(x, y, layer));
+                }
+                let mut from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&up),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: Default::default(),
+                };
+                from.Anonymous.PlacedFootprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: u64::from(layer * one),
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: w, Height: h, Depth: 1, RowPitch: pitch },
+                };
+                let mut to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&image),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: Default::default(),
+                };
+                to.Anonymous.SubresourceIndex = layer;
+                list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+        }
+        list.close();
+        host.execute(&[&list]);
+        list.release();
+        made.unwrap()
+    }
+
+    /// The light in the open is the map's at the place and by the normal of
+    /// each pixel, whatever the picture is of; and a white room that is lit by
+    /// the picture of itself settles.
+    #[test]
+    #[ignore = "requires D3D12: the card runs the estimate"]
+    fn the_open_keeps_its_light_and_a_room_settles() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::hostmem::Pool;
+        let host = host().expect("a D3D12 host");
+        // SAFETY: a live buffer.
+        let gpu_of = |b: &ID3D12Resource| unsafe { b.GetGPUVirtualAddress() };
+        let buffer = |words: &[f32]| {
+            let (up, data) = host.upload_buffer(Pool::Upload, 256).expect("an upload buffer");
+            for (i, w) in words.iter().enumerate() {
+                // SAFETY: inside the mapped buffer.
+                unsafe { data.cast::<f32>().add(i).write(*w) };
+            }
+            up
+        };
+        // A camera that looks along the world's x (z up), turned by nothing
+        // the map knows: right is -y. Reversed depth, 0.1 at the near plane.
+        let (near, tan_x, tan_y) = (0.1f32, 0.8f32, 0.45f32);
+        let mut camera = [0f32; 13];
+        camera[2] = -near;
+        camera[3] = -1.0;
+        camera[6] = 1.0; // x: along
+        camera[7] = -tan_x; // y: right is -y
+        camera[11] = tan_y; // z: up
+        let camera = buffer(&camera);
+        let exposure = buffer(&[0.5, 2.0, 4.0, 0.25]);
+        // The map: 100 m a side with the camera in its middle; no light added in rooms.
+        let frame = buffer(&[0.5, 0.5, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let coefficient = |x: f32, y: f32, k: u32, c: u32| {
+            let i = (k * 4 + c) as f32;
+            if k == 0 && c < 3 { 1.0 + 0.1 * x + 0.05 * y + 0.2 * i } else { 0.02 * (i - 12.0) * (1.0 + 0.01 * x) }
+        };
+        let map = full(host, DXGI_FORMAT_R32G32B32A32_FLOAT, (16, 16, 7), false, &|x, y, k| {
+            [0, 1, 2, 3].map(|c| coefficient(x as f32, y as f32, k, c))
+        });
+        // The right half is a room.
+        let stencil = full(host, DXGI_FORMAT_R8G8_UINT, (WIDE, HIGH, 1), false, &|x, _, _| [0u8, if x < WIDE / 2 { 0 } else { 8 }]);
+        // The ground's normal below the middle, above it one that looks back.
+        let encode = |n: [f32; 3]| {
+            let sum = n.iter().map(|v| v.abs()).sum::<f32>();
+            let (mut x, mut y) = (n[0] / sum, n[1] / sum);
+            if n[2] < 0.0 {
+                let sign = |v: f32| if v >= 0.0 { 1.0 } else { -1.0 };
+                (x, y) = ((1.0 - y.abs()) * sign(x), (1.0 - x.abs()) * sign(y));
+            }
+            let [x, y] = [x, y].map(|v| ((v + 1.0) * 2047.5).round().min(4095.0) as u32);
+            let bits = x | y << 12;
+            [bits as u8, (bits >> 8) as u8, (bits >> 16) as u8, 0]
+        };
+        let back = [-0.8f32, 0.36, -0.48];
+        let normals = full(host, DXGI_FORMAT_R8G8B8A8_UNORM, (WIDE, HIGH, 1), false, &|_, y, _| {
+            encode(if y < HIGH / 2 { back } else { [0.0, 0.0, 1.0] })
+        });
+        // 20 m away, flat to the eye.
+        let depth = full(host, DXGI_FORMAT_R32_FLOAT, (WIDE, HIGH, 1), false, &|_, _, _| near / 20.0);
+        let flags = full(host, DXGI_FORMAT_R8G8B8A8_UINT, (WIDE, HIGH, 1), false, &|_, _, _| 0u32);
+        let light = texture(host, DXGI_FORMAT_R32_UINT, (WIDE, HIGH), true);
+        let mut frames = 0;
+        let mut picture = |value: f32| -> Vec<[f32; 3]> {
+            frames += 1;
+            let seen = full(host, DXGI_FORMAT_R16G16B16A16_FLOAT, (64, 36, 1), true, &|_, _, _| {
+                // As halves: the values here are normal ones.
+                let h = |v: f32| ((((v.to_bits() >> 23) - 112) << 10) | (v.to_bits() >> 13 & 0x3ff)) as u16;
+                [h(value), h(value), h(value), h(1.0)]
+            });
+            for work in [
+                Work::Radiance { image: seen, exposure: Some(gpu_of(&exposure)) },
+                Work::Resolve {
+                    depth: depth.clone(),
+                    flags: Some(flags.clone()),
+                    images: [Some(light.clone()), None, None, None],
+                    far: Some(Far {
+                        views: [Seen::Whole(map.clone()), Seen::Whole(stencil.clone()), Seen::Whole(normals.clone())],
+                        frame: gpu_of(&frame),
+                        camera: gpu_of(&camera),
+                        exposure: gpu_of(&exposure),
+                        room_light: None,
+                    }),
+                },
+            ] {
+                let list = host.new_list().unwrap();
+                assert!(record(&list, &work));
+                list.close();
+                host.execute(&[&list]);
+                list.release();
+            }
+            let pitch = WIDE * 4;
+            let back = host.read_back_buffer(Pool::Upload, u64::from(pitch * HIGH)).expect("a readback buffer");
+            let list = host.new_list().unwrap();
+            copy(&list, &light, &back, false);
+            list.close();
+            host.execute(&[&list]);
+            list.release();
+            // SAFETY: the copy has run; every texel lies in the mapping.
+            unsafe {
+                let mut at = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut at)).unwrap();
+                (0..WIDE * HIGH)
+                    .map(|i| {
+                        let v = at.cast::<u32>().add(i as usize).read();
+                        [v & 511, v >> 9 & 511, v >> 18 & 511].map(|m| m as f32 * ((v >> 27) as f32 - 24.0).exp2())
+                    })
+                    .collect()
+            }
+        };
+        let dark = picture(0.01);
+        let bright = picture(50.0);
+        let open = |x: u32, y: u32| (y * WIDE + x) as usize;
+        for (x, y) in (0..HIGH).step_by(7).flat_map(|y| (0..WIDE / 2).step_by(11).map(move |x| (x, y))) {
+            assert_eq!(dark[open(x, y)], bright[open(x, y)], "the picture changed the light at {x} {y}");
+        }
+        // The probe lent for the open is the map at the camera, coefficient
+        // by coefficient.
+        let open_probe = probes(host)[0];
+        for i in 0..27u32 {
+            let got = half(open_probe[(i / 2) as usize] >> (16 * (i & 1)) & 0xffff);
+            let wanted = coefficient(7.5, 7.5, i / 4, i % 4);
+            println!("coefficient {i}: {got}, wanted {wanted}");
+            assert!((got - wanted).abs() < 0.002 * wanted.abs().max(0.1), "coefficient {i}: {got} for {wanted}");
+        }
+        // Worked out here from what the map was filled with.
+        for (x, y) in [(40, 60), (200, 130), (440, 200), (60, 400), (300, 500), (470, 300)] {
+            let n = if y < HIGH / 2 { back } else { [0.0, 0.0, 1.0] };
+            let right = ((x as f32 + 0.5) / WIDE as f32 * 2.0 - 1.0) * 20.0;
+            let place = [20.0, -tan_x * right];
+            let [u, v] = place.map(|p| (p * 0.01 + 0.5) * 16.0 - 0.5);
+            let c = |k, i| coefficient(u, v, k, i);
+            let wanted = [0u32, 1, 2].map(|rgb| {
+                let y1 = [[(0, 3), (1, 0), (2, 0)], [(1, 3), (1, 1), (2, 1)], [(2, 3), (1, 2), (2, 2)]][rgb as usize];
+                let mut m = 0.886_227 * c(0, rgb);
+                for (axis, (k, i)) in y1.into_iter().enumerate() {
+                    m += 1.023_328 * n[axis] * c(k, i);
+                }
+                m += 0.858_086 * (n[0] * n[2] * c(3, rgb) + n[1] * n[2] * c(4, rgb) + n[0] * n[1] * c(5, rgb));
+                m += 0.429_043 * (n[0] * n[0] - n[1] * n[1]) * c(3 + rgb, 3);
+                m += (0.743_125 * n[2] * n[2] - 0.247_708) * c(6, rgb);
+                m.max(0.0) * 2.0 * 4.0 / std::f32::consts::PI
+            });
+            let got = dark[open(x, y)];
+            println!("open {x} {y}: {got:?}, wanted {wanted:?}");
+            assert!(got.iter().zip(wanted).all(|(g, w)| (g - w).abs() < 0.02 * w.max(0.1)), "{got:?} for {wanted:?}");
+        }
+        // The room: what it sends back of its light, and a lamp's.
+        let mut of_room = 1.0f32;
+        let mut last = [0f32; 3];
+        for i in 0..240 {
+            let lit = picture(0.1 + 0.9 * of_room);
+            of_room = lit[open(WIDE * 3 / 4, HIGH * 3 / 4)][0];
+            last = [last[1], last[2], of_room];
+            if i % 40 == 0 {
+                println!("room after {i}: {of_room}");
+            }
+        }
+        println!("room settles at {of_room}");
+        assert!(of_room < 1.2, "the room feeds itself: {of_room}");
+        assert!((last[2] - last[0]).abs() < 0.01 * last[2], "{last:?}");
     }
 }

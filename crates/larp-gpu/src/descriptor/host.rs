@@ -3873,6 +3873,12 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
     true
 }
 
+/// The title's `view` of a texture as a host descriptor at `at`, in a heap of
+/// the layer's own: the texture it views, or `None` if it cannot be made.
+pub(crate) fn title_view(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    make(view, at)?.0
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, and for a raw buffer view the bytes by which it begins before
 /// the title's view (`raw_window`; 0 for any other view), which the slot's

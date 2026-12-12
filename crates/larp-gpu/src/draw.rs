@@ -4611,6 +4611,12 @@ impl State {
         use crate::norays::{Role, Work};
         let work = match role {
             Role::Skip => return true,
+            Role::Table => {
+                if let Some(&Root::Table(table)) = self.compute.first() {
+                    crate::norays::note_table(table);
+                }
+                return true;
+            }
             Role::Radiance | Role::Sky => return false,
             Role::Resolve => self.resolve_work(p),
             Role::Miss => self.miss_work(p),
@@ -4733,7 +4739,82 @@ impl State {
             depth,
             flags: image(ResourceType::Srv, FLAGS).and_then(fits).map(|(r, _)| r),
             images: [Some(light), through, caustics, image(ResourceType::Uav, CAUSTICS_KEPT).and_then(fits).map(|(r, _)| r)],
+            far: self.far_light(p),
         })
+    }
+
+    /// The title's own light of the open, for the resolve of `p`
+    /// (`crate::norays::Far`); `None`, and said, if any of it is not as the
+    /// title's programs read it.
+    fn far_light(&self, p: &HostPipeline) -> Option<crate::norays::Far> {
+        use crate::descriptor::host::buffer_range;
+        use crate::norays::*;
+        let t = p.stages.first()?.translated();
+        let place = |kind: ResourceType, register: u32| {
+            let of = |u: &&UsedResource| {
+                u.kind == kind && u.root == RootType::Table && u.slot == 1 && u.lower_bound == register
+            };
+            t.used.iter().find(of).map(|u| u.table_offset_dwords)
+        };
+        let table = |slot: usize| match self.compute.get(slot) {
+            Some(&Root::Table(table)) => Some(table),
+            _ => None,
+        };
+        // The host address of `bytes` of a title address, on the card's copy.
+        let gpu = |at: u64, bytes: u64| {
+            let gpu = crate::shadow::find(at, bytes)?.gpu(at);
+            (gpu % 4 == 0).then_some(gpu)
+        };
+        let (own, mine) = (table(0)?, table(1)?);
+        // The program just left out was given the table with the map in it.
+        let frame = noted_table().unwrap_or(own);
+        let view = |table: u64, place: u32| crate::descriptor::view(table + u64::from(place) * 4);
+        let constants = view(frame, FRAME).as_ref().and_then(buffer_range).filter(|(_, len)| *len >= FRAME_BYTES);
+        let exposed = view(own, FAR_EXPOSURE).as_ref().and_then(buffer_range).filter(|(_, len)| *len >= 16);
+        let camera = place(ResourceType::Srv, CAMERA)
+            .and_then(|at| buffer_range(&view(mine, at)?))
+            .filter(|(_, len)| *len >= 288);
+        let room_light = place(ResourceType::Cbv, PROBE_CONSTANTS).and_then(|at| match view(mine, at)? {
+            View::Constant(at, size) if u64::from(size) >= ROOM_LIGHT + 60 => gpu(at + ROOM_LIGHT, 60),
+            _ => None,
+        });
+        let map = view(frame, FAR_MAP);
+        let stencil = view(own, STENCIL);
+        let normals = place(ResourceType::Srv, NORMALS).and_then(|at| view(mine, at));
+        once!(
+            noted = frame != own,
+            constants = ?constants,
+            exposure = ?exposed,
+            camera = ?camera,
+            room_light = room_light.is_some(),
+            map = ?map,
+            stencil = ?stencil,
+            normals = ?normals,
+            "ray tracing off: the title's own light of the open"
+        );
+        let layers = |view: &View| {
+            let placed = crate::descriptor::host::placed_texture(view);
+            let &View::Shader(resource, _) = placed.as_ref().unwrap_or(view) else {
+                return None;
+            };
+            // SAFETY: a live resource.
+            Some(unsafe { crate::resource::host_resource(resource as This)?.GetDesc() }.DepthOrArraySize)
+        };
+        let map = map.filter(|map| layers(map).is_some_and(|n| n >= 7));
+        let (Some(map), Some(stencil), Some(normals), Some((constants, _)), Some((exposed, _)), Some((camera, _))) =
+            (map, stencil, normals, constants, exposed, camera)
+        else {
+            once!(program = %p.name, "ray tracing off: the title's light of the open is not where it was, the estimate stands for it");
+            return None;
+        };
+        let (Some(frame), Some(camera), Some(exposure)) =
+            (gpu(constants + FRAME_MAP, 32), gpu(camera, 288), gpu(exposed, 16).filter(|gpu| gpu % 16 == 0))
+        else {
+            once!(program = %p.name, "ray tracing off: no copy of what the title's light of the open is looked up with, the estimate stands for it");
+            return None;
+        };
+        once!("ray tracing off: the light in the open is the title's own map of it");
+        Some(Far { views: [map, stencil, normals].map(Seen::Title), frame, camera, exposure, room_light })
     }
 
     /// What the estimate writes in place of the program that gives
