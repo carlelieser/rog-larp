@@ -76,6 +76,8 @@ pub enum Target {
     /// How much of its indirect light the title traces again a frame
     /// (`larp_hle::lightrate`): 1 its own, 0.5, 0.25.
     IndirectLightUpdates,
+    /// Whether the title traces rays (`larp_gpu::norays`): 1 on, 0 off.
+    RayTracing,
     /// The title's lens flares (`larp_hle::screenfx`): 0 left out, 1 as
     /// the title draws them.
     LensFlares,
@@ -116,6 +118,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail | Target::IndirectLightUpdates => Some("full"),
             Target::NvapiCvv => Some("off"),
+            Target::RayTracing => Some("on"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
@@ -150,6 +153,7 @@ impl Target {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::IndirectLightUpdates
+            | Target::RayTracing
             | Target::Fov(_)
             | Target::Language => false,
         }
@@ -621,6 +625,16 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::IndirectLightUpdates,
         choices: &[c("full", 1.0), c("half", 0.5), c("quarter", 0.25)],
         when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "ray_tracing",
+        page: Page::Picture,
+        label: "Ray tracing",
+        about: "Off, no ray is traced and no ray-tracing structure is built: the light bounced off walls and ground, and what reflections show off the screen, are estimated from the picture. Much lighter on the card and its memory; light from what is off the screen is approximate. Changes at the next start.",
+        target: Target::RayTracing,
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Start("the world's ray-tracing structures are built as it loads"),
         env: None,
     },
     Setting {

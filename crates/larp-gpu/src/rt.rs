@@ -2051,7 +2051,7 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 // ---- the hooks ----
 
 /// Reads a `T` of title memory.
-fn read<T: Copy + Default>(at: u64) -> Option<T> {
+pub(crate) fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
     }
@@ -2118,6 +2118,10 @@ struct Job {
 /// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
+    // Without rays nothing is built; what asks for a structure gets the empty one.
+    if crate::norays::off() {
+        return;
+    }
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
@@ -2235,6 +2239,10 @@ fn post_asks(d: u64) -> Vec<u64> {
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
     let Some(ready) = ready() else { return };
+    // Without rays nothing is built; what asks for a structure gets the empty one.
+    if crate::norays::off() {
+        return;
+    }
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
@@ -2271,6 +2279,10 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 /// destination, in its block, when its size fits the range the title gave it ([`placed`]).
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some(ready) = ready() else { return };
+    // Without rays nothing is built; what asks for a structure gets the empty one.
+    if crate::norays::off() {
+        return;
+    }
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     C[C_CALL_COPIES].fetch_add(1, Ordering::Relaxed);
     if mode != COMPACT && mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32 {

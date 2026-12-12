@@ -4556,6 +4556,10 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        let role = p.stages.first().and_then(|s| s.shader.without_rays);
+        if role.is_some_and(|role| self.stood_in(list, p, role)) {
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -4597,6 +4601,144 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.kept_light(list, role);
+    }
+
+    /// With ray tracing off (`crate::norays`), in place of the program of
+    /// `p`: true if it is not to be run, its work left out or the estimate
+    /// recorded.
+    fn stood_in(&mut self, list: &HostList, p: &HostPipeline, role: crate::norays::Role) -> bool {
+        use crate::norays::{Role, Work};
+        let work = match role {
+            Role::Skip => return true,
+            Role::Radiance => return false,
+            Role::Resolve => self.resolve_work(p),
+            Role::Miss => self.miss_work(p),
+        };
+        let recorded = work.is_some_and(|work: Work| crate::norays::record(list, &work));
+        if recorded {
+            self.set_again(list);
+        }
+        // The resolve reads what nothing wrote: never the title's own.
+        recorded || role == Role::Resolve
+    }
+
+    /// With ray tracing off, after the program that keeps the frame's light:
+    /// the estimate takes it.
+    fn kept_light(&mut self, list: &HostList, role: Option<crate::norays::Role>) {
+        use crate::norays::{RADIANCE, Role, Work};
+        if role != Some(Role::Radiance) {
+            return;
+        }
+        let Some((image, _)) = self.table_image(RADIANCE) else {
+            once!("ray tracing off: the frame's light is not where it was, the estimate has none");
+            return;
+        };
+        if crate::norays::record(list, &Work::Radiance(image)) {
+            self.set_again(list);
+        }
+    }
+
+    /// The host texture (2D, one layer) the compute table of a root slot
+    /// names at a place, in dwords.
+    fn table_image(&self, (slot, offset): (u8, u32)) -> Option<(ID3D12Resource, D3D12_RESOURCE_DESC)> {
+        let Some(&Root::Table(table)) = self.compute.get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        // A view of a depth texture's stencil plane is no depth.
+        if let View::Shader(_, Some(d)) = &view
+            && (matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1))
+        {
+            return None;
+        }
+        let resource = match view {
+            View::Shader(r, _) | View::Unordered(r, ..) => r,
+            _ => return None,
+        };
+        let host = crate::resource::host_resource(resource as This)?.clone();
+        // SAFETY: a live resource.
+        let desc = unsafe { host.GetDesc() };
+        (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1).then_some((host, desc))
+    }
+
+    /// What the estimate writes in place of the resolve of the screen's
+    /// probes (`crate::norays::Images`).
+    fn resolve_work(&self, p: &HostPipeline) -> Option<crate::norays::Work> {
+        use crate::norays::{CAUSTICS_KEPT, DEPTH, FLAGS, FLOATS, PACKED, PACKED_AT, Work, depth_read};
+        let t = p.stages.first()?.translated();
+        let place = |kind: ResourceType, register: u32| {
+            let of = |u: &&UsedResource| u.kind == kind && u.root == RootType::Table && u.lower_bound == register;
+            t.used.iter().find(of).map(|u| (u.slot, u.table_offset_dwords))
+        };
+        let image = |kind, register| place(kind, register).and_then(|at| self.table_image(at));
+        // The title's own word for which images it reads after; where its
+        // constants cannot be read, the packed ones if they are there.
+        let word = place(ResourceType::Cbv, PACKED_AT.0)
+            .and_then(|(slot, offset)| match self.compute.get(usize::from(slot)) {
+                Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(offset) * 4),
+                _ => None,
+            })
+            .and_then(|view| match view {
+                View::Constant(address, _) => crate::rt::read::<u32>(address + PACKED_AT.1),
+                _ => None,
+            });
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+        let packed = match word {
+            Some(word) => word != 0,
+            None => image(ResourceType::Uav, PACKED.light).is_some_and(|(_, d)| d.Format == DXGI_FORMAT_R32_UINT),
+        };
+        let of = if packed { PACKED } else { FLOATS };
+        let Some((light, size)) = image(ResourceType::Uav, of.light) else {
+            once!(program = %p.name, packed, ?word, "ray tracing off: no image for the indirect light");
+            return None;
+        };
+        let fits = |(r, d): (ID3D12Resource, D3D12_RESOURCE_DESC)| {
+            ((d.Width, d.Height) == (size.Width, size.Height)).then_some((r, d.Format))
+        };
+        let depth = image(ResourceType::Srv, DEPTH).and_then(fits).filter(|(_, f)| depth_read(*f).is_some());
+        let Some((depth, _)) = depth else {
+            once!(program = %p.name, "ray tracing off: no depth of the indirect light's size");
+            return None;
+        };
+        let other = |register| image(ResourceType::Uav, register).and_then(fits).map(|(r, _)| r);
+        Some(Work::Resolve {
+            depth,
+            flags: image(ResourceType::Srv, FLAGS).and_then(fits).map(|(r, _)| r),
+            images: [Some(light), other(of.through), other(of.caustics), other(CAUSTICS_KEPT)],
+            packed,
+        })
+    }
+
+    /// What the estimate writes in place of the program that gives
+    /// reflection rays that found nothing the sky's light; `None` for water.
+    fn miss_work(&self, p: &HostPipeline) -> Option<crate::norays::Work> {
+        use crate::norays::{MISS_ALPHA, MISS_DEPTH, MISS_LIGHT, MISS_OPAQUE, Work, depth_read};
+        let t = p.stages.first()?.translated();
+        let of = t.used.iter().find(|u| u.root == RootType::Constants)?;
+        let Some(Root::Constants(c)) = self.compute.get(usize::from(of.slot)) else {
+            return None;
+        };
+        if !matches!(c.first().copied(), Some(MISS_OPAQUE | MISS_ALPHA)) {
+            return None;
+        }
+        let (image, size) = self.table_image(MISS_LIGHT)?;
+        let fits = |d: &D3D12_RESOURCE_DESC| {
+            depth_read(d.Format).is_some()
+                && d.Width.abs_diff(size.Width * 2) <= 1
+                && u64::from(d.Height).abs_diff(u64::from(size.Height) * 2) <= 1
+        };
+        // In cutscenes the place holds no depth of the picture, but another
+        // of the frame's table does.
+        let depth = std::iter::once(MISS_DEPTH)
+            .chain((0..1600u32).step_by(8).map(|offset| (0, offset)))
+            .find_map(|at| self.table_image(at).filter(|(_, d)| fits(d)));
+        let Some((depth, _)) = depth else {
+            once!(program = %p.name, "ray tracing off: no depth of the picture's size for reflections");
+            return None;
+        };
+        Some(Work::Miss { depth, image })
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -7236,6 +7378,10 @@ impl State {
             ));
             return Prepare::Dropped;
         }
+        let role = if kind == DISPATCH { p.stages.first().and_then(|s| s.shader.without_rays) } else { None };
+        if role.is_some_and(|role| self.stood_in(list, p, role)) {
+            return Prepare::MaskedOut;
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -7401,6 +7547,7 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        self.kept_light(list, role);
         Prepare::Ready
     }
 }

@@ -69,6 +69,9 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// The original quad-mask translation, when that variant needs the same fallback.
     unreplaced_quad: OnceLock<Option<Translated>>,
+    /// A compute program's part in running without ray tracing
+    /// (`crate::norays`); `None` for every other, and with ray tracing on.
+    pub(crate) without_rays: Option<crate::norays::Role>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -120,6 +123,9 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 quad: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 unreplaced_quad: OnceLock::new(),
+                without_rays: (crate::norays::off() && stage == "compute")
+                    .then(|| crate::norays::role(bytes))
+                    .flatten(),
             })
         })
         .clone()
@@ -336,6 +342,7 @@ impl Shader {
             quad: OnceLock::new(),
             unreplaced: fallback,
             unreplaced_quad: OnceLock::new(),
+            without_rays: None,
         })
     }
 
@@ -464,6 +471,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         quad: OnceLock::new(),
         unreplaced: OnceLock::new(),
         unreplaced_quad: OnceLock::new(),
+        without_rays: None,
     }))
 }
 

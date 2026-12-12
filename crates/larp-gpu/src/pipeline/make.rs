@@ -4489,6 +4489,7 @@ mod tests {
             quad: OnceLock::new(),
             unreplaced: OnceLock::new(),
             unreplaced_quad: OnceLock::new(),
+            without_rays: None,
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -4522,6 +4523,7 @@ mod tests {
             quad: OnceLock::new(),
             unreplaced: OnceLock::new(),
             unreplaced_quad: OnceLock::new(),
+            without_rays: None,
         })
     }
 

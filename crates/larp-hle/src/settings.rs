@@ -387,6 +387,7 @@ fn env_with(
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::NvapiCvv
+        | Target::RayTracing
         | Target::HdrOutput
         | Target::Vignette
         | Target::FilmGrain
@@ -468,6 +469,7 @@ fn env_values(s: &Setting) -> String {
         Target::TextureDetail => format!("{}, or 0 to 2", names()),
         Target::FirstPerson => format!("{}, or 0 or 1", names()),
         Target::NvapiCvv
+        | Target::RayTracing
         | Target::HdrOutput
         | Target::Vignette
         | Target::FilmGrain
@@ -517,6 +519,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::RayTracing => larp_gpu::norays::ask(value.is_none_or(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
@@ -591,6 +594,7 @@ fn ours_status(target: Target) -> String {
         | Target::FilmGrain
         | Target::LensFlares
         | Target::IndirectLightUpdates
+        | Target::RayTracing
         | Target::HdrOutput
         | Target::HdrPaperWhite
         | Target::HdrPeakNits
@@ -1184,6 +1188,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::IndirectLightUpdates
+            | Target::RayTracing
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
@@ -1240,6 +1245,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::IndirectLightUpdates
+            | Target::RayTracing
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits

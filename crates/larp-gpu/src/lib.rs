@@ -115,6 +115,8 @@ pub mod hdr;
 pub mod hwinfo;
 pub(crate) mod hudless;
 mod host;
+/// The title without ray tracing (the settings' `ray_tracing = off`).
+pub mod norays;
 pub mod nvapi;
 mod indirect;
 pub mod list;
