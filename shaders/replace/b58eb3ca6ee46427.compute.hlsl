@@ -47,6 +47,10 @@
 // trace's guard (the ray's components come from title memory and are not shown ordered); the conversion to half
 // before a store, float16_t(), which rounds as the console's v_cvt_f16_f32 at 0x82c0 does (round to nearest even, set at
 // 0x82b8) for every input but a NaN (the host gives one NaN for all).
+// Probes past the title's own budget share rays (probe_shared_rays.hlsli): the lane's texel, its direction, the
+// limit of its distance, and every write for a texel (a loop over the block), with the atomic adds of 1 and the wave's sum
+// times the texels of a block. For the first 256 probes of a frame nothing differs.
+//
 // Bounds, by kind of access (the translation's, larp-shader emit/shader.rs heap_handle, op; emit/lower.rs heap_slot):
 // - the reads of the table lists (t252) at ((ud + K) >> 5) << 2: no bound, below 2^29 by their arithmetic (23);
 // - buffer offsets the listing bounds: their clamp (2^31 - 64) gone, and the translation's test that the offset
@@ -185,6 +189,7 @@
 //   reads the candidate instance's +52, +60 and +48 and its triangle's +48.
 
 #include "view_heap_layout.hlsli"
+#include "probe_shared_rays.hlsli"
 
 static uint _491;
 
@@ -257,7 +262,13 @@ void comp_main()
     uint4 _96 = asuint(_60_m0[1u]);
     uint _97 = _96.y;
     uint _117 = _96.x;
-    uint _142 = ((_82 << 5u) & 32u) + (((_85 & 4294967264u) + WaveGetLaneIndex()) % 32u);
+    uint own_number = ((_82 << 5u) & 32u) + (((_85 & 4294967264u) + WaveGetLaneIndex()) % 32u);
+    uint2 own_texel = uint2(own_number & 7u, own_number >> 3u);
+    if (!share_rays(_82 >> 1u, own_number, 8u, own_texel))
+    {
+        return;
+    }
+    uint _142 = (own_texel.y << 3u) + own_texel.x;
     uint _148 = _80.y;
     uint _149 = _80.z;
     uint _160 = (((_142 << 8u) >> 8u) * 12616645u) + 1013904223u;
@@ -357,6 +368,14 @@ void comp_main()
     uint _487 = min((_483 ? HEAP_VIEW_SLOT : slot_5_544), NULL_SLOT);
     float3 _496 = asfloat(uint3(_491, _491, heap_ByteAddressBuffer(_487).Load<uint>(((min(_486, 2147483584u) >> 2u) + 2u) * 4 + 0)));
     float _497 = _496.z;
+    if (shared_ray)
+    {
+        shared_texels.cell = uint3(probe_hash_word(asuint(floor(_417))), _435, _443);
+        shared_texels.jitter = _497;
+        shared_texels.size = 8u;
+        shared_texels.by_rows = true;
+        share_direction(own_texel, float3(_408, _406, _410));
+    }
     uint _501 = (_467 * ((_469 << 8u) >> 8u)) + _160;
     uint _503 = (_464 >> 12u) ^ _464;
     uint _512 = (((_503 << 8u) >> 8u) * ((((_501 >> 12u) ^ _501) << 8u) >> 8u)) + ((_442 >> 12u) ^ _442);
@@ -395,7 +414,7 @@ void comp_main()
     float _646 = (_644 == 0.25f) ? 0.0f : cos(_641);
     float _651 = (_644 == 0.5f) ? 0.0f : sin(_641);
     precise float _655 = (-0.0f) - abs(_635);
-    float _656 = (0.0f > _549) ? _655 : asfloat(2147483647u & asuint(_635));
+    float _656 = shared_ray ? shared_direction.z : ((0.0f > _549) ? _655 : asfloat(2147483647u & asuint(_635)));
     uint _657 = asuint(_656);
     precise float _659 = _615 * _551;
     float _663 = ((_615 == 0.0f) || (_551 == 0.0f)) ? 0.0f : _659;
@@ -408,12 +427,12 @@ void comp_main()
     uint _683 = asuint(min(20.0f, _631));
     precise float _685 = _672 * _663;
     bool _687 = _663 == 0.0f;
-    float _689 = ((_672 == 0.0f) || _687) ? 0.0f : _685;
+    float _689 = shared_ray ? shared_direction.x : (((_672 == 0.0f) || _687) ? 0.0f : _685);
     uint _690 = asuint(_689);
     precise float _694 = (-0.0f) - abs(_651);
     float _695 = (0.0f > _541) ? _694 : asfloat(2147483647u & asuint(_651));
     precise float _696 = _695 * _663;
-    float _699 = ((_695 == 0.0f) || _687) ? 0.0f : _696;
+    float _699 = shared_ray ? shared_direction.y : (((_695 == 0.0f) || _687) ? 0.0f : _696);
     uint _700 = asuint(_699);
     uint _732;
     if (int((_665 | _666) | _667) < int(0u))
@@ -475,6 +494,10 @@ void comp_main()
             Texture2D<float4> tex_4_1984 = heap_Texture2D_float4(hslot_4_1984);
             float4 _816 = tex_4_1984.Load(int3(uint2((1u | ((((_783 & 127u) << 8u) >> 8u) * 10u)) + _513, (1u | (((((_783 >> 7u) & 1023u) << 8u) >> 8u) * 10u)) + _525), 0u));
             float _818 = _816.x;
+            for (uint far_k = 1u; far_k < shared_block.x * shared_block.y; far_k++)
+            {
+                _818 = max(_818, tex_4_1984.Load(int3(uint2((1u | ((((_783 & 127u) << 8u) >> 8u) * 10u)) + _513 + (far_k & 1u), (1u | (((((_783 >> 7u) & 1023u) << 8u) >> 8u) * 10u)) + _525 + (far_k >> 1u)), 0u)).x);
+            }
             precise float _819 = 1.10000002384185791015625f * _818;
             float _822 = (_818 == 0.0f) ? 0.0f : _819;
             uint _825 = _632 | asuint(_822);
@@ -1067,6 +1090,7 @@ void comp_main()
                             if (_2315)
                             {
                                 uint _2343 = _2284.CommittedStatus();
+                                KEEP_HIT(_2284, rt_instances0)
                                 float _2345 = _2284.CommittedRayT();
                                 bool _2346 = _2284.CommittedTriangleFrontFace();
                                 float2 _2347 = _2284.CommittedTriangleBarycentrics();
@@ -2088,6 +2112,7 @@ void comp_main()
                                 if (_1876)
                                 {
                                     uint _1894 = _1845.CommittedStatus();
+                                    KEEP_HIT(_1845, rt_instances1)
                                     float _1896 = _1845.CommittedRayT();
                                     bool _1897 = _1845.CommittedTriangleFrontFace();
                                     float2 _1898 = _1845.CommittedTriangleBarycentrics();
@@ -3154,6 +3179,7 @@ void comp_main()
                                 if (_1089)
                                 {
                                     uint _1118 = _1058.CommittedStatus();
+                                    KEEP_HIT(_1058, rt_instances0)
                                     float _1120 = _1058.CommittedRayT();
                                     bool _1121 = _1058.CommittedTriangleFrontFace();
                                     float2 _1122 = _1058.CommittedTriangleBarycentrics();
@@ -3465,6 +3491,7 @@ void comp_main()
                                             if (_1217)
                                             {
                                                 uint _1236 = _1198.CommittedStatus();
+                                                KEEP_HIT(_1198, rt_instances1)
                                                 float _1238 = _1198.CommittedRayT();
                                                 bool _1239 = _1198.CommittedTriangleFrontFace();
                                                 float2 _1240 = _1198.CommittedTriangleBarycentrics();
@@ -4682,6 +4709,7 @@ void comp_main()
                                     if (_2943)
                                     {
                                         uint _2959 = _2912.CommittedStatus();
+                                        KEEP_HIT(_2912, rt_instances1)
                                         float _2961 = _2912.CommittedRayT();
                                         bool _2962 = _2912.CommittedTriangleFrontFace();
                                         float2 _2963 = _2912.CommittedTriangleBarycentrics();
@@ -5609,6 +5637,7 @@ void comp_main()
                                         if (_3462)
                                         {
                                             uint _3489 = _3431.CommittedStatus();
+                                            KEEP_HIT(_3431, rt_instances0)
                                             float _3491 = _3431.CommittedRayT();
                                             bool _3492 = _3431.CommittedTriangleFrontFace();
                                             float2 _3493 = _3431.CommittedTriangleBarycentrics();
@@ -5901,6 +5930,7 @@ void comp_main()
                                                     if (_3588)
                                                     {
                                                         uint _3605 = _3569.CommittedStatus();
+                                                        KEEP_HIT(_3569, rt_instances1)
                                                         float _3607 = _3569.CommittedRayT();
                                                         bool _3608 = _3569.CommittedTriangleFrontFace();
                                                         float2 _3609 = _3569.CommittedTriangleBarycentrics();
@@ -7350,16 +7380,22 @@ void comp_main()
                     uint slot_5_320 = asuint(asfloat(table_lists.Load<uint>(((_97 + 320u) >> 5u) << 2u)));
                     uint hslot_5_320 = min(slot_5_320, NULL_SLOT);
                     RWBuffer<float4> rwbuf_5_320 = heap_RWBuffer_float4(hslot_5_320);
-                    rwbuf_5_320[min(_5600, 134217727u)] = 0.0f.xxxx;
                     uint _5606 = 5u + _5600;
                     uint _5607 = 4u + _5600;
                     uint _5608 = 3u + _5600;
                     uint _5610 = 1u | _5600;
-                    rwbuf_5_320[min(_5610, 134217727u)] = 0.0f.xxxx;
-                    rwbuf_5_320[min((2u + _5600), 134217727u)] = asfloat(_5601).xxxx;
-                    rwbuf_5_320[min(_5608, 134217727u)] = asfloat(_5603).xxxx;
-                    rwbuf_5_320[min(_5607, 134217727u)] = 0.0f.xxxx;
-                    rwbuf_5_320[min(_5606, 134217727u)] = 0.0f.xxxx;
+                    // Every texel the ray is for (one, unless it is shared).
+                    for (uint texel_k = 0u; texel_k < shared_block.x * shared_block.y; texel_k++)
+                    {
+                        uint2 texel = own_texel + uint2(texel_k & 1u, texel_k >> 1u);
+                        uint at = ((_262 << 6u) + (texel.y << 3u) + texel.x) * 6u;
+                        rwbuf_5_320[min(at, 134217727u)] = 0.0f.xxxx;
+                        rwbuf_5_320[min(at + 1u, 134217727u)] = 0.0f.xxxx;
+                        rwbuf_5_320[min((2u + at), 134217727u)] = asfloat(_5601).xxxx;
+                        rwbuf_5_320[min(at + 3u, 134217727u)] = asfloat(_5603).xxxx;
+                        rwbuf_5_320[min(at + 4u, 134217727u)] = 0.0f.xxxx;
+                        rwbuf_5_320[min(at + 5u, 134217727u)] = 0.0f.xxxx;
+                    }
                     _5623 = _5531;
                     _5624 = _5606;
                     _5625 = _5607;
@@ -7398,7 +7434,7 @@ void comp_main()
                         uint _5689;
                         uint hslot_5_384 = min(slot_5_384, NULL_SLOT);
                         RWByteAddressBuffer rwraw_5_384 = heap_RWByteAddressBuffer(hslot_5_384);
-                        rwraw_5_384.InterlockedAdd((_5683 >> 2u) * 4 + 0, 1u, _5689);
+                        rwraw_5_384.InterlockedAdd((_5683 >> 2u) * 4 + 0, (shared_block.x * shared_block.y), _5689);
                     }
                     uint _6298;
                     bool _7930;
@@ -7627,7 +7663,7 @@ void comp_main()
                                 uint _6297;
                                 uint hslot_5_352 = min(slot_5_352, NULL_SLOT);
                                 RWByteAddressBuffer rwraw_5_352 = heap_RWByteAddressBuffer(hslot_5_352);
-                                rwraw_5_352.InterlockedAdd((min(((_6291 < shift_5_352) ? _6290 : _6291), 2147483584u) >> 2u) * 4 + 0, 1u, _6297);
+                                rwraw_5_352.InterlockedAdd((min(((_6291 < shift_5_352) ? _6290 : _6291), 2147483584u) >> 2u) * 4 + 0, (shared_block.x * shared_block.y), _6297);
                                 _7967 = _6268;
                             }
                             else
@@ -7671,7 +7707,12 @@ void comp_main()
                         uint slot_5_448 = asuint(asfloat(table_lists.Load<uint>(((_97 + 448u) >> 5u) << 2u)));
                         uint hslot_5_448 = min(slot_5_448, NULL_SLOT);
                         RWBuffer<float4> rwbuf_5_448 = heap_RWBuffer_float4(hslot_5_448);
-                        rwbuf_5_448[min(((_262 << 6u) + _142), 134217727u)] = asfloat(_5629).xxxx;
+                        // Every texel the ray is for (one, unless it is shared).
+                        for (uint texel_k = 0u; texel_k < shared_block.x * shared_block.y; texel_k++)
+                        {
+                            uint2 texel = own_texel + uint2(texel_k & 1u, texel_k >> 1u);
+                            rwbuf_5_448[min(((_262 << 6u) + ((texel.y << 3u) + texel.x)), 134217727u)] = asfloat(_5629).xxxx;
+                        }
                         uint _6395;
                         _6395 = 0u;
                         bool _7934;
@@ -8110,7 +8151,7 @@ void comp_main()
                 }
                 if (_7928)
                 {
-                    uint _6891 = WaveActiveSum(_6887);
+                    uint _6891 = WaveActiveSum(_6887 * (shared_block.x * shared_block.y));
                     if (!((_6891 != 0u) ? (!(firstbitlow(WaveActiveBallot(true).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))) : true))
                     {
                         uint _6926 = _262 * 4u;
@@ -8126,55 +8167,60 @@ void comp_main()
                     precise float _6937 = 2047.0f * _6936;
                     float _7002 = asfloat(_4099);
                     precise float _7003 = 2047.0f * _7002;
-                    uint _7024 = (_262 << 6u) + _142;
                     uint _7027 = (((_262 & 127u) << 8u) >> 8u) * 10u;
-                    uint _7036 = (_7024 << 1u) + _7024;
                     uint _7039 = 1u | _7027;
                     uint _7042 = (_262 >> 7u) * 10u;
                     uint _7043 = _7042 | 1u;
                     uint slot_5_224 = asuint(asfloat(table_lists.Load<uint>(((_97 + 224u) >> 5u) << 2u)));
                     uint hslot_5_224 = min(slot_5_224, NULL_SLOT);
                     RWBuffer<float4> rwbuf_5_224 = heap_RWBuffer_float4(hslot_5_224);
-                    rwbuf_5_224[min(_7036, 134217727u)] = asfloat((((_4087 << 27u) | ((0u != _4089) ? 32768u : 0u)) | (uint(_7003) << 16u)) | (32767u & ((_6889 & 4294901760u) | (uint(asuint16(float16_t(asfloat(_4113)))) & 65535u)))).xxxx;
-                    rwbuf_5_224[min((1u + _7036), 134217727u)] = asfloat(((_4098 << 17u) | (130048u & (_4090 << 10u))) | (1023u & _4095)).xxxx;
-                    float _7062 = asfloat(_6888);
                     uint slot_5_480 = asuint(asfloat(table_lists.Load<uint>(((_97 + 480u) >> 5u) << 2u)));
                     uint hslot_5_480 = min(slot_5_480, NULL_SLOT);
                     RWTexture2D<float4> rwtex_5_480 = heap_RWTexture2D_float4(hslot_5_480);
-                    rwtex_5_480[uint2(_7039 + _513, _7043 + _525)] = float4(_7062, 0.0f, 0.0f, 0.0f);
-                    rwbuf_5_224[min((2u + _7036), 134217727u)] = asfloat(((((((0u != _4114) ? 2147483648u : 0u) | ((0u != _4100) ? 1073741824u : 0u)) | uint(_6937)) | (268433408u & (_4097 << 11u))) | ((0u != _4096) ? 536870912u : 0u)) | ((0u != _6890) ? 268435456u : 0u)).xxxx;
-                    if (0u == _513)
+                    // Every texel the ray is for (one, unless it is shared).
+                    for (uint texel_k = 0u; texel_k < shared_block.x * shared_block.y; texel_k++)
                     {
-                        rwtex_5_480[uint2(_7027, _7043 + (7u - _525))] = float4(_7062, 0.0f, 0.0f, 0.0f);
-                        if (0u == _525)
+                        uint2 texel = own_texel + uint2(texel_k & 1u, texel_k >> 1u);
+                        float _7062 = texel_distance(texel, asfloat(_6888));
+                        uint _7024 = (_262 << 6u) + ((texel.y << 3u) + texel.x);
+                        uint _7036 = (_7024 << 1u) + _7024;
+                        rwbuf_5_224[min(_7036, 134217727u)] = asfloat((((_4087 << 27u) | ((0u != _4089) ? 32768u : 0u)) | (uint(_7003) << 16u)) | (32767u & ((_6889 & 4294901760u) | (uint(asuint16(float16_t(texel_distance(texel, asfloat(_4113))))) & 65535u)))).xxxx;
+                        rwbuf_5_224[min((1u + _7036), 134217727u)] = asfloat(((_4098 << 17u) | (130048u & (_4090 << 10u))) | (1023u & _4095)).xxxx;
+                        rwtex_5_480[uint2(_7039 + texel.x, _7043 + texel.y)] = float4(_7062, 0.0f, 0.0f, 0.0f);
+                        rwbuf_5_224[min((2u + _7036), 134217727u)] = asfloat(((((((0u != _4114) ? 2147483648u : 0u) | ((0u != _4100) ? 1073741824u : 0u)) | uint(_6937)) | (268433408u & (_4097 << 11u))) | ((0u != _4096) ? 536870912u : 0u)) | ((0u != _6890) ? 268435456u : 0u)).xxxx;
+                        if (0u == texel.x)
                         {
-                            rwtex_5_480[uint2(8u + _7039, _7043 + 8u)] = float4(_7062, 0.0f, 0.0f, 0.0f);
+                            rwtex_5_480[uint2(_7027, _7043 + (7u - texel.y))] = float4(_7062, 0.0f, 0.0f, 0.0f);
+                            if (0u == texel.y)
+                            {
+                                rwtex_5_480[uint2(8u + _7039, _7043 + 8u)] = float4(_7062, 0.0f, 0.0f, 0.0f);
+                            }
+                            if (7u == texel.y)
+                            {
+                                rwtex_5_480[uint2(8u + _7039, _7042)] = float4(_7062, 0.0f, 0.0f, 0.0f);
+                            }
                         }
-                        if (7u == _525)
-                        {
-                            rwtex_5_480[uint2(8u + _7039, _7042)] = float4(_7062, 0.0f, 0.0f, 0.0f);
-                        }
-                    }
-                    bool _7115 = 0u == _525;
-                    if (_7115)
-                    {
-                        rwtex_5_480[uint2((_513 ^ 7u) + _7039, _7042)] = float4(_7062, 0.0f, 0.0f, 0.0f);
-                    }
-                    if (7u == _513)
-                    {
-                        rwtex_5_480[uint2(8u + _7039, _7043 + (7u - _525))] = float4(_7062, 0.0f, 0.0f, 0.0f);
-                        if (7u == _525)
-                        {
-                            rwtex_5_480[uint2(_7027, _7042)] = float4(_7062, 0.0f, 0.0f, 0.0f);
-                        }
+                        bool _7115 = 0u == texel.y;
                         if (_7115)
                         {
-                            rwtex_5_480[uint2(_7027, _7043 + 8u)] = float4(_7062, 0.0f, 0.0f, 0.0f);
+                            rwtex_5_480[uint2((texel.x ^ 7u) + _7039, _7042)] = float4(_7062, 0.0f, 0.0f, 0.0f);
                         }
-                    }
-                    if (7u == _525)
-                    {
-                        rwtex_5_480[uint2((_513 ^ 7u) + _7039, _7043 + 8u)] = float4(_7062, 0.0f, 0.0f, 0.0f);
+                        if (7u == texel.x)
+                        {
+                            rwtex_5_480[uint2(8u + _7039, _7043 + (7u - texel.y))] = float4(_7062, 0.0f, 0.0f, 0.0f);
+                            if (7u == texel.y)
+                            {
+                                rwtex_5_480[uint2(_7027, _7042)] = float4(_7062, 0.0f, 0.0f, 0.0f);
+                            }
+                            if (_7115)
+                            {
+                                rwtex_5_480[uint2(_7027, _7043 + 8u)] = float4(_7062, 0.0f, 0.0f, 0.0f);
+                            }
+                        }
+                        if (7u == texel.y)
+                        {
+                            rwtex_5_480[uint2((texel.x ^ 7u) + _7039, _7043 + 8u)] = float4(_7062, 0.0f, 0.0f, 0.0f);
+                        }
                     }
                     return;
                 }
