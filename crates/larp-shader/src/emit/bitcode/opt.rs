@@ -68,8 +68,10 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// No select for the sign of a zero nothing sees ([`Module::drop_zero_signs`]).
+pub const ZEROS: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | ZEROS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -471,12 +473,24 @@ pub(super) fn effect(f: &Func) -> Effect {
     }
 }
 
+/// Whether an instruction tells -0 from +0 in an operand ([`Module::drop_zero_signs`]).
+#[derive(Clone, Copy)]
+enum ZeroRead {
+    /// It does not.
+    Blind,
+    /// Only the sign of a zero it gives itself differs.
+    Through,
+    Sees,
+}
+
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
+        // (below, once the rest is settled)
+        let zeros = passes & (ZEROS | DEAD) == ZEROS | DEAD;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             let effects = effects.as_deref().expect("effects computed");
             // Values merged in one round can make two joins the same in
@@ -523,8 +537,163 @@ impl Module {
                 let effects = effects.as_deref().expect("effects computed");
                 self.drop_dead_insts(effects);
             }
+            if zeros && self.drop_zero_signs() {
+                let effects = effects.as_deref().expect("effects computed");
+                self.drop_dead_insts(effects);
+            }
             self.drop_unused_functions();
             self.drop_unused_tables();
+        }
+    }
+
+    /// A legacy product `select(a == 0, +0, a * k)` as the plain `a * k`, where `k` is a
+    /// constant (or both factors are finite) and nothing sees the sign of a zero it gives:
+    /// that sign is all the two differ in. Seen is what reaches memory, an output or an
+    /// integer, or a reciprocal; a compare, a sum or a texture coordinate takes both zeros
+    /// for one, and a product in a legacy product of its own is +0 for either.
+    fn drop_zero_signs(&mut self) -> bool {
+        let candidate = |m: &Self, i: u32| -> Option<Op> {
+            let Op::Select(c, t, V::Inst(f)) = m.insts[i as usize].op else { return None };
+            let Op::Bin(Bin::Mul, a, b) = m.insts[f as usize].op else { return None };
+            if m.float_k(t).is_none_or(|k| k.to_bits() != 0) || !(m.zero_asks(c, a) || m.zero_asks(c, b)) {
+                return None;
+            }
+            // (the condition holds for no other lanes)
+            let only = m.asks_only(c, a, b);
+            let product = m.is_provably_nonzero_finite_f32(a)
+                || m.is_provably_nonzero_finite_f32(b)
+                || m.is_provably_finite_f32(a, 6) && m.is_provably_finite_f32(b, 6);
+            (only && product).then_some(Op::Bin(Bin::Mul, a, b))
+        };
+        let found: Vec<(u32, Op)> = self
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter_map(|&i| candidate(self, i).map(|op| (i, op)))
+            .collect();
+        if found.is_empty() {
+            return false;
+        }
+        // Where every read of a product is a select that gives +0 for a zero factor, per
+        // factor: the products with a reader that is none.
+        let mut bare = vec![[false; 2]; self.insts.len()];
+        let live: Vec<u32> = self.blocks.iter().flat_map(|b| b.phis.iter().chain(&b.body)).copied().collect();
+        for &u in &live {
+            let op = &self.insts[u as usize].op;
+            for_each_operand(op, |v| {
+                let V::Inst(p) = v else { return };
+                let Op::Bin(Bin::Mul, a, b) = self.insts[p as usize].op else { return };
+                let masked = |x: V| {
+                    matches!(*op, Op::Select(c, t, f) if f == v && t != v && c != v
+                        && self.float_k(t).is_some_and(|k| k.to_bits() == 0)
+                        && self.zero_asks(c, x))
+                };
+                bare[p as usize][0] |= !masked(a);
+                bare[p as usize][1] |= !masked(b);
+            });
+        }
+        let mut seen = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        // Whose operands' zeros show in it: (operand, whether only if its own zero shows).
+        let mut through: Vec<(u32, u32)> = Vec::new();
+        for &u in &live {
+            let mut on = |v: V, how: ZeroRead| {
+                let V::Inst(v) = v else { return };
+                match how {
+                    ZeroRead::Blind => {}
+                    ZeroRead::Through => through.push((u, v)),
+                    ZeroRead::Sees if !std::mem::replace(&mut seen[v as usize], true) => work.push(v),
+                    ZeroRead::Sees => {}
+                }
+            };
+            let inst = &self.insts[u as usize];
+            let float = self.types[inst.ty.0 as usize] == TypeDef::Float;
+            match &inst.op {
+                Op::Bin(Bin::Mul, a, b) if float => {
+                    for (x, bare) in [(*a, bare[u as usize][0]), (*b, bare[u as usize][1])] {
+                        on(x, if bare { ZeroRead::Through } else { ZeroRead::Blind });
+                    }
+                }
+                Op::Bin(Bin::Add | Bin::Sub, a, b) if float => {
+                    // (x + k is k for either zero, where k is none itself)
+                    let sum = |other: V| match self.float_k(other) {
+                        Some(k) if k != 0.0 => ZeroRead::Blind,
+                        _ => ZeroRead::Through,
+                    };
+                    on(*a, sum(*b));
+                    on(*b, sum(*a));
+                }
+                Op::Cmp(p, a, b) => {
+                    let how = if *p < pred::EQ { ZeroRead::Blind } else { ZeroRead::Sees };
+                    on(*a, how);
+                    on(*b, how);
+                }
+                Op::Cast(op, x) => on(*x, match op {
+                    Cast::FpToUi | Cast::FpToSi => ZeroRead::Blind,
+                    Cast::Bitcast => ZeroRead::Through,
+                    _ => ZeroRead::Sees,
+                }),
+                Op::Select(_, t, f) => {
+                    on(*t, ZeroRead::Through);
+                    on(*f, ZeroRead::Through);
+                }
+                Op::Phi(args) => args.iter().for_each(|a| on(a.0, ZeroRead::Through)),
+                Op::Call(f, args) => {
+                    let code = args.first().and_then(|&c| self.int_value(c)).unwrap_or(-1);
+                    let how = match (self.funcs[*f as usize].name.as_str(), code) {
+                        // |x|, cos, exp, log
+                        ("dx.op.unary.f32", 6 | 12 | 21 | 23) => ZeroRead::Blind,
+                        // saturate, sin, frc, sqrt, the roundings, the derivatives
+                        ("dx.op.unary.f32", 7 | 13 | 22 | 24 | 26..=29 | 83..=86) => ZeroRead::Through,
+                        ("dx.op.binary.f32", 35 | 36) | ("dx.op.tertiary.f32", 46) => ZeroRead::Through,
+                        (n, 60..=65 | 73 | 74) if n.starts_with("dx.op.sample") || n.starts_with("dx.op.textureGather") => {
+                            ZeroRead::Blind
+                        }
+                        _ => ZeroRead::Sees,
+                    };
+                    args.iter().for_each(|&a| on(a, how));
+                }
+                op => for_each_operand(op, |v| on(v, ZeroRead::Sees)),
+            }
+        }
+        through.sort_unstable();
+        while let Some(u) = work.pop() {
+            let from = through.partition_point(|e| e.0 < u);
+            for &(_, v) in through[from..].iter().take_while(|e| e.0 == u) {
+                if !std::mem::replace(&mut seen[v as usize], true) {
+                    work.push(v);
+                }
+            }
+        }
+        let mut changed = false;
+        for (i, op) in found {
+            if !seen[i as usize] {
+                self.insts[i as usize].op = op;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Whether `c` holds wherever the f32 `x` is a zero: `x == 0`, or that or something.
+    fn zero_asks(&self, c: V, x: V) -> bool {
+        let V::Inst(i) = c else { return false };
+        match self.insts[i as usize].op {
+            Op::Cmp(pred::OEQ, a, b) => {
+                let zero = |v| self.float_k(v).is_some_and(|k| k == 0.0);
+                a == x && zero(b) || b == x && zero(a)
+            }
+            Op::Bin(Bin::Or, a, b) => self.zero_asks(a, x) || self.zero_asks(b, x),
+            _ => false,
+        }
+    }
+
+    /// Whether `c` asks nothing but whether `a` or `b` is a zero.
+    fn asks_only(&self, c: V, a: V, b: V) -> bool {
+        let V::Inst(i) = c else { return false };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Or, x, y) => self.asks_only(x, a, b) && self.asks_only(y, a, b),
+            _ => self.zero_asks(c, a) || self.zero_asks(c, b),
         }
     }
 
@@ -6508,6 +6677,65 @@ mod tests {
             // (the two products and the zero compares of `b` may merge; each select stays)
             assert_eq!(count(|op| matches!(op, Op::Select(..))), 2, "bits={bits}: both selects must stay");
             assert!(count(|op| matches!(op, Op::Cmp(..))) >= 2, "bits={bits}: compares of a and b must stay");
+            k.m.write();
+        }
+    }
+
+    /// [`Module::drop_zero_signs`]: the select of a legacy product goes only where no reader
+    /// tells -0 from +0, and only where the other factor is finite.
+    #[test]
+    fn legacy_mul_selects_go_where_no_zero_sign_shows() {
+        // (what reads the product, the constant factor, whether the select stays)
+        type Reader = fn(&mut Kit, V) -> V;
+        let bits: Reader = |k, x| {
+            let t = k.m.int(32);
+            k.m.cast(k.b, Cast::Bitcast, x, t)
+        };
+        let compare: Reader = |k, x| {
+            let (t, two) = (k.m.int(32), k.m.f32(2f32.to_bits()));
+            let c = k.m.cmp(k.b, pred::OGT, x, two);
+            k.m.cast(k.b, Cast::ZExt, c, t)
+        };
+        let plus_one: Reader = |k, x| {
+            let (t, one) = (k.m.int(32), k.m.f32(1f32.to_bits()));
+            let s = k.m.bin(k.b, Bin::Add, x, one);
+            k.m.cast(k.b, Cast::Bitcast, s, t)
+        };
+        let plus_itself: Reader = |k, x| {
+            let t = k.m.int(32);
+            let s = k.m.bin(k.b, Bin::Add, x, x);
+            k.m.cast(k.b, Cast::Bitcast, s, t)
+        };
+        let to_int: Reader = |k, x| {
+            let (t, three) = (k.m.int(32), k.m.f32(3f32.to_bits()));
+            let s = k.m.bin(k.b, Bin::Mul, x, three);
+            k.m.cast(k.b, Cast::FpToSi, s, t)
+        };
+        let inf = f32::INFINITY;
+        for (what, reader, factor, stays) in [
+            ("bits", bits, -3.0, true),
+            ("a compare", compare, -3.0, false),
+            ("a compare, by infinity", compare, inf, true),
+            ("x + 1", plus_one, -3.0, false),
+            ("x + x", plus_itself, -3.0, true),
+            ("int(x * 3)", to_int, -3.0, false),
+        ] {
+            let mut k = kit();
+            let f32t = k.m.float();
+            let z0 = k.m.i32(0);
+            let a = k.m.call(k.b, k.reads, vec![z0, z0]);
+            let a = k.m.cast(k.b, Cast::Bitcast, a, f32t);
+            let (f0, by) = (k.m.f32(0), k.m.f32(f32::to_bits(factor)));
+            let product = k.m.bin(k.b, Bin::Mul, a, by);
+            let zero = k.m.cmp(k.b, pred::OEQ, a, f0);
+            let x = k.m.select(k.b, zero, f0, product);
+            let out = reader(&mut k, x);
+            k.m.call(k.b, k.writes, vec![out, z0]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(ALL);
+            let body = &k.m.blocks[k.b].body;
+            let selects = body.iter().filter(|&&i| matches!(k.m.insts[i as usize].op, Op::Select(..))).count();
+            assert_eq!(selects, usize::from(stays), "{what}");
             k.m.write();
         }
     }

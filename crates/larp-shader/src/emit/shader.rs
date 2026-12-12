@@ -230,6 +230,8 @@ pub(crate) mod flags {
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
+    /// UseNativeLowPrecision: 16-bit types are 16 bits wide ([`Shader::narrow_f16`]).
+    pub const NATIVE_16BIT: u64 = 1 << 23;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
@@ -906,6 +908,12 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// The f32 `v` as an f16 in the low bits, narrowed by the host's own conversion.
+    pub fn narrow_f16(&mut self, block: usize, v: V) -> V {
+        self.flags |= flags::NATIVE_16BIT;
+        self.m.narrow_f16(block, v)
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -1279,6 +1287,9 @@ impl Shader {
         }
         if self.flags & flags::WAVE_OPS != 0 {
             features |= 0x4000;
+        }
+        if self.flags & flags::NATIVE_16BIT != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::INT64 != 0 {
             features |= 0x8000;

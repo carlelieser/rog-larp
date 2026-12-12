@@ -90,6 +90,8 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    /// A 16-bit float: what the host's own narrowing gives ([`Module::narrow_f16`]).
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -169,6 +171,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     Bitcast = 11,
 }
 
@@ -1645,6 +1648,14 @@ impl Module {
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
     }
+    /// The f32 `v` as an f16 in the low bits of an i32, narrowed by the host (`fptrunc`).
+    /// The shader must declare native 16-bit operations.
+    pub fn narrow_f16(&mut self, block: usize, v: V) -> V {
+        let (half, i16t, i32t) = (self.ty(TypeDef::Half), self.int(16), self.int(32));
+        let h = self.cast(block, Cast::FpTrunc, v, half);
+        let h = self.cast(block, Cast::Bitcast, h, i16t);
+        self.cast(block, Cast::ZExt, h, i32t)
+    }
     pub fn cmp(&mut self, block: usize, pred: u8, a: V, b: V) -> V {
         let t = self.int(1);
         self.push(block, t, Op::Cmp(pred, a, b))
@@ -2250,6 +2261,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),

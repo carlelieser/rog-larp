@@ -3379,7 +3379,7 @@ fn create() -> windows::core::Result<Host> {
         if larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
-                "the host's own float forms (LARP_HOST_FLOAT: 1 FMax/FMin, 2 legacy_mul (NVIDIA), 4 med3 clamp)"
+                "the host's own float forms (LARP_HOST_FLOAT: 1 FMax/FMin, 2 legacy_mul (NVIDIA), 4 med3 clamp, 8 16-bit conversion (AMD, Wine), 16 reads under a guard)"
             );
         }
         if native {

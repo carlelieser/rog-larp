@@ -100,6 +100,10 @@ pub(super) struct Rules {
     /// value without a host form there stops nothing. The entry's comment says why no lane
     /// that comes that way reads them.
     pub unread: &'static [Unread],
+    /// A value written under a guard is read with its select everywhere, though a reader
+    /// under the same guard can do without it (`Lower::plain_under`): for a program that
+    /// then needs enough more registers for fewer of its waves to fit on the card.
+    pub keep_selects: bool,
 }
 
 /// Registers no lane carries to a read over one edge into a join: the join's and the
@@ -137,7 +141,7 @@ pub(super) fn rules(c: &Container) -> Rules {
 thread_local! {
     /// The rules of the program being emitted on this thread ([`enter`]).
     static CURRENT: std::cell::Cell<Rules> =
-        const { std::cell::Cell::new(Rules { swizzle_exec: false, unread: &[] }) };
+        const { std::cell::Cell::new(Rules { swizzle_exec: false, unread: &[], keep_selects: false }) };
 }
 
 /// Restores the rules that held before [`enter`] when dropped.
@@ -657,9 +661,10 @@ fn rules_digest_with_scoped(
     }
     // [`TABLE`], by the code's key
     if r != Rules::default() {
-        let Rules { swizzle_exec, unread } = r;
+        let Rules { swizzle_exec, unread, keep_selects } = r;
         push_tag!(2);
         f.bool(swizzle_exec);
+        f.bool(keep_selects);
         f.list(unread, |f, u| {
             let Unread { join, from, regs } = u;
             f.usize(*join);

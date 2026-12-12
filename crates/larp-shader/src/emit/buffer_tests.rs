@@ -1332,6 +1332,141 @@ mod gpu {
             }
         }
 
+        /// The card's own 16-bit conversion (`LARP_HOST_FLOAT` bit 3) gives the console's bits
+        /// for every half and what lies around it, to nearest even and toward zero.
+        /// Hardware only, where the driver is the one it is for.
+        #[test]
+        fn radv_forms_keep_the_console_bits() {
+            if !crate::emit::on_wine() {
+                return;
+            }
+            let mut bad = std::collections::BTreeMap::<String, (usize, String)>::new();
+            let mut note = |what: String, x: u32, got: u32, want: u32| {
+                let e = bad.entry(what).or_insert((0, format!("{x:#010x}: got {got:#010x}, want {want:#010x}")));
+                e.0 += 1;
+            };
+            let mut xs = Vec::new();
+            for h in 0..0x8000u32 {
+                let (e, m) = (h >> 10, h & 0x3FF);
+                let f = match e {
+                    0 => (m as f32 * 2f32.powi(-24)).to_bits(),
+                    31 => 0x7F80_0000 | m << 13,
+                    _ => (e + 112) << 23 | m << 13,
+                };
+                let sign = (h & 1) << 31;
+                for d in [0, 1, 0xFFF, 0x1000, 0x1001, 0x1FFF] {
+                    xs.push(f.wrapping_add(d) & 0x7FFF_FFFF | sign);
+                }
+            }
+            xs.extend([0x8000_0000, 0x32FF_FFFF, 0x3300_0000, 0x3300_0001, 0xB300_0001, 1, 0x7F_FFFF, 0x7F7F_FFFF, 0xFF7F_FFFF, 0x7F80_0001, 0xFFFF_FFFF]);
+            let near = with_float_bits(8, || build_valu_cs(&[vop1(0x00A, 0, vgpr(1))]));
+            let zero = with_float_bits(8, || build_valu_cs(&[vop2(0x2F, 0, 1, vgpr(1))]));
+            for part in xs.chunks(65_536) {
+                let cases: Vec<[u32; 4]> = part.iter().map(|&x| [x, 0, 0, 0]).collect();
+                run_cases(&near, &cases, |on, [x, ..], got| {
+                    let want = ref_f16_bits(x, false);
+                    if on == "hardware" && got != want {
+                        note("to nearest".into(), x, got, want);
+                    }
+                });
+                run_cases(&zero, &cases, |on, [x, ..], got| {
+                    let want = ref_f16_bits(x, true);
+                    if on == "hardware" && got != want | want << 16 {
+                        note("toward zero".into(), x, got, want | want << 16);
+                    }
+                });
+            }
+            assert!(bad.is_empty(), "{bad:#?}");
+        }
+
+        /// `v_cmp_class_f32` by the masks that are one compare, and one that is not.
+        #[test]
+        fn class_compares_tell_every_class() {
+            let class = |x: u32| {
+                let (neg, a) = (x >> 31 != 0, x & 0x7FFF_FFFF);
+                let positive = match a {
+                    0 => 6,
+                    1..=0x7F_FFFF => 7,
+                    0x80_0000..=0x7F7F_FFFF => 8,
+                    0x7F80_0000 => 9,
+                    _ => return u32::from(a & 0x40_0000 != 0),
+                };
+                if neg { 11 - positive } else { positive }
+            };
+            let cases: Vec<[u32; 4]> = [
+                0, 1, 0x7F_FFFF, 0x80_0000, 0x3F80_0000, 0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001, 0x7FBF_FFFF, 0x7FC0_0000, 0x7FFF_FFFF,
+            ]
+            .iter()
+            .flat_map(|&a| [[a, 1, 0, 0], [a | 0x8000_0000, 1, 0, 0]])
+            .collect();
+            for mask in [0x003u32, 0x204, 0x1F8, 0x207, 0x3FC, 0x2A5, 0x360] {
+                let body = [0xD488_006Au32, u32::from(vgpr(1)) | 255 << 9, mask, vop2(0x01, 0, 2, 128)];
+                run_cases(&build_valu_cs(&body), &cases, |on, [x, ..], got| {
+                    assert_eq!(got, mask >> class(x) & 1, "{on} class {mask:#x} of {x:#010x}");
+                });
+            }
+        }
+
+        /// Writes under a lane mask read under the same one, a narrower one and after it
+        /// (`LARP_HOST_FLOAT` bit 4): a lane outside keeps what the register held.
+        #[test]
+        fn reads_under_a_guard_leave_the_other_lanes_alone() {
+            const fn s_mov(sdst: u32, ssrc: u32) -> u32 {
+                0xBE80_0300 | sdst << 16 | ssrc
+            }
+            // v_cmp_ne_u32 vcc_lo, 0, v<r>
+            const fn ne_zero(r: u32) -> u32 {
+                0x3E << 25 | 0xC5 << 17 | r << 9 | 128
+            }
+            let (mul, add, add_u32) = (0x08, 0x03, 0x25);
+            let body = [
+                vop1(0x01, 0, vgpr(1)),
+                ne_zero(2),
+                s_and_saveexec_vcc(20),
+                vop2(mul, 0, 0, vgpr(3)),
+                vop2(add, 0, 0, vgpr(3)),
+                vop2(add_u32, 0, 0, 129),
+                vop2(mul, 0, 0, vgpr(3)),
+                ne_zero(4),
+                s_and_saveexec_vcc(21),
+                vop2(add, 0, 0, vgpr(3)),
+                vop2(mul, 0, 0, vgpr(3)),
+                s_mov(EXEC_LO, 21),
+                vop2(add, 0, 0, vgpr(3)),
+                vop2(mul, 0, 0, vgpr(3)),
+                s_mov(EXEC_LO, 20),
+                vop2(add, 0, 0, vgpr(3)),
+            ];
+            let mut cases = Vec::new();
+            for x in [1.5f32, -3.25, 100.0, 0.0] {
+                for y in [2.0f32, -0.5, 3.0] {
+                    for (outer, inner) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                        cases.push([x.to_bits(), outer, y.to_bits(), inner]);
+                    }
+                }
+            }
+            let want = |[x, outer, y, inner]: [u32; 4]| {
+                let (mut x, y) = (f32::from_bits(x), f32::from_bits(y));
+                if outer != 0 {
+                    x = f32::from_bits((x * y + y).to_bits().wrapping_add(1)) * y;
+                    if inner != 0 {
+                        x = (x + y) * y;
+                    }
+                    x = (x + y) * y;
+                }
+                (x + y).to_bits()
+            };
+            let built = |bits| with_float_bits(bits, || build_valu_cs(&body));
+            assert_ne!(built(0).dxil, built(16).dxil, "no select was left out");
+            for bits in [0, 16] {
+                run_cases(&built(bits), &cases, |on, case, got| {
+                    // (either zero, or a subnormal that the program's mode flushes)
+                    let same = got == want(case) || f32::from_bits(got).abs() + f32::from_bits(want(case)).abs() < 1e-37;
+                    assert!(same, "{on}, bits {bits}: {case:x?}: got {got:#010x}, want {:#010x}", want(case));
+                });
+            }
+        }
+
         #[test]
         fn the_float_fast_paths_go_by_the_hosts_vendor() {
             assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, false, false), 0);
@@ -1340,6 +1475,10 @@ mod gpu {
             // AMD: not `legacy_mul`'s, whose full form Mesa makes one instruction.
             assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, false, true), 0b101);
             assert_eq!(crate::emit::lower::resolve_host_float_bits(0, false, true), 0);
+            // The reads under a guard: both. The 16-bit conversion: AMD under Wine.
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b1_1000, true, false), 0b1_0000);
+            let f16 = if crate::emit::on_wine() { 0b1000 } else { 0 };
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b1_1000, false, true), 0b1_0000 | f16);
 
             let max_body = [vop2(0x10, 0, 2, vgpr(1))];
             let prev_wave = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(true));

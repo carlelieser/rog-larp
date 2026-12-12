@@ -624,6 +624,13 @@ struct Lower<'a> {
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
+    /// What an instruction under a guard made for a VGPR, before the lanes outside the guard
+    /// kept theirs ([`Self::plain`]). Only values whose every reader can do without the
+    /// select: with both kept, the program needs more registers and fewer waves fit.
+    plains: HashMap<Value, Plain>,
+    /// The guard of the instruction being lowered, where nothing it does outside the guard
+    /// is seen ([`Self::plain_under`]).
+    under: Option<Bool>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -4555,26 +4562,55 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.replace(bits)
 }
 
+/// What an instruction under a guard made ([`Lower::plains`]).
+#[derive(Clone, Copy)]
+struct Plain {
+    guard: Bool,
+    /// Its result, in the lanes of `guard`.
+    x: V,
+    /// What the other lanes keep.
+    old: V,
+    /// Whether the two are f32s, not i32s.
+    float: bool,
+}
+
+/// The compare that tells whether a float's bits without its sign are of the classes in
+/// `mask` (`v_cmp_class_f32`'s, [`Lower::compare`]): the predicate and what to compare
+/// with. The masks a title's compiler uses: is it NaN, infinite, finite. None: others.
+fn class_compare(mask: u32, f16: bool) -> Option<(u8, u32)> {
+    let infinity = if f16 { 0x7C00 } else { 0x7F80_0000 };
+    Some(match mask {
+        0x003 => (pred::IUGT, infinity),
+        0x204 => (pred::EQ, infinity),
+        0x1F8 => (pred::IULT, infinity),
+        0x207 => (pred::IUGE, infinity),
+        0x3FC => (pred::IULE, infinity),
+        _ => return None,
+    })
+}
+
 /// The float fast-paths a host takes of `raw_bits`. NVIDIA: all. AMD: the maximum and
 /// minimum (bit 0) and the clamp (bit 2), whose instructions are the console's own:
 /// `v_max_f32` and `v_min_f32` order -0 below +0, and Mesa makes the clamp one
 /// `v_med3_f32`. Not `legacy_mul`'s (bit 1): Mesa makes `v_mul_legacy_f32`'s equivalent of
-/// the form with both compares, which the shortcut takes one of. Other hosts: none.
+/// the form with both compares, which the shortcut takes one of. Under Wine, so on RADV, the
+/// card's own 16-bit conversion too (bit 3, [`Lower::host_f16_bits`]). Both: reads of a
+/// guarded write without its select (bit 4, [`Lower::plain_under`]). Other hosts: none.
 pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool, is_amd: bool) -> u32 {
     match (is_nvidia, is_amd) {
-        (true, _) => raw_bits & 0b111,
-        (_, true) => raw_bits & 0b101,
+        (true, _) => raw_bits & 0b1_0111,
+        (_, true) => raw_bits & if super::on_wine() { 0b1_1101 } else { 0b1_0101 },
         _ => 0,
     }
 }
 
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Defaults to every one the host takes
-/// ([`resolve_host_float_bits`]); override with `LARP_HOST_FLOAT=0` (off) or `1..7`.
+/// bit 2: med3 clamp, bit 3: 16-bit conversion, bit 4: reads under a guard). Defaults to every one the host takes
+/// ([`resolve_host_float_bits`]); override with `LARP_HOST_FLOAT=0` (off) or `1..31`.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
-        return bits & 0b111;
+        return bits & 0b1_1111;
     }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
@@ -4583,11 +4619,11 @@ pub fn host_float_bits() -> u32 {
             if s == "0" || s.eq_ignore_ascii_case("off") {
                 Some(0)
             } else if s == "1" || s.eq_ignore_ascii_case("on") {
-                Some(0b111)
+                Some(0b1_1111)
             } else {
-                s.parse::<u32>().ok().map(|b| b & 0b111)
+                s.parse::<u32>().ok().map(|b| b & 0b1_1111)
             }
-        }).unwrap_or(0b111)
+        }).unwrap_or(0b1_1111)
     });
     resolve_host_float_bits(bits, host_nvidia(), host_is_amd())
 }
@@ -5439,6 +5475,8 @@ impl<'a> Lower<'a> {
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
+            plains: HashMap::new(),
+            under: None,
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
@@ -6652,8 +6690,78 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The guard under which `inst` at (`b`, `i`) may read its operands' plain values
+    /// ([`Self::plains`]): its own, where no lane outside the guard sees what it does with
+    /// them. Its VGPR results are kept from those lanes, and a compare's bit counts only in
+    /// the lanes of EXEC (`structure::Atom::Lane`). None where another lane reads the
+    /// operand (DPP, lane moves, a pixel program's derivatives).
+    fn plain_under(&self, inst: &Inst, b: usize, i: usize) -> Option<Bool> {
+        if host_float_bits() & 16 == 0 || self.rules.keep_selects || self.inner.get(b).copied().flatten().is_some() {
+            return None;
+        }
+        let name = inst.name();
+        let own = match &inst.fields {
+            Fields::Valu(v) => {
+                v.dpp.is_none()
+                    && !["v_interp", "v_read", "v_write", "v_mov_rel", "v_movrel", "v_perm"]
+                        .iter()
+                        .any(|p| name.starts_with(p))
+            }
+            // Whatever the lanes outside ask of a bounded view, they lose again. (Not a
+            // buffer: a root view has no bounds. Not an atomic: it hands those lanes their
+            // data register back.)
+            Fields::Image { .. } => {
+                !name.starts_with("image_bvh")
+                    && !name.starts_with("image_atomic")
+                    && (self.x.native.stage != HwStage::Ps
+                        || ["image_load", "image_sample_l", "image_sample_c_lz", "image_gather4_lz"]
+                            .iter()
+                            .any(|p| name.starts_with(p)))
+            }
+            _ => false,
+        };
+        if own { self.x.st.guards[b][i] } else { None }
+    }
+
+    /// Notes what the instruction being lowered made for `v` (`x`, a float or an i32) before
+    /// the lanes outside its guard kept `old`, if nothing reads `v` but instructions that
+    /// take it from here: under guards that hold only in lanes of this one, and where they
+    /// write the same register under the same guard, for what the others keep.
+    fn note_plain(&mut self, v: Value, reg: Reg, x: V, old: V, float: bool) {
+        let Some(guard) = self.under else { return };
+        let p = self.x.p;
+        let r = &self.readers;
+        let bools = &self.x.st.bools;
+        let all = r.phis.get(&v).is_none_or(|p| p.is_empty())
+            && r.insts.get(&v).into_iter().flatten().all(|&(b, i)| {
+                let inst = &p.blocks[b].insts[i];
+                self.plain_under(inst, b, i).is_some_and(|g| {
+                    bools.implies(g, guard)
+                        && (inst.read(reg) != Some(v)
+                            || inst.write(reg).is_none()
+                            || bools.implies(guard, g))
+                })
+            });
+        if all {
+            self.plains.insert(v, Plain { guard, x, old, float });
+        }
+    }
+
+    /// `v` as the instruction being lowered reads it, if it was written under a guard that
+    /// holds in all its own lanes: the value without the select for the lanes outside. A
+    /// guard is a function of register values that lie before the write, which dominates
+    /// this read, so both see the same ones.
+    fn plain(&self, v: Value) -> Option<(V, bool)> {
+        let under = self.under.filter(|_| !self.free_on)?;
+        let p = self.plains.get(&v)?;
+        self.x.st.bools.implies(under, p.guard).then_some((p.x, p.float))
+    }
+
     /// The DXIL form of an IR value.
     fn get(&mut self, v: Value) -> Result<Val, Why> {
+        if let Some((x, float)) = self.plain(v) {
+            return Ok(Val::I32(if float { self.as_int(x) } else { x }));
+        }
         if self.phi_at.contains_key(&v) {
             self.read_phis.insert(v);
         }
@@ -7502,13 +7610,7 @@ impl<'a> Lower<'a> {
                     Reg::S(reg)
                 };
                 let val = inst.read(r).ok_or("an unread operand")?;
-                match self.floats.get(&val) {
-                    Some(&f) => f,
-                    None => {
-                        let x = self.i32_of(val)?;
-                        self.as_float(x)
-                    }
-                }
+                self.float_of(val)?
             }
             _ => {
                 let x = self.operand(inst, &op)?;
@@ -7766,6 +7868,9 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        if host_float_bits() & 8 != 0 {
+            return self.host_f16_bits(f, rtz);
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
@@ -7834,6 +7939,19 @@ impl<'a> Lower<'a> {
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let r = self.s.m.select(c, is_nan, nan, r);
         self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// [`Self::f16_bits`] by the host's own conversions, under Wine on AMD (RADV), where
+    /// each has one rounding: `fptrunc` to nearest even, `f32tof16` toward zero. Denormals,
+    /// overflow and NaN payloads come out as the console's
+    /// (`radv_forms_keep_the_console_bits`).
+    fn host_f16_bits(&mut self, f: V, rtz: bool) -> V {
+        let c = self.cur;
+        if rtz {
+            self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f])
+        } else {
+            self.s.narrow_f16(c, f)
+        }
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -8931,6 +9049,7 @@ impl<'a> Lower<'a> {
         let x = match (guard, reg) {
             (Some(g), Reg::V(_)) => {
                 let old = self.kept(inst, reg, false);
+                self.note_plain(new, reg, x, old, false);
                 self.s.m.select(self.cur, g, x, old)
             }
             _ => x,
@@ -8943,7 +9062,22 @@ impl<'a> Lower<'a> {
     /// an i32, or as an f32 (`float`); zero where it has no DXIL form (the validator
     /// refuses reads of undef).
     fn kept(&mut self, inst: &Inst, reg: Reg, float: bool) -> V {
+        // (those lanes are outside the guard: never the plain value)
+        let under = self.under.take();
         let o = inst.read(reg);
+        // What an earlier write under a guard of no more lanes left there: what it kept.
+        if let Some(g) = under
+            && let Some(p) = o.and_then(|o| self.plains.get(&o))
+            && self.x.st.bools.implies(p.guard, g)
+        {
+            let (old, of) = (p.old, p.float);
+            self.under = under;
+            return match (of, float) {
+                (true, false) => self.as_int(old),
+                (false, true) => self.as_float(old),
+                _ => old,
+            };
+        }
         let read = o.is_some_and(|o| self.read_phis.contains(&o));
         let old = match o.map(|o| if float { self.float_of(o) } else { self.i32_of(o) }) {
             Some(Ok(o)) => o,
@@ -8956,6 +9090,7 @@ impl<'a> Lower<'a> {
         if let Some(o) = o.filter(|_| !read) {
             self.read_phis.remove(&o);
         }
+        self.under = under;
         old
     }
 
@@ -9037,6 +9172,7 @@ impl<'a> Lower<'a> {
                     self.free.insert(new, x);
                 }
                 let old = self.kept(inst, reg, true);
+                self.note_plain(new, reg, f, old, true);
                 let picked = self.s.m.select(self.cur, g, f, old);
                 let x = self.as_int(picked);
                 self.free_on = free;
@@ -9892,6 +10028,11 @@ impl<'a> Lower<'a> {
 
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
+        match self.plain(v) {
+            Some((f, true)) => return Ok(f),
+            Some((x, false)) => return Ok(self.as_float(x)),
+            None => {}
+        }
         if let Some(&f) = self.floats.get(&v) {
             return Ok(f);
         }
@@ -10587,6 +10728,7 @@ impl<'a> Lower<'a> {
         {
             self.memory_fence();
         }
+        self.under = self.plain_under(inst, b, i).filter(|_| !self.made_of.evals.contains(&(b, i)));
         let r = match &inst.fields {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
             Fields::Sop { .. } => self.sop(inst),
@@ -10629,6 +10771,7 @@ impl<'a> Lower<'a> {
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
+        self.under = None;
         match r {
             Ok(()) => Ok(()),
             Err(why) if effect => Err(unsupported(offset, why)),
@@ -13383,12 +13526,22 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
         let mut addr = self.i32_of(base)?;
-        let k = self
-            .s
-            .m
-            .i32((*offset as u32).wrapping_add(4 * u32::from(first)));
+        let at = (*offset as u32).wrapping_add(4 * u32::from(first));
+        let alone = matches!(soffset, Operand::Scalar { code: NULL, .. });
+        if alone && root == RootType::Table && !sampler && at % 32 == 0 && at < 1 << 20 {
+            // The place in the lists, whole entries on from the table's first: that is
+            // worked out once for all the descriptors, and the card adds the rest in the
+            // load itself.
+            let (five, two) = (self.s.m.i32(5), self.s.m.i32(2));
+            let entry = self.s.m.bin(c, Bin::LShr, addr, five);
+            let byte = self.s.m.bin(c, Bin::Shl, entry, two);
+            let on = self.s.m.i32(at / 8);
+            let byte = self.s.m.bin(c, Bin::Add, byte, on);
+            return Ok(self.list_word(byte));
+        }
+        let k = self.s.m.i32(at);
         addr = self.s.m.bin(c, Bin::Add, addr, k);
-        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+        if !alone {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
@@ -13414,10 +13567,7 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
-                let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-                // `index = addr >> 5 <= 0x07ff_ffff`, so `byte <= 0x1fff_fffc <= 0x7fff_ffc0`.
-                let r = self.s.raw_buffer_load_i32(c, h, byte, 1, 4, true);
-                self.s.m.extract(c, r, 0)
+                self.list_word(byte)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,
@@ -13429,6 +13579,16 @@ impl<'a> Lower<'a> {
             },
             _ => index,
         }
+    }
+
+    /// The dword at byte `byte` of the stage's lists of view slots
+    /// ([`super::shader::SLOT_TABLES`]). `byte` is a 32-bit address over 32 times 4, at
+    /// most `0x1fff_fffc`, and at most `0x2_0000` on: below the limit of raw offsets.
+    fn list_word(&mut self, byte: V) -> V {
+        let c = self.cur;
+        let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
+        let r = self.s.raw_buffer_load_i32(c, h, byte, 1, 4, true);
+        self.s.m.extract(c, r, 0)
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -15786,7 +15946,7 @@ impl<'a> Lower<'a> {
         let (op, ty) = rest.rsplit_once('_').ok_or("a compare")?;
         let c = self.cur;
         let r = match ty {
-            "f32" | "f16" if op == "class" => {
+            "f32" | "f16" if op == "class" => 'class: {
                 // Bit k of src1 tests class k: signalling NaN, quiet NaN,
                 // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
                 let f16 = ty == "f16";
@@ -15809,6 +15969,14 @@ impl<'a> Lower<'a> {
                     self.as_int(x)
                 };
                 let mask = self.src(inst, 1)?;
+                if let Some((_, m)) = self.s.m.int_k(mask)
+                    && let Some((p, than)) = class_compare(m as u32 & 0x3FF, f16)
+                {
+                    let size = self.s.m.i32(if f16 { 0x7FFF } else { 0x7FFF_FFFF });
+                    let size = self.s.m.bin(c, Bin::And, x, size);
+                    let than = self.s.m.i32(than);
+                    break 'class self.s.m.cmp(c, p, size, than);
+                }
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
                 let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
                     (10, 15, 0x1F, 0x03FF, 0x0200)

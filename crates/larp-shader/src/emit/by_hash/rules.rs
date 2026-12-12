@@ -14,6 +14,7 @@
         "2da4beb386509b77 CS_AlphTransmissionPrefilterMip",
         Rules {
             swizzle_exec: true,
+            keep_selects: false,
             unread: &[],
         },
     ),
@@ -47,6 +48,7 @@
         "0ae69044bfd15035 CS_RaytracingResolve_ae7b7f3c_Wrapped",
         Rules {
             swizzle_exec: false,
+            keep_selects: false,
             unread: &[
                 // to 0x5754
                 Unread {
@@ -63,6 +65,7 @@
         "be85f65a58656cec CS_RaytracingResolve_ae7b7f3c_Wrapped",
         Rules {
             swizzle_exec: false,
+            keep_selects: false,
             unread: &[
                 // to 0x575c
                 Unread {
@@ -80,6 +83,7 @@
         "4e69dc8770bf27fc CS_RaytracingResolve_ae7b7f3c_Wrapped",
         Rules {
             swizzle_exec: false,
+            keep_selects: false,
             unread: &[
                 // to 0x4ad4
                 Unread {
@@ -101,6 +105,7 @@
         "a73284b60aa303ed CS_RaytracingResolve_ae7b7f3c_Wrapped",
         Rules {
             swizzle_exec: false,
+            keep_selects: false,
             unread: &[
                 // to 0x4c4c
                 Unread {
@@ -122,6 +127,7 @@
         "f018c205b5199d39 CS_RaytracingResolve_ae7b7f3c_Wrapped",
         Rules {
             swizzle_exec: false,
+            keep_selects: false,
             unread: &[
                 // to 0x4c1c
                 Unread {
@@ -143,6 +149,7 @@
         "203f78efece5bbdf CS_RaytracingResolve_b1139868_Wrapped",
         Rules {
             swizzle_exec: false,
+            keep_selects: false,
             unread: &[
                 // to 0x4694
                 Unread {
@@ -164,6 +171,7 @@
         "52ab310c43b9f99c CS_RaytracingResolve_b1139868_Wrapped",
         Rules {
             swizzle_exec: false,
+            keep_selects: false,
             unread: &[
                 // to 0x47d4
                 Unread {
@@ -185,6 +193,7 @@
         "a1266cc7391ae0d6 CS_RaytracingResolve_b1139868_Wrapped",
         Rules {
             swizzle_exec: false,
+            keep_selects: false,
             unread: &[
                 // to 0x47e4
                 Unread {
@@ -209,6 +218,7 @@
         "3d10c5ac254b9a3d CS_RaytracingResolve_b1139868_Wrapped",
         Rules {
             swizzle_exec: false,
+            keep_selects: false,
             unread: &[
                 // to 0x2d14
                 Unread {
@@ -236,11 +246,23 @@
         "11eeb27c2d15980d CS_PrescalarizeLightLoop_68be7063_Wrapped",
         Rules {
             swizzle_exec: false,
+            keep_selects: false,
             unread: &[Unread {
                 join: 0x280,
                 from: 0xe4,
                 regs: &[Reg::V(15), Reg::V(16), Reg::V(17), Reg::V(18)],
             }],
+        },
+    ),
+    // A compute program of the title screen's (profiled there at 0.7 ms): without the selects
+    // RADV gives it 80 VGPRs in place of 64 on RDNA3, and 12 waves fit on a SIMD in place of 16.
+    (
+        0x5809_c56c_c0d6_b6af,
+        "34fb51b8a0312e82",
+        Rules {
+            swizzle_exec: false,
+            keep_selects: true,
+            unread: &[],
         },
     ),
 ]
