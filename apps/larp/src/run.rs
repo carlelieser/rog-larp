@@ -289,6 +289,9 @@ pub fn run(
     // The vignette switch (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::screenfx::install(&hash, image.base()) };
+    // How fast indirect light is traced again (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::lightrate::install(&hash, image.base()) };
     // The gameplay camera's field of view (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };

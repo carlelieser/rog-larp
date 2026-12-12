@@ -3512,7 +3512,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    crate::cardzones::own(l, builds_name(rehydrate, &descs));
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -3553,6 +3553,24 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     drop(jobs);
     passes
+}
+
+/// The name a call's builds have in the card's times: what they are, by the kinds in the call.
+fn builds_name<A, B>(rehydrate: bool, descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, A, B)]) -> &'static str {
+    if rehydrate {
+        return "layer: ray-tracing structure builds: prebuilt ones";
+    }
+    if descs.iter().any(|d| d.0.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
+        return "layer: ray-tracing structure builds: top level";
+    }
+    let updates = descs.iter().filter(|d| d.0.SourceAccelerationStructureData != 0).count();
+    if updates == descs.len() {
+        "layer: ray-tracing structure builds: updates"
+    } else if updates == 0 {
+        "layer: ray-tracing structure builds: full"
+    } else {
+        "layer: ray-tracing structure builds: full and updates"
+    }
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.

@@ -355,6 +355,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::FilmGrain
         | Target::LensFlares
         | Target::WeatherFix => switch_value(&text),
+        Target::IndirectLightUpdates => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
@@ -418,7 +421,7 @@ fn env_values(s: &Setting) -> String {
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::IndirectLightUpdates | Target::Fov(_) => names(),
         Target::AntiLag2 => format!("{}, or 0 or 1", names()),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
@@ -467,6 +470,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
+        Target::IndirectLightUpdates => crate::lightrate::set(value),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
@@ -504,6 +508,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "ultra performance" => Some("menu.choice.ultra_performance"),
         "boost" => Some("menu.choice.boost"),
         "full" => Some("menu.choice.full"),
+        "half" => Some("menu.choice.half"),
+        "quarter" => Some("menu.choice.quarter"),
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
@@ -532,6 +538,7 @@ fn ours_status(target: Target) -> String {
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
+        | Target::IndirectLightUpdates
         | Target::HdrOutput
         | Target::HdrPaperWhite
         | Target::HdrPeakNits
@@ -1116,6 +1123,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::IndirectLightUpdates
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
@@ -1171,6 +1179,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::IndirectLightUpdates
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
@@ -1300,6 +1309,7 @@ pub unsafe fn asking(manager: usize) {
     // SAFETY: the caller's.
     unsafe { hand_over(manager) };
     lod_scale_once();
+    crate::lightrate::once();
 }
 
 /// [`asking`]'s hand-over of a waiting change to the manager's set.

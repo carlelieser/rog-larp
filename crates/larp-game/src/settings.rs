@@ -73,6 +73,9 @@ pub enum Target {
     /// The title's film grain (`larp_hle::screenfx`): 0 left out, 1 as the
     /// title draws it.
     FilmGrain,
+    /// How much of its indirect light the title traces again a frame
+    /// (`larp_hle::lightrate`): 1 its own, 0.5, 0.25.
+    IndirectLightUpdates,
     /// The title's lens flares (`larp_hle::screenfx`): 0 left out, 1 as
     /// the title draws them.
     LensFlares,
@@ -111,7 +114,7 @@ impl Target {
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
-            Target::TextureDetail => Some("full"),
+            Target::TextureDetail | Target::IndirectLightUpdates => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
@@ -146,6 +149,7 @@ impl Target {
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::IndirectLightUpdates
             | Target::Fov(_)
             | Target::Language => false,
         }
@@ -585,6 +589,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "indirect_light_updates",
+        page: Page::Picture,
+        label: "Indirect light updates",
+        about: "How much of the light bounced off walls and ground is ray traced again each frame. Half and quarter cost the card less; the light is the same, and follows a change (a lamp, the time of day) later. Rooms and nights stay as lit. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::IndirectLightUpdates,
+        choices: &[c("full", 1.0), c("half", 0.5), c("quarter", 0.25)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "nvapi_cvv",
