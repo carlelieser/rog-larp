@@ -4601,7 +4601,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        self.kept_light(list, role);
+        self.kept_light(list, p, role);
     }
 
     /// With ray tracing off (`crate::norays`), in place of the program of
@@ -4611,7 +4611,7 @@ impl State {
         use crate::norays::{Role, Work};
         let work = match role {
             Role::Skip => return true,
-            Role::Radiance => return false,
+            Role::Radiance | Role::Sky => return false,
             Role::Resolve => self.resolve_work(p),
             Role::Miss => self.miss_work(p),
         };
@@ -4624,9 +4624,18 @@ impl State {
     }
 
     /// With ray tracing off, after the program that keeps the frame's light:
-    /// the estimate takes it.
-    fn kept_light(&mut self, list: &HostList, role: Option<crate::norays::Role>) {
+    /// the estimate takes it. After the one that gives see-through surfaces
+    /// the sky's: the estimate is written over that.
+    fn kept_light(&mut self, list: &HostList, p: &HostPipeline, role: Option<crate::norays::Role>) {
         use crate::norays::{RADIANCE, Role, Work};
+        if role == Some(Role::Sky) {
+            if self.sky_work(p).is_some_and(|work| crate::norays::record(list, &work)) {
+                self.set_again(list);
+            } else {
+                once!(program = %p.name, "ray tracing off: see-through surfaces keep the sky's light");
+            }
+            return;
+        }
         if role != Some(Role::Radiance) {
             return;
         }
@@ -4715,7 +4724,7 @@ impl State {
     /// What the estimate writes in place of the program that gives
     /// reflection rays that found nothing the sky's light; `None` for water.
     fn miss_work(&self, p: &HostPipeline) -> Option<crate::norays::Work> {
-        use crate::norays::{MISS_ALPHA, MISS_DEPTH, MISS_LIGHT, MISS_OPAQUE, Work, depth_read};
+        use crate::norays::{MISS_ALPHA, MISS_LIGHT, MISS_OPAQUE, Work};
         let t = p.stages.first()?.translated();
         let of = t.used.iter().find(|u| u.root == RootType::Constants)?;
         let Some(Root::Constants(c)) = self.compute.get(usize::from(of.slot)) else {
@@ -4725,21 +4734,60 @@ impl State {
             return None;
         }
         let (image, size) = self.table_image(MISS_LIGHT)?;
+        let Some(depth) = self.picture_depth(&size) else {
+            once!(program = %p.name, "ray tracing off: no depth of the picture's size for reflections");
+            return None;
+        };
+        Some(Work::Miss { depth, image })
+    }
+
+    /// The picture's depth, for an image of reflections of `size` (half the
+    /// picture's). In cutscenes the miss program's place holds none, but
+    /// another of the frame's table does.
+    fn picture_depth(&self, size: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
+        use crate::norays::{MISS_DEPTH, depth_read};
         let fits = |d: &D3D12_RESOURCE_DESC| {
             depth_read(d.Format).is_some()
                 && d.Width.abs_diff(size.Width * 2) <= 1
                 && u64::from(d.Height).abs_diff(u64::from(size.Height) * 2) <= 1
         };
-        // In cutscenes the place holds no depth of the picture, but another
-        // of the frame's table does.
-        let depth = std::iter::once(MISS_DEPTH)
+        std::iter::once(MISS_DEPTH)
             .chain((0..1600u32).step_by(8).map(|offset| (0, offset)))
-            .find_map(|at| self.table_image(at).filter(|(_, d)| fits(d)));
-        let Some((depth, _)) = depth else {
-            once!(program = %p.name, "ray tracing off: no depth of the picture's size for reflections");
-            return None;
+            .find_map(|at| self.table_image(at).filter(|(_, d)| fits(d)))
+            .map(|(r, _)| r)
+    }
+
+    /// What the estimate writes over the sky's light on see-through surfaces.
+    fn sky_work(&self, p: &HostPipeline) -> Option<crate::norays::Work> {
+        use crate::norays::{SKY_ASKED, SKY_DEPTH, SKY_LIGHT, Work, surface_read};
+        let t = p.stages.first()?.translated();
+        let image = |kind: ResourceType, register: u32| {
+            let of = |u: &&UsedResource| u.kind == kind && u.root == RootType::Table && u.lower_bound == register;
+            let found = t.used.iter().find(of).and_then(|u| self.table_image((u.slot, u.table_offset_dwords)));
+            if found.is_none() {
+                once!(program = %p.name, register, "ray tracing off: an image of see-through surfaces is not there");
+            }
+            found
         };
-        Some(Work::Miss { depth, image })
+        let (light, size) = image(ResourceType::Uav, SKY_LIGHT)?;
+        let (asked, of) = image(ResourceType::Uav, SKY_ASKED)?;
+        let (surface, s) = image(ResourceType::Srv, SKY_DEPTH)?;
+        let depth = self.picture_depth(&size);
+        if (of.Width, of.Height) != (size.Width, size.Height)
+            || of.Format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT
+            || surface_read(s.Format).is_none()
+            || depth.is_none()
+        {
+            once!(
+                light = size.Format.0,
+                asked = of.Format.0,
+                surface = s.Format.0,
+                depth = depth.is_some(),
+                "ray tracing off: the images of see-through surfaces are not as expected"
+            );
+            return None;
+        }
+        Some(Work::Sky { depth: depth?, surface, asked, image: light })
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -7548,7 +7596,7 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        self.kept_light(list, role);
+        self.kept_light(list, p, role);
         Prepare::Ready
     }
 }

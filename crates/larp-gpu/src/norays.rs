@@ -26,7 +26,12 @@
 //! - the reflections' rays are traced in the empty structure, so that the
 //!   lists of rays that found nothing are the title's, and in place of the
 //!   sky's light they get the estimate along the reflected direction
-//!   ([`Role::Miss`]). What the screen's own march found is untouched.
+//!   ([`Role::Miss`]). What the screen's own march found is untouched;
+//! - the reflections of see-through surfaces the title traces no ray for
+//!   take the light of the caches' probes, and the sky's where there is none
+//!   (`CS_DeferredFallbacksAlpha_SkyProbe_*`). Here there never is one, so a
+//!   bin bag in the shade mirrored the sky: they get the estimate after it
+//!   ([`Role::Sky`]).
 //!
 //! The estimate is from Victory's GTX 1660 fork (`ambient.rs`, GPL-3.0-or-
 //! later) as larpcity/larp#3083 and #3084 ported it; the shade in creases is
@@ -78,6 +83,9 @@ pub(crate) enum Role {
     /// Gives reflection rays that found nothing the sky's light: the
     /// estimate in its place, but for water.
     Miss,
+    /// Run, and the sky's light it gives see-through surfaces written over
+    /// with the estimate.
+    Sky,
 }
 
 /// Families none of whose programs run, by the start of their names.
@@ -114,6 +122,9 @@ fn named(name: &[u8]) -> Option<Role> {
     }
     if name.starts_with(b"CS_CacheScreenSpaceRadiance_") {
         return Some(Role::Radiance);
+    }
+    if name.starts_with(b"CS_DeferredFallbacksAlpha_SkyProbe_") {
+        return Some(Role::Sky);
     }
     // `CS_RayMiss_` and the eight hex digits of a variant: not the volumes'.
     if let Some(variant) = name.strip_prefix(b"CS_RayMiss_") {
@@ -156,7 +167,24 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// size) and reads the depth it is given.
 pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
 pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
-/// Its first root constant: the surfaces its rays are of. Water's keep the
+/// Of the program that gives see-through surfaces the probes' light or the
+/// sky's: the register of its image of light, of what is asked for each of
+/// its texels (a direction, and at the top which program is to answer), and
+/// of the surfaces' depth (the second channel of two of 32 bits).
+pub(crate) const SKY_LIGHT: u32 = 31;
+pub(crate) const SKY_ASKED: u32 = 37;
+pub(crate) const SKY_DEPTH: u32 = 58;
+
+/// The format a shader reads the see-through surfaces' depth as, and whether
+/// that is one of floats.
+pub(crate) fn surface_read(format: DXGI_FORMAT) -> Option<(DXGI_FORMAT, bool)> {
+    match format {
+        DXGI_FORMAT_R32G32_UINT | DXGI_FORMAT_R32G32_TYPELESS => Some((DXGI_FORMAT_R32G32_UINT, false)),
+        DXGI_FORMAT_R32G32_FLOAT => Some((DXGI_FORMAT_R32G32_FLOAT, true)),
+        _ => None,
+    }
+}
+/// The first root constant of the miss program: the surfaces its rays are of. Water's keep the
 /// title's: the depth there is of what lies under it.
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
@@ -280,6 +308,25 @@ void gather(uint3 at : SV_DispatchThreadID) {
 
 #ifdef REFLECT
 RWTexture2D<float3> reflected : register(u0);
+#ifdef SKY
+// The see-through surfaces' own depth, and what is asked for each texel.
+#ifdef FLOATS
+Texture2D<float2> surface : register(t1);
+float surface_depth(int2 p) { return surface.Load(int3(p, 0)).y; }
+#else
+Texture2D<uint2> surface : register(t1);
+float surface_depth(int2 p) { return asfloat(surface.Load(int3(p, 0)).y); }
+#endif
+RWTexture2D<uint> asked : register(u3);
+float3 met(int2 p, float2 size) {
+    p = clamp(p, int2(0, 0), int2(size) - 1);
+    float z = min(near / max(surface_depth(p), 1e-7), 1000.0);
+    float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
+    return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
+}
+#else
+float3 met(int2 p, float2 size) { return seen(p, size); }
+#endif
 // Each texel of the reflections' image (half the picture's size): the light
 // the points around send along the reflected direction, as `raise` takes it
 // along the normal; `level` is the share.
@@ -289,12 +336,16 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
     float2 size = float2(width, height);
+#ifdef SKY
+    // Only the texels left to the probes: the others are rays'.
+    if ((asked[at.xy] >> 29) != 2) return;
+#endif
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
-    float3 c = seen(p, size);
+    float3 c = met(p, size);
     // Nothing is reflected by the sky.
     if (c.z >= 999.0) return;
-    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
-    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 l = met(p + int2(-1, 0), size), r = met(p + int2(1, 0), size);
+    float3 u = met(p + int2(0, -1), size), d = met(p + int2(0, 1), size);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
@@ -431,7 +482,7 @@ const POINT_BYTES: u64 = 80 * 45 * 48;
 /// The views of one use: t0, t1, then u0, u3, u4, u5.
 const VIEWS: u32 = 6;
 /// Uses the heap has room for before the first is written over: far more
-/// than the frames in flight make (3 a frame).
+/// than the frames in flight make (4 a frame).
 const USES: u32 = 256;
 
 struct Pass {
@@ -443,6 +494,8 @@ struct Pass {
     /// With the packed images, and with those of floats.
     raise: [ID3D12PipelineState; 2],
     reflect: ID3D12PipelineState,
+    /// The same for see-through surfaces, their depth as integers or floats.
+    sky: [ID3D12PipelineState; 2],
     cells: ID3D12Resource,
     points: ID3D12Resource,
     views: ID3D12DescriptorHeap,
@@ -514,6 +567,10 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let gather = pipeline(&["GATHER"], s!("gather"))?;
     let raise = [pipeline(&["RAISE", "PACKED"], s!("raise"))?, pipeline(&["RAISE"], s!("raise"))?];
     let reflect = pipeline(&["REFLECT"], s!("reflect_light"))?;
+    let sky = [
+        pipeline(&["REFLECT", "SKY"], s!("reflect_light"))?,
+        pipeline(&["REFLECT", "SKY", "FLOATS"], s!("reflect_light"))?,
+    ];
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // SAFETY: plain heap creation and queries.
@@ -536,6 +593,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         gather,
         raise,
         reflect,
+        sky,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         views,
@@ -576,6 +634,9 @@ pub(crate) enum Work {
         images: [Option<ID3D12Resource>; 4],
     },
     Miss { depth: ID3D12Resource, image: ID3D12Resource },
+    /// The light of see-through surfaces, with their own depth and what is
+    /// asked for each texel.
+    Sky { depth: ID3D12Resource, surface: ID3D12Resource, asked: ID3D12Resource, image: ID3D12Resource },
 }
 
 /// Records the estimate's part for `work` in `list`. It sets a view heap, a
@@ -596,6 +657,9 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
             (1, SHARE, Some(depth), flags.as_ref(), of)
         }
         Work::Miss { depth, image } => (2, REFLECTED, Some(depth), None, [Some(image), None, None, None]),
+        Work::Sky { depth, surface, asked, image } => {
+            (3, REFLECTED, Some(depth), Some(surface), [Some(image), Some(asked), None, None])
+        }
     };
     let Some(first) = images[0] else {
         return false;
@@ -609,10 +673,15 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
             None => return false,
         },
     };
-    static SAID: Mutex<[bool; 3]> = Mutex::new([false; 3]);
+    static SAID: Mutex<[bool; 4]> = Mutex::new([false; 4]);
     if !std::mem::replace(&mut SAID.lock().unwrap_or_else(|e| e.into_inner())[which], true) {
         tracing::info!(
-            what = ["keeps the light of the frame", "writes the indirect light", "writes the reflected light"][which],
+            what = [
+                "keeps the light of the frame",
+                "writes the indirect light",
+                "writes the reflected light",
+                "writes see-through surfaces' reflected light",
+            ][which],
             width = of.Width,
             height = of.Height,
             format = of.Format.0,
@@ -650,17 +719,34 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
     }
     // Each apart, so that what they cost shows (`LARP_CARD_TIMES`).
     crate::cardzones::mark(list, 0xA3B1_E470 + which as u64, || {
-        ["layer: light estimate, the frame's light", "layer: light estimate, surfaces", "layer: light estimate, reflections"]
-            [which]
+        [
+            "layer: light estimate, the frame's light",
+            "layer: light estimate, surfaces",
+            "layer: light estimate, reflections",
+            "layer: light estimate, see-through surfaces",
+        ][which]
             .into()
     });
     let l = &list.list;
+    let surface = match work {
+        Work::Sky { surface, .. } => {
+            // SAFETY: a live resource.
+            let Some(read) = surface_read(unsafe { surface.GetDesc() }.Format) else {
+                return false;
+            };
+            Some(read)
+        }
+        _ => None,
+    };
     // SAFETY: an open list; slots of our heap, not written again while a
     // frame in flight can read them; the textures are in the states these
     // views need ([`Work`]); buffers the list keeps.
     unsafe {
         host.device.CreateShaderResourceView(depth, Some(&shader_view(depth_format)), cpu(0));
-        let flags_format = flags.map_or(DXGI_FORMAT_R8G8B8A8_UINT, |f| f.GetDesc().Format);
+        let flags_format = match surface {
+            Some((format, _)) => format,
+            None => flags.map_or(DXGI_FORMAT_R8G8B8A8_UINT, |f| f.GetDesc().Format),
+        };
         host.device.CreateShaderResourceView(flags, Some(&shader_view(flags_format)), cpu(1));
         for (i, image) in images.iter().enumerate() {
             let format = image.map_or(of.Format, |r| r.GetDesc().Format);
@@ -698,6 +784,7 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
             // before the resolve, and to gather them twice costs more than
             // a frame's lag in a reflection shows.
             Work::Miss { .. } => run(&pass.reflect, wide, high),
+            Work::Sky { .. } => run(&pass.sky[usize::from(surface.is_some_and(|(_, floats)| floats))], wide, high),
         }
     }
     true
@@ -728,7 +815,9 @@ mod tests {
         }
         assert_eq!(role("CS_CacheScreenSpaceRadiance_eed2fc35_Wrapped"), Some(Role::Radiance));
         assert_eq!(role("CS_RayMiss_de6b91a6_Wrapped"), Some(Role::Miss));
+        assert_eq!(role("CS_DeferredFallbacksAlpha_SkyProbe_99ec4412_Wrapped"), Some(Role::Sky));
         for run in [
+            "CS_DeferredFallbacksWater_SkyProbe_05c8acba_Wrapped",
             "CS_RayMiss_Volumetrics_3c5d8c00_Wrapped",
             "CS_Primary_ResetVirtualTable_1ba1bef2_Wrapped",
             "CS_Primary_GenerateArgs_dd7b4baa_Wrapped",
@@ -753,6 +842,8 @@ mod tests {
             ("#define RAISE\n#define PACKED\n", s!("raise")),
             ("#define RAISE\n", s!("raise")),
             ("#define REFLECT\n", s!("reflect_light")),
+            ("#define REFLECT\n#define SKY\n", s!("reflect_light")),
+            ("#define REFLECT\n#define SKY\n#define FLOATS\n", s!("reflect_light")),
         ] {
             crate::host::compile(&format!("{parts}{SOURCE}"), entry, s!("cs_5_1")).expect(parts);
         }
@@ -808,7 +899,8 @@ mod tests {
                     Width: desc.Width as u32,
                     Height: desc.Height,
                     Depth: 1,
-                    RowPitch: (desc.Width as u32 * 4).next_multiple_of(256),
+                    RowPitch: (desc.Width as u32 * if desc.Format == DXGI_FORMAT_R32G32_UINT { 8 } else { 4 })
+                        .next_multiple_of(256),
                 },
             };
             let image = D3D12_TEXTURE_COPY_LOCATION {
@@ -845,6 +937,22 @@ mod tests {
             list.release();
             image
         };
+        // As `filled`, with two words a texel, at the picture's size.
+        let filled2 = |texel: &dyn Fn(u32, u32) -> [u32; 2]| {
+            let pitch = (WIDE * 8).next_multiple_of(256);
+            let (up, data) = host.upload_buffer(Pool::Upload, u64::from(pitch * HIGH)).expect("an upload buffer");
+            for (y, x) in (0..HIGH).flat_map(|y| (0..WIDE).map(move |x| (y, x))) {
+                // SAFETY: inside the mapped buffer.
+                unsafe { data.cast::<u8>().add((y * pitch + x * 8) as usize).cast::<[u32; 2]>().write(texel(x, y)) };
+            }
+            let image = texture(host, DXGI_FORMAT_R32G32_UINT, (WIDE, HIGH), false);
+            let list = host.new_list().unwrap();
+            copy(&list, &image, &up, true);
+            list.close();
+            host.execute(&[&list]);
+            list.release();
+            image
+        };
         let sky = 100;
         let depth = filled(DXGI_FORMAT_R32_FLOAT, (WIDE, HIGH), false, &|_, y| {
             if y < sky { 0 } else { (0.1f32 / 4.0).to_bits() }
@@ -858,6 +966,13 @@ mod tests {
         let packed = || texture(host, DXGI_FORMAT_R32_UINT, (WIDE, HIGH), true);
         let (light, through, caustics) = (packed(), packed(), packed());
         let reflected = texture(host, DXGI_FORMAT_R11G11B10_FLOAT, (WIDE / 2, HIGH / 2), true);
+        // A see-through sheet 2 m away, its left half of texels the probes'.
+        // Blue is the sky the title wrote in all of them.
+        let half = (WIDE / 2, HIGH / 2);
+        let surface = filled2(&|_, _| [0x1234, (0.1f32 / 2.0).to_bits()]);
+        let asked = filled(DXGI_FORMAT_R32_UINT, half, true, &|x, _| if x < WIDE / 4 { 2 << 29 | 0x80_0800 } else { 0x80_0800 });
+        let blue = 0x1e0 << 22;
+        let mirrored = filled(DXGI_FORMAT_R11G11B10_FLOAT, half, true, &|_, _| blue);
         for work in [
             Work::Radiance(seen),
             Work::Resolve {
@@ -865,7 +980,8 @@ mod tests {
                 flags: Some(flags),
                 images: [Some(light.clone()), Some(through.clone()), Some(caustics.clone()), None],
             },
-            Work::Miss { depth, image: reflected.clone() },
+            Work::Miss { depth: depth.clone(), image: reflected.clone() },
+            Work::Sky { depth, surface, asked, image: mirrored.clone() },
         ] {
             let list = host.new_list().unwrap();
             assert!(record(&list, &work));
@@ -916,5 +1032,10 @@ mod tests {
         let mid = reflected[(200 * WIDE / 2 + 50) as usize];
         println!("reflected {mid:#x}");
         assert!(mid & 0x7ff > 0x200, "no reflected red on the left: {mid:#x}");
+        let mirrored = read(&mirrored, half);
+        let (probes, rays) = (mirrored[(200 * WIDE / 2 + 50) as usize], mirrored[(200 * WIDE / 2 + 400) as usize]);
+        println!("see-through {probes:#x}, left to rays {rays:#x}");
+        assert!(probes & 0x7ff > 0x200 && probes >> 22 == 0, "the sky is still in it: {probes:#x}");
+        assert_eq!(rays, blue, "a texel of the rays' was written");
     }
 }
