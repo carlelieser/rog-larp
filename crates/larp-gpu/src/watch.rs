@@ -567,10 +567,12 @@ struct Guards {
     hot: BTreeMap<usize, std::time::Instant>,
 }
 
-/// Smoothed frame interval in microseconds (`note_frame_us`), used for adaptive `LARP_GUARD_HOT`.
+/// Smoothed time between the title's presents in microseconds (`note_frame_us`), for
+/// `LARP_GUARD_HOT=adaptive`.
 static RECENT_FRAME_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(16_667);
 
-/// Updates the smoothed frame interval (microseconds) for adaptive Wine hot-block rests.
+/// Takes the time in microseconds between two of the title's presents, for
+/// `LARP_GUARD_HOT=adaptive`.
 pub(crate) fn note_frame_us(us: u64) {
     let sample = us.clamp(1_000, 250_000);
     let _ = RECENT_FRAME_US.fetch_update(
@@ -580,57 +582,117 @@ pub(crate) fn note_frame_us(us: u64) {
     );
 }
 
+/// `LARP_GUARD_HOT=adaptive`: the rest is this many times the time between
+/// the title's presents, from [`ADAPTIVE_MIN_MS`] to [`ADAPTIVE_MAX_MS`].
+const ADAPTIVE_FRAMES: f64 = 1.75;
+const ADAPTIVE_MIN_MS: f64 = 20.0;
+const ADAPTIVE_MAX_MS: f64 = 200.0;
+
+/// The adaptive rest in milliseconds for `frame_ms` between presents.
 fn adaptive_hot_ms(frame_ms: f64) -> f64 {
-    (frame_ms * 1.75).clamp(20.0, 200.0)
+    (frame_ms * ADAPTIVE_FRAMES).clamp(ADAPTIVE_MIN_MS, ADAPTIVE_MAX_MS)
 }
 
+#[derive(Debug, PartialEq)]
 enum HotPolicy {
     Off,
+    /// Never zero and at most 10 s ([`given_hot`] makes it).
     Fixed(std::time::Duration),
     Adaptive,
+}
+
+/// The rest under Wine when `LARP_GUARD_HOT` is unset: 20 ms.
+const WINE_HOT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The policy `LARP_GUARD_HOT=<text>` asks for: `0` (or a time that rounds
+/// to no nanoseconds) is off, a positive number of milliseconds is that
+/// fixed time, capped at 10 s, and `adaptive` follows the time between the
+/// title's presents. `None` for any other text, negative, infinite and
+/// not-a-number values included, so that it keeps the default.
+fn given_hot(text: &str) -> Option<HotPolicy> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("adaptive") {
+        return Some(HotPolicy::Adaptive);
+    }
+    let ms = text
+        .parse::<f64>()
+        .ok()
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)?;
+    let keep = std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0);
+    Some(if keep.is_zero() {
+        HotPolicy::Off
+    } else {
+        HotPolicy::Fixed(keep)
+    })
+}
+
+/// The policy for `LARP_GUARD_HOT`'s value `text`: [`given_hot`]'s, else
+/// [`WINE_HOT`] under Wine and off elsewhere.
+fn hot_policy_for(text: Option<&str>, wine: bool) -> HotPolicy {
+    match text.and_then(given_hot) {
+        Some(policy) => policy,
+        None if wine => HotPolicy::Fixed(WINE_HOT),
+        None => HotPolicy::Off,
+    }
 }
 
 fn hot_policy() -> &'static HotPolicy {
     static POLICY: OnceLock<HotPolicy> = OnceLock::new();
     POLICY.get_or_init(|| {
-        let given = std::env::var("LARP_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok());
-        match given {
-            Some(ms) if ms > 0.0 && ms.is_finite() => {
-                let keep = std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0);
-                tracing::info!(ms = keep.as_secs_f64() * 1000.0, "guards: hot blocks rest unguarded");
-                HotPolicy::Fixed(keep)
-            }
-            Some(_) => {
-                tracing::info!(ms = 0.0, "guards: hot blocks rest unguarded");
-                HotPolicy::Off
-            }
-            None if crate::host::on_wine() => {
-                tracing::info!(
-                    adaptive = true,
-                    min_ms = 20.0,
-                    max_ms = 200.0,
-                    "guards: hot blocks rest unguarded adaptively by frame time under Wine"
-                );
-                HotPolicy::Adaptive
-            }
-            None => {
-                tracing::info!(ms = 0.0, "guards: hot blocks rest unguarded");
-                HotPolicy::Off
-            }
+        let text = std::env::var("LARP_GUARD_HOT").ok();
+        let policy = hot_policy_for(text.as_deref(), crate::host::on_wine());
+        if let Some(text) = text
+            .as_deref()
+            .filter(|t| !t.trim().is_empty() && given_hot(t).is_none())
+        {
+            tracing::warn!(
+                "LARP_GUARD_HOT: {text:?} is not 0, a positive number of milliseconds or adaptive, \
+                 its default is kept"
+            );
         }
+        match &policy {
+            HotPolicy::Off => tracing::info!(ms = 0.0, "guards: hot blocks rest unguarded"),
+            HotPolicy::Fixed(keep) => {
+                tracing::info!(
+                    ms = keep.as_secs_f64() * 1000.0,
+                    "guards: hot blocks rest unguarded"
+                )
+            }
+            HotPolicy::Adaptive => tracing::info!(
+                frames = ADAPTIVE_FRAMES,
+                min_ms = ADAPTIVE_MIN_MS,
+                max_ms = ADAPTIVE_MAX_MS,
+                "guards: hot blocks rest unguarded, frames times the time between presents (adaptive)"
+            ),
+        }
+        policy
     })
 }
 
 /// How long a block the title writes again soon after it was guarded is
-/// left open (`LARP_GUARD_HOT=<ms>`; adaptive `clamp(1.75 * frame_ms, 20, 200)`
-/// under Wine unless set, off elsewhere; `0`: off).
+/// left open (`LARP_GUARD_HOT=<ms>`; 20 under Wine unless set, off
+/// elsewhere; `0`: off; `adaptive`: 1.75 times the time between the
+/// title's presents, from 20 to 200 ms). Ported from the Darner fork
+/// (`DARNER_GUARD_HOT`, commit de5c6f678): a write fault that opens a block
+/// within that time of its guarding makes it rest that long unguarded.
+/// Meanwhile every guarding of a range holding it reports it written (it is
+/// not clean), so its copy takes it at every refresh: no write is missed,
+/// with no fault and no change of protection. Under Wine both cost far more
+/// than on Windows (a fault is a signal, and each protection change waits
+/// for Wine's one lock over the address space); the prologue's streaming
+/// makes thousands a second. Measured there (RTX 5070 Ti, Proton): frames
+/// over 70 ms 331 -> 286 with 20 ms, the frame rate after it unchanged;
+/// 50 ms cut as many but cost 1.4 fps.
 fn hot() -> Option<std::time::Duration> {
     match hot_policy() {
         HotPolicy::Off => None,
         HotPolicy::Fixed(d) => Some(*d),
         HotPolicy::Adaptive => {
-            let frame_ms = RECENT_FRAME_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
-            Some(std::time::Duration::from_secs_f64(adaptive_hot_ms(frame_ms) / 1000.0))
+            let frame_ms =
+                RECENT_FRAME_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+            Some(std::time::Duration::from_secs_f64(
+                adaptive_hot_ms(frame_ms) / 1000.0,
+            ))
         }
     }
 }
@@ -2239,6 +2301,75 @@ mod adaptive_hot_tests {
         assert!((super::adaptive_hot_ms(33.3) - 58.275).abs() < 1e-6);
         assert!((super::adaptive_hot_ms(65.0) - 113.75).abs() < 1e-6);
         assert!((super::adaptive_hot_ms(150.0) - 200.0).abs() < 1e-6);
+    }
+
+    /// Unset under Wine, a block rests a fixed 20 ms; adaptive only
+    /// when asked for.
+    #[test]
+    fn wine_rests_a_fixed_20_ms_unless_asked() {
+        use super::{HotPolicy, hot_policy_for};
+        use std::time::Duration;
+        assert_eq!(
+            hot_policy_for(None, true),
+            HotPolicy::Fixed(Duration::from_millis(20))
+        );
+        assert_eq!(
+            hot_policy_for(Some(" Adaptive "), true),
+            HotPolicy::Adaptive
+        );
+        assert_eq!(hot_policy_for(Some("adaptive"), false), HotPolicy::Adaptive);
+        assert_eq!(
+            hot_policy_for(Some("adapt"), true),
+            HotPolicy::Fixed(Duration::from_millis(20))
+        );
+    }
+
+    /// Negative, infinite and not-a-number values keep the default, as any
+    /// other text that is not a number does; `0` and a positive value apply.
+    #[test]
+    fn invalid_hot_values_keep_the_default() {
+        use super::{HotPolicy, hot_policy_for};
+        use std::time::Duration;
+        let mut wrong = Vec::new();
+        for text in [
+            "NaN", "nan", "NAN", "inf", "-inf", "infinity", "1e400", "-1e400", "-1", "-0.5",
+            "fast", "",
+        ] {
+            for (wine, default) in [
+                (true, HotPolicy::Fixed(super::WINE_HOT)),
+                (false, HotPolicy::Off),
+            ] {
+                let policy = hot_policy_for(Some(text), wine);
+                if policy != default {
+                    wrong.push((text, wine, policy));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "not the default (text, wine, policy): {wrong:?}"
+        );
+        assert_eq!(hot_policy_for(None, false), HotPolicy::Off);
+        assert_eq!(hot_policy_for(Some("0"), true), HotPolicy::Off);
+        assert_eq!(hot_policy_for(Some("-0"), true), HotPolicy::Off);
+        assert_eq!(hot_policy_for(Some("0.0"), true), HotPolicy::Off);
+        assert_eq!(hot_policy_for(Some("1e-7"), true), HotPolicy::Off);
+        assert_eq!(
+            hot_policy_for(Some("+500"), true),
+            HotPolicy::Fixed(Duration::from_millis(500))
+        );
+        assert_eq!(
+            hot_policy_for(Some(" 500 "), true),
+            HotPolicy::Fixed(Duration::from_millis(500))
+        );
+        assert_eq!(
+            hot_policy_for(Some("250"), false),
+            HotPolicy::Fixed(Duration::from_millis(250))
+        );
+        assert_eq!(
+            hot_policy_for(Some("1e9"), true),
+            HotPolicy::Fixed(Duration::from_secs(10))
+        );
     }
 }
 

@@ -205,13 +205,13 @@ pub(crate) fn texture(
 
 /// Whether the title's texture objects that would be committed are placed
 /// in the pools' heaps instead ([`title_piece`]): `LARP_TITLE_TEXTURES_IN_HEAPS`
-/// (opt-in: `1`, `on`, `true` or `yes`), and only under Wine, where
+/// (opt-in, [`larp_core::switch::on`]), and only under Wine, where
 /// vkd3d-proton frees a committed texture's chunk with its last texture
 /// (#1181). On native Windows the switch is ignored: committed, as before.
 pub(crate) fn title_textures_in_heaps() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = title_textures_flag(std::env::var("LARP_TITLE_TEXTURES_IN_HEAPS").ok().as_deref());
+        let asked = larp_core::switch::on("LARP_TITLE_TEXTURES_IN_HEAPS");
         let on = asked && crate::host::on_wine();
         if asked {
             tracing::info!(
@@ -223,11 +223,6 @@ pub(crate) fn title_textures_in_heaps() -> bool {
         }
         on
     })
-}
-
-/// `LARP_TITLE_TEXTURES_IN_HEAPS` read: off unless `1`, `on`, `true` or `yes`.
-fn title_textures_flag(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 /// A piece of a heap of the pools for a title's texture object, which the
@@ -299,7 +294,15 @@ pub(crate) fn title_piece(
     } else {
         crate::poolheap::castable_info(host, &plain_desc(desc), casts)?
     };
-    piece_for(allocator, &host.device, desc, size, alignment, casts.is_empty(), crate::cardmem::may_grow(BLOCK))
+    piece_for(
+        allocator,
+        &host.device,
+        desc,
+        size,
+        alignment,
+        casts.is_empty(),
+        crate::cardmem::may_grow(block()),
+    )
 }
 
 /// The plain description of `d` (no sampler feedback region), for the size queries.
@@ -316,6 +319,13 @@ fn plain_desc(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) ->
         Layout: d.Layout,
         Flags: d.Flags,
     }
+}
+
+/// Whether a texture of `size` on `alignment` (as the device answered) can
+/// be a piece of a heap of `block` bytes, the pools' heap size this run
+/// ([`block`]); larger ones stay committed.
+fn fits_a_heap(size: u64, alignment: u64, block: u64) -> bool {
+    size != u64::MAX && alignment != 0 && size <= block
 }
 
 /// [`title_piece`] past the switch and the size query: a piece of
@@ -335,7 +345,7 @@ fn piece_for(
         D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Heap,
     };
-    if size == u64::MAX || alignment == 0 || size > BLOCK {
+    if !fits_a_heap(size, alignment, block()) {
         return None;
     }
     let target =
@@ -433,20 +443,27 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Allocator, BLOCK, larp_d3d12ma_blocks, larp_d3d12ma_bytes, larp_d3d12ma_create, piece_for, plain_desc,
-        title_textures_flag,
-    };
+    use super::*;
 
     #[test]
-    fn title_textures_flag_defaults_off_and_respects_on_values() {
-        assert!(!title_textures_flag(None));
-        for on in ["1", "on", "ON", "true", "Yes", " 1 ", "1\r\n"] {
-            assert!(title_textures_flag(Some(on)), "{on:?} should place title textures in heaps");
-        }
-        for off in ["", "0", "off", "OFF", "false", "No", " 0 ", "0\r\n", "2"] {
-            assert!(!title_textures_flag(Some(off)), "{off:?} should leave title textures committed");
-        }
+    fn small_cards_get_smaller_heaps() {
+        assert_eq!(block_for(6 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(12 << 30), BLOCK);
+        assert_eq!(block_for(0), BLOCK);
+        assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
+    }
+
+    /// A title texture is a piece only where it fits a heap of this run's
+    /// size: on a small card's 32 MB heaps a 48 MB one stays committed.
+    #[test]
+    fn a_title_piece_fits_the_heaps_of_this_card() {
+        let big = 48 << 20;
+        assert!(!fits_a_heap(big, 64 << 10, block_for(8 << 30)));
+        assert!(fits_a_heap(big, 64 << 10, block_for(12 << 30)));
+        assert!(fits_a_heap(SMALL_CARD_BLOCK, 64 << 10, SMALL_CARD_BLOCK));
+        assert!(!fits_a_heap(u64::MAX, 64 << 10, BLOCK));
+        assert!(!fits_a_heap(4096, 0, BLOCK));
     }
 
     /// #1181: the title reads some textures after it releases them. A title
@@ -617,15 +634,5 @@ mod tests {
             assert!(heaps() <= 1, "{} empty heaps kept: none is held past the allocator's rule", heaps());
             quiet("every texture released");
         }
-    }
-
-    #[test]
-    fn small_cards_get_smaller_heaps() {
-        use super::{SMALL_CARD_BLOCK, block_for};
-        assert_eq!(block_for(6 << 30), SMALL_CARD_BLOCK);
-        assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
-        assert_eq!(block_for(12 << 30), BLOCK);
-        assert_eq!(block_for(0), BLOCK);
-        assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
     }
 }

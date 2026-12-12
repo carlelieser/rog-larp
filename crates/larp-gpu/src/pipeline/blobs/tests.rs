@@ -481,6 +481,19 @@ fn retained_cap_reads_megabytes_with_a_default() {
     assert_eq!(retained_cap(Some(" 16 ")), 16 << 20);
     assert_eq!(retained_cap(Some("0")), 0);
     assert_eq!(retained_cap(Some(&u64::MAX.to_string())), u64::MAX);
+    // Past `u64` megabytes: saturates to `u64::MAX` like the valid huge
+    // value above (effectively unbounded), not the default a failed
+    // `u64` parse gave.
+    let over_u64_mb = (u128::from(u64::MAX) + 1).to_string();
+    assert_eq!(retained_cap(Some(&over_u64_mb)), u64::MAX);
+    // Past `u128::MAX`: still a positive overflow, so it saturates to
+    // `u64::MAX` bytes instead of reading as the default (`u128::MAX + 1`).
+    assert_eq!(retained_cap(Some(&u128::MAX.to_string())), u64::MAX);
+    assert_eq!(
+        retained_cap(Some("340282366920938463463374607431768211456")),
+        u64::MAX
+    );
+    assert_eq!(retained_cap(Some("-1")), RETAINED_MB_DEFAULT << 20);
 }
 
 #[test]
@@ -491,6 +504,22 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some("0")));
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
+}
+
+#[test]
+fn raw_blob_bytes_handles_null_empty_oversize_and_valid_slices() {
+    let payload = b"vkd3d-cached-pso";
+    // SAFETY: null, zero and oversize inputs return `&[]` without dereferencing `ptr`; the
+    // last call reads `payload`, a static of `payload.len()` bytes.
+    unsafe {
+        assert!(raw_blob_bytes(std::ptr::null(), 0).is_empty());
+        assert!(raw_blob_bytes(std::ptr::null(), 64).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), 0).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), usize::MAX).is_empty());
+        // The first length over the bound: the bound is `isize::MAX`, not anything above it.
+        assert!(raw_blob_bytes(payload.as_ptr(), isize::MAX as usize + 1).is_empty());
+        assert_eq!(raw_blob_bytes(payload.as_ptr(), payload.len()), payload);
+    }
 }
 
 #[test]
