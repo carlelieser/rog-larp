@@ -4666,48 +4666,49 @@ impl State {
     /// What the estimate writes in place of the resolve of the screen's
     /// probes (`crate::norays::Images`).
     fn resolve_work(&self, p: &HostPipeline) -> Option<crate::norays::Work> {
-        use crate::norays::{CAUSTICS_KEPT, DEPTH, FLAGS, FLOATS, PACKED, PACKED_AT, Work, depth_read};
+        use crate::norays::{CAUSTICS_KEPT, DEPTH, FLAGS, FLOATS, PACKED, Work, depth_read, packed};
         let t = p.stages.first()?.translated();
         let place = |kind: ResourceType, register: u32| {
             let of = |u: &&UsedResource| u.kind == kind && u.root == RootType::Table && u.lower_bound == register;
             t.used.iter().find(of).map(|u| (u.slot, u.table_offset_dwords))
         };
         let image = |kind, register| place(kind, register).and_then(|at| self.table_image(at));
-        // The title's own word for which images it reads after; where its
-        // constants cannot be read, the packed ones if they are there.
-        let word = place(ResourceType::Cbv, PACKED_AT.0)
-            .and_then(|(slot, offset)| match self.compute.get(usize::from(slot)) {
-                Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(offset) * 4),
-                _ => None,
-            })
-            .and_then(|view| match view {
-                View::Constant(address, _) => crate::rt::read::<u32>(address + PACKED_AT.1),
-                _ => None,
-            });
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
-        let packed = match word {
-            Some(word) => word != 0,
-            None => image(ResourceType::Uav, PACKED.light).is_some_and(|(_, d)| d.Format == DXGI_FORMAT_R32_UINT),
+        // Which of its two sets the title reads is said in constants the card
+        // writes, which are not to be read here: the packed images if they
+        // are there at the picture's size. How a set is written is for its
+        // images' own formats to say (the register of floats holds packed
+        // ones too).
+        let sized = |light: u32| {
+            let (light, size) = image(ResourceType::Uav, light)?;
+            let (depth, d) = image(ResourceType::Srv, DEPTH)?;
+            (depth_read(d.Format).is_some() && (d.Width, d.Height) == (size.Width, size.Height)).then_some((light, size, depth))
         };
-        let of = if packed { PACKED } else { FLOATS };
-        let Some((light, size)) = image(ResourceType::Uav, of.light) else {
-            once!(program = %p.name, packed, ?word, "ray tracing off: no image for the indirect light");
+        let found = sized(PACKED.light).filter(|(_, d, _)| packed(d.Format)).or_else(|| sized(FLOATS.light));
+        let Some((light, size, depth)) = found else {
+            once!(program = %p.name, "ray tracing off: no image for the indirect light with a depth of its size");
             return None;
         };
         let fits = |(r, d): (ID3D12Resource, D3D12_RESOURCE_DESC)| {
             ((d.Width, d.Height) == (size.Width, size.Height)).then_some((r, d.Format))
         };
-        let depth = image(ResourceType::Srv, DEPTH).and_then(fits).filter(|(_, f)| depth_read(*f).is_some());
-        let Some((depth, _)) = depth else {
-            once!(program = %p.name, "ray tracing off: no depth of the indirect light's size");
-            return None;
+        // Of the light's kind: one program writes them all.
+        let alike = |registers: [u32; 2]| {
+            let of = |register| image(ResourceType::Uav, register).and_then(fits);
+            registers.into_iter().filter_map(of).find(|(_, f)| packed(*f) == packed(size.Format)).map(|(r, _)| r)
         };
-        let other = |register| image(ResourceType::Uav, register).and_then(fits).map(|(r, _)| r);
+        let through = alike([PACKED.through, FLOATS.through]);
+        let caustics = alike([PACKED.caustics, FLOATS.caustics]);
+        once!(
+            program = %p.name,
+            format = size.Format.0,
+            through = through.is_some(),
+            caustics = caustics.is_some(),
+            "ray tracing off: the indirect light's images"
+        );
         Some(Work::Resolve {
             depth,
             flags: image(ResourceType::Srv, FLAGS).and_then(fits).map(|(r, _)| r),
-            images: [Some(light), other(of.through), other(of.caustics), other(CAUSTICS_KEPT)],
-            packed,
+            images: [Some(light), through, caustics, image(ResourceType::Uav, CAUSTICS_KEPT).and_then(fits).map(|(r, _)| r)],
         })
     }
 

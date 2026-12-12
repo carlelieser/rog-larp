@@ -131,8 +131,8 @@ fn named(name: &[u8]) -> Option<Role> {
 /// The resolve's images by shader register (its six variants have them at
 /// different places of their table, under the same registers). The light,
 /// the light through thin surfaces and the caustics each have an image of
-/// packed R9G9B9E5 in 32-bit integers and one of floats; a constant says
-/// which the title uses ([`PACKED_AT`]).
+/// packed R9G9B9E5 in 32-bit integers and one of floats; a constant that
+/// only the card knows says which the title uses.
 pub(crate) struct Images {
     pub(crate) light: u32,
     pub(crate) through: u32,
@@ -142,9 +142,10 @@ pub(crate) const PACKED: Images = Images { light: 32, through: 35, caustics: 33 
 pub(crate) const FLOATS: Images = Images { light: 36, through: 40, caustics: 39 };
 /// The caustics' history, floats in both cases.
 pub(crate) const CAUSTICS_KEPT: u32 = 41;
-/// The register of the resolve's constants, and the dword in them that is
-/// not 0 when the packed images are used.
-pub(crate) const PACKED_AT: (u32, u64) = (3, 0x2c);
+/// Whether an image of `format` takes the light packed.
+pub(crate) fn packed(format: DXGI_FORMAT) -> bool {
+    format == DXGI_FORMAT_R32_UINT
+}
 /// The materials' flags (bit 3 of the second channel: light passes through).
 pub(crate) const FLAGS: u32 = 246;
 /// Where the resolve reads the scene's depth: register and table place.
@@ -570,10 +571,9 @@ pub(crate) enum Work {
     Resolve {
         depth: ID3D12Resource,
         flags: Option<ID3D12Resource>,
-        /// The light, the light through, the caustics (packed or floats),
-        /// and the caustics' history.
+        /// The light, the light through, the caustics (all packed or all
+        /// floats, as the light's format is), and the caustics' history.
         images: [Option<ID3D12Resource>; 4],
-        packed: bool,
     },
     Miss { depth: ID3D12Resource, image: ID3D12Resource },
 }
@@ -588,7 +588,7 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
     let none = [None, None, None, None];
     let (which, level, depth, flags, images) = match work {
         Work::Radiance(image) => (0, 0.0, None, None, [Some(image), None, None, None]),
-        Work::Resolve { depth, flags, images, .. } => {
+        Work::Resolve { depth, flags, images } => {
             let mut of = none;
             for (to, image) in of.iter_mut().zip(images) {
                 *to = image.as_ref();
@@ -611,13 +611,12 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
     };
     static SAID: Mutex<[bool; 3]> = Mutex::new([false; 3]);
     if !std::mem::replace(&mut SAID.lock().unwrap_or_else(|e| e.into_inner())[which], true) {
-        let packed = matches!(work, Work::Resolve { packed: true, .. });
         tracing::info!(
             what = ["keeps the light of the frame", "writes the indirect light", "writes the reflected light"][which],
             width = of.Width,
             height = of.Height,
             format = of.Format.0,
-            packed,
+            packed = packed(of.Format),
             "ray tracing off: the estimate"
         );
     }
@@ -690,10 +689,10 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
                 run(&pass.keep, 8, 9);
                 run(&pass.mean, 1, 1);
             }
-            Work::Resolve { packed, .. } => {
+            Work::Resolve { .. } => {
                 run(&pass.place, 8, 9);
                 run(&pass.gather, 80 / 8, 45u32.div_ceil(2));
-                run(&pass.raise[usize::from(!packed)], wide, high);
+                run(&pass.raise[usize::from(!packed(of.Format))], wide, high);
             }
             // With the points of the frame before: the miss program runs
             // before the resolve, and to gather them twice costs more than
@@ -865,7 +864,6 @@ mod tests {
                 depth: depth.clone(),
                 flags: Some(flags),
                 images: [Some(light.clone()), Some(through.clone()), Some(caustics.clone()), None],
-                packed: true,
             },
             Work::Miss { depth, image: reflected.clone() },
         ] {
