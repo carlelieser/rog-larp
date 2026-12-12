@@ -596,6 +596,10 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         size: u64,
         alignment: u64,
         heap: usize,
+        // Local (#1816 limit): the title's bytes of it, and where they lie
+        // in each physical page under it.
+        bytes: u64,
+        spans: Vec<([usize; 2], usize, usize)>,
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
@@ -637,7 +641,21 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        let first = pages.partition_point(|p| p.0 < address & !(PAGE - 1));
+        let spans = pages[first..]
+            .iter()
+            .take_while(|p| p.0 < m.end)
+            .map(|p| (p.1, address.max(p.0) - p.0, m.end.min(p.0 + PAGE) - p.0))
+            .collect();
+        ones.push(One {
+            address,
+            desc: m.desc,
+            size,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+            bytes: (m.end - address) as u64,
+            spans,
+        });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
@@ -647,9 +665,33 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
+    // Local, the limit from larpcity/larp#1816 (hasmangreg): two members
+    // that share a page share only some bytes on the console, and the title
+    // reads what is left in the rest of a member after a barrier from
+    // undefined. Overlapping them anywhere on the host showed as coloured
+    // fringes at water and object edges. So an overlap is held to the bytes
+    // the two have in common on the console, scaled to each one's host size.
+    let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
+    for (i, one) in ones.iter().enumerate() {
+        for &(page, lo, hi) in &one.spans {
+            on_page.entry(page).or_default().push((i, lo, hi));
+        }
+    }
+    let mut common: Vec<Vec<u64>> = vec![vec![0; ones.len()]; ones.len()];
+    for there in on_page.values() {
+        for &(i, a0, a1) in there {
+            for &(j, b0, b1) in there {
+                if i != j && a1.min(b1) > a0.max(b0) {
+                    common[i][j] += (a1.min(b1) - a0.max(b0)) as u64;
+                }
+            }
+        }
+    }
+    let scaled = |c: u64, k: usize| (c.min(ones[k].bytes) as u128 * ones[k].size as u128 / ones[k].bytes.max(1) as u128) as u64;
+    let allow = |i: usize, j: usize| scaled(common[i][j], i).min(scaled(common[i][j], j));
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
-    // with it.
+    // with it, by no more than the limit above.
     let mut order: Vec<usize> = (0..ones.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
@@ -662,7 +704,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let at = ends[one.heap]
             .iter()
             .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
+            .find(|&at| {
+                there.iter().all(|&(from, to, j)| {
+                    to <= at
+                        || from >= at + one.size
+                        || (shares[i][j] && to.min(at + one.size) - from.max(at) <= allow(i, j))
+                })
+            })
             .unwrap_or(0);
         offsets[i] = at;
         there.push((at, at + one.size, i));
