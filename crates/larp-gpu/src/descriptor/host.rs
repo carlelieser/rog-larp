@@ -1772,6 +1772,34 @@ impl HostHeap {
         self.keep_shown(index, buffer);
     }
 
+    /// Makes slot `index` (a dynamic one) a typed view of `count` elements of
+    /// `buffer` from its start, of `format` (of 32 bits).
+    pub(crate) fn typed_at(&self, index: u32, buffer: &ID3D12Resource, format: DXGI_FORMAT, count: u32) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: count, ..Default::default() },
+            },
+        };
+        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
+        self.set_shift(index, 0);
+        self.keep_shown(index, buffer);
+    }
+
+    /// Makes slot `index` (a dynamic one) a view of all of `texture` (2D, of
+    /// a format shaders read).
+    pub(crate) fn texture_at(&self, index: u32, texture: &ID3D12Resource) {
+        let Some(host) = host() else { return };
+        // SAFETY: a slot of our heap and a live texture, viewed whole.
+        unsafe { host.device.CreateShaderResourceView(texture, None, self.cpu(index)) };
+        crate::shows::wrote(self.cpu(index), Some(texture), "as a texture of the layer's");
+        self.set_shift(index, 0);
+        self.keep_shown(index, texture);
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
@@ -2466,6 +2494,24 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     } else {
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
     }
+}
+
+/// The format of a typed shader view of a buffer whose elements have 32
+/// bits; `None` for any other view.
+pub(crate) fn typed_32(view: &View) -> Option<DXGI_FORMAT> {
+    let words: &[u32; 10] = match view {
+        View::Shader(_, Some(desc)) => desc,
+        View::Placed(false, resource, desc) if resource[0] == 1 => desc[..10].try_into().ok()?,
+        _ => return None,
+    };
+    let desc = srv_desc(words);
+    // SAFETY: a buffer view's union member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    let typed = desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER
+        && desc.Format != DXGI_FORMAT_UNKNOWN
+        && b.StructureByteStride == 0
+        && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 == 0;
+    (typed && element_size(&desc) == 4).then_some(desc.Format)
 }
 
 /// The title memory a buffer shader or unordered access view reads: its

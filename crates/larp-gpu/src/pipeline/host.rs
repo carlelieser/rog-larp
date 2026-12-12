@@ -447,6 +447,9 @@ pub(crate) struct TablePlan {
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
     pub(crate) every_slot: bool,
+    /// With ray tracing off, a program that looks light up in the world's
+    /// cache through this table (`crate::norays`).
+    pub(crate) reader: Option<crate::norays::Reader>,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
@@ -521,6 +524,7 @@ impl Plan {
                         bits
                     },
                     every_slot: host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
+                    reader: (slot == 0 && crate::norays::off()).then(|| crate::norays::reader(&t.used)).flatten(),
                     #[cfg(feature = "diagnostics")]
                     constant_reads: host
                         .constant_reads

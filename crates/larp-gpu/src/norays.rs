@@ -31,7 +31,12 @@
 //!   take the light of the caches' probes, and the sky's where there is none
 //!   (`CS_DeferredFallbacksAlpha_SkyProbe_*`). Here there never is one, so a
 //!   bin bag in the shade mirrored the sky: they get the estimate after it
-//!   ([`Role::Sky`]).
+//!   ([`Role::Sky`]);
+//! - the pixel programs of see-through surfaces look the light around them up
+//!   in the world's cache themselves, and here every look-up found nothing:
+//!   in the shade they were black (the screen of the phone). They are lent a
+//!   cache of one probe, the estimate's mean light ([`Reader`], [`lent`]).
+//!   The title's own cache stays as it is.
 //!
 //! The estimate is from Victory's GTX 1660 fork (`ambient.rs`, GPL-3.0-or-
 //! later) as larpcity/larp#3083 and #3084 ported it; the shade in creases is
@@ -175,6 +180,109 @@ pub(crate) const SKY_LIGHT: u32 = 31;
 pub(crate) const SKY_ASKED: u32 = 37;
 pub(crate) const SKY_DEPTH: u32 = 58;
 
+/// Where the program that keeps the frame's light reads the frame's exposure
+/// (slot and place; 16 bytes).
+pub(crate) const EXPOSURE: (u8, u32) = (0, 168);
+
+/// Places in the table of slot 0 of a pixel program of see-through surfaces,
+/// in dwords: the world cache's probes (56 bytes each), what probe each of
+/// its cells has (32 bits a cell) and how far each probe sees.
+pub(crate) const PROBES: u32 = 224;
+pub(crate) const CELLS_OF: u32 = 720;
+pub(crate) const SIGHT: u32 = 840;
+
+/// A pixel program that looks the light around it up in the world's cache.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Reader {
+    /// Where it reads what it draws: the structure (slot and place) with the
+    /// number of its room at [`ROOM`]. It takes the light of no other room's
+    /// probes.
+    pub(crate) drawn: (u8, u32),
+}
+pub(crate) const ROOM: u64 = 0x34;
+/// Numbers that are no room's: any room's probe will do; the room is not
+/// known (inside, a probe of any room; outside, one of none).
+const ANY_ROOM: u32 = 0x1ffe;
+pub(crate) const UNKNOWN_ROOM: u32 = 0x1fff;
+/// The inside of a vehicle: a bit of its own in a cell.
+const VEHICLE: u32 = 0x1ffd;
+
+/// Whether the program that reads `used` is a [`Reader`]: every one of the
+/// title's that looks such a probe up has the four at these places.
+pub(crate) fn reader(used: &[larp_shader::UsedResource]) -> Option<Reader> {
+    use larp_shader::{ResourceType, RootType};
+    let views = || used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table);
+    let at = |place, stride| views().any(|u| u.slot == 0 && u.table_offset_dwords == place && u.stride == stride);
+    if !(at(PROBES, 56) && at(CELLS_OF, 4) && at(SIGHT, 4)) {
+        return None;
+    }
+    let drawn = views().find(|u| u.slot == 1 && u.stride == 68)?;
+    Some(Reader { drawn: (drawn.slot, drawn.table_offset_dwords) })
+}
+
+/// What cell `i` says for a draw in `room`: the first probe, in that room.
+/// Of eight cells around a point half have each parity, so where the room is
+/// not known every other cell says outside and the rest some room.
+fn cell(room: u32, i: usize) -> u32 {
+    match room & UNKNOWN_ROOM {
+        VEHICLE => 1 << 31,
+        ANY_ROOM => 0,
+        UNKNOWN_ROOM => ((i & 1) as u32) << 17,
+        room => (room & 0xfff) << 17,
+    }
+}
+
+/// Whether the probe has been written.
+static LENT: AtomicBool = AtomicBool::new(false);
+
+/// What a [`Reader`] is lent in place of the title's cache.
+pub(crate) struct Lent {
+    pub(crate) probe: ID3D12Resource,
+    pub(crate) probe_bytes: u64,
+    pub(crate) sight: ID3D12Resource,
+}
+
+/// The probe and its sight, once the estimate has given it light.
+pub(crate) fn lent() -> Option<Lent> {
+    if !LENT.load(Ordering::Relaxed) {
+        return None;
+    }
+    let pass = pass()?;
+    Some(Lent { probe: pass.probe.clone(), probe_bytes: 64, sight: pass.sight.clone() })
+}
+
+/// Cells (a multiple of two) that all have the probe lent, in `room`. The
+/// rooms drawn last are kept; a list keeps those it reads.
+pub(crate) fn cells(room: u32, count: usize) -> Option<(ID3D12Resource, u32)> {
+    const ROOMS: usize = 32;
+    struct Kept(Vec<(u32, usize, ID3D12Resource)>);
+    // SAFETY: D3D12 resources are free-threaded.
+    unsafe impl Send for Kept {}
+    static KEPT: Mutex<Kept> = Mutex::new(Kept(Vec::new()));
+    let count = count.clamp(2, 1 << 20).next_multiple_of(2);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let rooms = &mut kept.0;
+    if let Some(i) = rooms.iter().position(|(r, n, _)| *r == room && *n >= count) {
+        // The last drawn last.
+        let found = rooms.remove(i);
+        let answer = (found.2.clone(), found.1 as u32);
+        rooms.push(found);
+        return Some(answer);
+    }
+    rooms.retain(|(r, ..)| *r != room);
+    let (buffer, data) = host()?.upload_buffer(crate::hostmem::Pool::RayTracing, count as u64 * 4)?;
+    for i in 0..count {
+        // SAFETY: inside the mapped buffer, which nothing reads yet.
+        unsafe { data.cast::<u32>().add(i).write(cell(room, i)) };
+    }
+    if rooms.len() >= ROOMS {
+        rooms.remove(0);
+    }
+    tracing::info!(room = format_args!("{room:#x}"), cells = count, "ray tracing off: see-through surfaces of a room are lent the estimate's light");
+    rooms.push((room, count, buffer.clone()));
+    Some((buffer, count as u32))
+}
+
 /// The format a shader reads the see-through surfaces' depth as, and whether
 /// that is one of floats.
 pub(crate) fn surface_read(format: DXGI_FORMAT) -> Option<(DXGI_FORMAT, bool)> {
@@ -213,7 +321,7 @@ const SOURCE: &str = r#"
 #define PX 80
 #define PY 45
 cbuffer Set : register(b0) {
-    float level; float unused0; float strength; float radius;
+    float level; float fresh; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float unused;
 };
@@ -262,6 +370,46 @@ void mean() {
     // `follow` is 1 for the first mean: the buffer is new and its contents
     // undefined, so the mean before is not read at all.
     cells[CELLS] = float4(follow < 1.0 && was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+}
+#endif
+
+#ifdef LEND
+// The frame's exposure: in y what the light kept has been multiplied by, in z
+// what a reader of the world's cache multiplies a probe by.
+StructuredBuffer<float4> exposure : register(t2);
+// The probe as the readers load it (56 bytes: halves, nine coefficients of
+// three colours, the mean first), and from word 16 on the slow mean, without
+// exposure.
+RWStructuredBuffer<uint> probe : register(u6);
+// How far the probe sees in every direction.
+RWTexture2D<float> sight : register(u3);
+// The bits of a half at or just below `v`, 0 for one too small to matter.
+uint half_of(float v) {
+    if (!(v >= 6.2e-5)) return 0;
+    uint bits = asuint(min(v, 65504.0));
+    return (((bits >> 23) - 112) << 10) | ((bits >> 13) & 0x3ff);
+}
+[numthreads(1, 1, 1)]
+void lend() {
+    float4 e = exposure[0];
+    float3 sum = 0;
+    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    float3 was = float3(asfloat(probe[16]), asfloat(probe[17]), asfloat(probe[18]));
+    // As `mean`, but of light as it is, so that a change of the exposure
+    // is no change of the light.
+    float3 now = e.y > 0.0 ? sum / CELLS / e.y : was;
+    float3 lit = fresh > 0.0 || broken(was) ? now : lerp(was, now, 0.04);
+    lit = broken(lit) ? 0.0 : max(lit, 0.0);
+    probe[16] = asuint(lit.r);
+    probe[17] = asuint(lit.g);
+    probe[18] = asuint(lit.b);
+    // A reader takes 0.886 of the mean's coefficient for the light that
+    // falls on a surface: pi times the mean.
+    float3 c = e.z > 0.0 ? lit * level * (3.14159265 / 0.886227) / e.z : 0.0;
+    probe[0] = half_of(c.r) | (half_of(c.g) << 16);
+    probe[1] = half_of(c.b);
+    for (uint k = 2; k < 14; k++) probe[k] = 0;
+    sight[uint2(0, 0)] = 65504.0;
 }
 #endif
 
@@ -479,6 +627,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 80 * 45 * 48;
+/// Bytes of the buffer of the probe lent.
+const PROBE_BYTES: u64 = 256;
 /// The views of one use: t0, t1, then u0, u3, u4, u5.
 const VIEWS: u32 = 6;
 /// Uses the heap has room for before the first is written over: far more
@@ -489,6 +639,7 @@ struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
+    lend: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     /// With the packed images, and with those of floats.
@@ -498,6 +649,9 @@ struct Pass {
     sky: [ID3D12PipelineState; 2],
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    /// The probe lent ([`lent`]) and its sight, of one texel.
+    probe: ID3D12Resource,
+    sight: ID3D12Resource,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -542,8 +696,33 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
             table,
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 2),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 6),
         ],
     )
+}
+
+/// The texture of one float that says how far the probe lent sees. Read by
+/// programs of lists of any queue, so in no state of its own.
+fn sight(device: &ID3D12Device) -> windows::core::Result<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 1,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R32_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a plain creation on the live device.
+    unsafe {
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)?;
+    }
+    made.ok_or_else(windows::core::Error::empty)
 }
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
@@ -563,6 +742,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     };
     let keep = pipeline(&["KEEP"], s!("keep"))?;
     let mean = pipeline(&["KEEP"], s!("mean"))?;
+    let lend = pipeline(&["LEND"], s!("lend"))?;
     let place = pipeline(&["PLACE"], s!("place"))?;
     let gather = pipeline(&["GATHER"], s!("gather"))?;
     let raise = [pipeline(&["RAISE", "PACKED"], s!("raise"))?, pipeline(&["RAISE"], s!("raise"))?];
@@ -589,6 +769,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
         mean,
+        lend,
         place,
         gather,
         raise,
@@ -596,6 +777,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         sky,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
+        probe: made(PROBE_BYTES)?,
+        sight: sight(device)?,
         views,
         cpu,
         gpu,
@@ -624,8 +807,9 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
 /// What the estimate reads and writes, all in the states the title's
 /// program it stands for (or follows) needs them in.
 pub(crate) enum Work {
-    /// The image the light of the frame was kept in.
-    Radiance(ID3D12Resource),
+    /// The image the light of the frame was kept in, and the host address of
+    /// the exposure it was kept with (16 bytes of a buffer the list keeps).
+    Radiance { image: ID3D12Resource, exposure: Option<u64> },
     Resolve {
         depth: ID3D12Resource,
         flags: Option<ID3D12Resource>,
@@ -648,7 +832,7 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
     };
     let none = [None, None, None, None];
     let (which, level, depth, flags, images) = match work {
-        Work::Radiance(image) => (0, 0.0, None, None, [Some(image), None, None, None]),
+        Work::Radiance { image, .. } => (0, SHARE, None, None, [Some(image), Some(&pass.sight), None, None]),
         Work::Resolve { depth, flags, images } => {
             let mut of = none;
             for (to, image) in of.iter_mut().zip(images) {
@@ -711,9 +895,17 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
     static KEPT: AtomicBool = AtomicBool::new(false);
     let follow = if which == 0 && !KEPT.swap(true, Ordering::Relaxed) { 1.0f32 } else { 0.04 };
     words[8] = follow.to_bits();
+    let exposure = match work {
+        Work::Radiance { exposure, .. } => *exposure,
+        _ => None,
+    };
+    if exposure.is_some() && !LENT.load(Ordering::Relaxed) {
+        words[1] = 1.0f32.to_bits();
+    }
     list.keep(&pass.views);
     list.keep(&pass.cells);
     list.keep(&pass.points);
+    list.keep(&pass.probe);
     for r in images.iter().flatten().copied().chain(depth).chain(flags) {
         list.keep(r);
     }
@@ -771,9 +963,20 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
         };
         let [wide, high] = [of.Width.div_ceil(8) as u32, of.Height.div_ceil(8)];
         match work {
-            Work::Radiance(_) => {
+            Work::Radiance { .. } => {
                 run(&pass.keep, 8, 9);
                 run(&pass.mean, 1, 1);
+                if let Some(exposure) = exposure {
+                    l.SetComputeRootShaderResourceView(4, exposure);
+                    l.SetComputeRootUnorderedAccessView(5, pass.probe.GetGPUVirtualAddress());
+                    run(&pass.lend, 1, 1);
+                    // For the draws of this list and later ones to read.
+                    let read = [&pass.probe, &pass.sight].map(|r| {
+                        crate::host::transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)
+                    });
+                    l.ResourceBarrier(&read);
+                    LENT.store(true, Ordering::Relaxed);
+                }
             }
             Work::Resolve { .. } => {
                 run(&pass.place, 8, 9);
@@ -831,12 +1034,28 @@ mod tests {
         }
     }
 
+    /// Every eight cells around a point have one whose room a draw takes, and
+    /// all name the first probe, with the bit of a cell without one clear.
+    #[test]
+    fn a_cell_for_every_room() {
+        let room = |v: u32| if v >> 31 == 1 { VEHICLE } else { v >> 17 & 0xfff };
+        for of in [0, 1, 37, 0xfff, VEHICLE] {
+            for i in 0..4 {
+                let v = cell(of, i);
+                assert_eq!((room(v), v & 0x1ffff, v >> 29 & 1), (of, 0, 0), "{of:#x}");
+            }
+        }
+        let unknown = [cell(UNKNOWN_ROOM, 6), cell(UNKNOWN_ROOM, 7)].map(room);
+        assert!(unknown.contains(&0) && unknown.iter().any(|&r| r != 0 && r != VEHICLE), "{unknown:?}");
+    }
+
     /// The passes compile with the system's compiler and the host takes them.
     #[test]
     fn the_passes_build() {
         for (parts, entry) in [
             ("#define KEEP\n", s!("keep")),
             ("#define KEEP\n", s!("mean")),
+            ("#define LEND\n", s!("lend")),
             ("#define PLACE\n", s!("place")),
             ("#define GATHER\n", s!("gather")),
             ("#define RAISE\n#define PACKED\n", s!("raise")),
@@ -973,8 +1192,14 @@ mod tests {
         let asked = filled(DXGI_FORMAT_R32_UINT, half, true, &|x, _| if x < WIDE / 4 { 2 << 29 | 0x80_0800 } else { 0x80_0800 });
         let blue = 0x1e0 << 22;
         let mirrored = filled(DXGI_FORMAT_R11G11B10_FLOAT, half, true, &|_, _| blue);
+        // An exposure of 2, and readers that multiply a probe by 4.
+        let (exposure, data) = host.upload_buffer(Pool::Upload, 16).expect("an upload buffer");
+        // SAFETY: inside the mapped buffer.
+        unsafe { data.cast::<[f32; 4]>().write([0.5, 2.0, 4.0, 0.25]) };
+        // SAFETY: a live buffer.
+        let gpu_of = |b: &ID3D12Resource| unsafe { b.GetGPUVirtualAddress() };
         for work in [
-            Work::Radiance(seen),
+            Work::Radiance { image: seen, exposure: Some(gpu_of(&exposure)) },
             Work::Resolve {
                 depth: depth.clone(),
                 flags: Some(flags),
@@ -988,6 +1213,44 @@ mod tests {
             list.close();
             host.execute(&[&list]);
             list.release();
+        }
+        // The probe lent: what a reader makes of it is pi times the mean of
+        // the two halves, without the exposure, times the estimate's share.
+        {
+            let lent = lent().expect("a probe");
+            let back = host.read_back_buffer(Pool::Upload, 512).expect("a readback buffer");
+            let list = host.new_list().unwrap();
+            // SAFETY: live buffers; the list is open.
+            unsafe { list.list.CopyBufferRegion(&back, 0, &lent.probe, 0, 64) };
+            copy(&list, &lent.sight, &back, false);
+            list.close();
+            host.execute(&[&list]);
+            list.release();
+            // SAFETY: the copy has run.
+            let sight = unsafe {
+                let mut at = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut at)).unwrap();
+                at.cast::<f32>().read()
+            };
+            assert_eq!(sight, 65504.0);
+            let list = host.new_list().unwrap();
+            // SAFETY: as above.
+            unsafe { list.list.CopyBufferRegion(&back, 0, &lent.probe, 0, 64) };
+            list.close();
+            host.execute(&[&list]);
+            list.release();
+            // SAFETY: the copy has run.
+            let words = unsafe {
+                let mut at = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut at)).unwrap();
+                at.cast::<[u32; 14]>().read()
+            };
+            let half = |h: u32| (1.0 + (h & 0x3ff) as f32 / 1024.0) * ((h >> 10 & 31) as f32 - 15.0).exp2();
+            let falls = [words[0] & 0xffff, words[0] >> 16].map(|h| half(h) * 0.886_227 * 4.0);
+            let wanted = 3.141_59 * (0.5 / 2.0) * SHARE;
+            println!("falls on a see-through surface {falls:?}, wanted {wanted}");
+            assert!(falls.iter().all(|f| (f - wanted).abs() < 0.02 * wanted), "{falls:?} for {wanted}");
+            assert!(words[1..].iter().all(|&w| w == 0), "blue, or a direction: {words:x?}");
         }
         let read = |image: &ID3D12Resource, (w, h): (u32, u32)| -> Vec<u32> {
             let pitch = (w * 4).next_multiple_of(256);

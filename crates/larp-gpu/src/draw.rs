@@ -4627,7 +4627,7 @@ impl State {
     /// the estimate takes it. After the one that gives see-through surfaces
     /// the sky's: the estimate is written over that.
     fn kept_light(&mut self, list: &HostList, p: &HostPipeline, role: Option<crate::norays::Role>) {
-        use crate::norays::{RADIANCE, Role, Work};
+        use crate::norays::{EXPOSURE, RADIANCE, Role, Work};
         if role == Some(Role::Sky) {
             if self.sky_work(p).is_some_and(|work| crate::norays::record(list, &work)) {
                 self.set_again(list);
@@ -4643,7 +4643,22 @@ impl State {
             once!("ray tracing off: the frame's light is not where it was, the estimate has none");
             return;
         };
-        if crate::norays::record(list, &Work::Radiance(image)) {
+        // The exposure it was kept with: the title's program has just read it.
+        let exposure = || {
+            let (slot, place) = EXPOSURE;
+            let Some(&Root::Table(table)) = self.compute.get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(place) * 4)?;
+            let (at, len) = crate::descriptor::host::buffer_range(&view)?;
+            let gpu = (len >= 16).then(|| crate::shadow::find(at, 16))??.gpu(at);
+            (gpu % 16 == 0).then_some(gpu)
+        };
+        let exposure = exposure();
+        if exposure.is_none() {
+            once!("ray tracing off: the frame's exposure is not where it was, see-through surfaces get no light lent");
+        }
+        if crate::norays::record(list, &Work::Radiance { image, exposure }) {
             self.set_again(list);
         }
     }
@@ -5889,7 +5904,14 @@ impl State {
                         .collect()
                 };
             let strip_shifts = t.replaced && has_packed_shift(&built.words);
-            if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            // With ray tracing off, the estimate's light in place of the
+            // world's cache, which has none (`crate::norays`).
+            let lent = match table_plan.reader {
+                Some(reader) => self.lent_light(list, host, heap_key, table, reader, compute),
+                None => None,
+            };
+            let built = self.built_ref(compute, at);
+            if lent.is_none() && !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -5930,6 +5952,11 @@ impl State {
                 for (k, kind) in viewed {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
+                        *w = word;
+                    }
+                }
+                for (place, word) in lent.into_iter().flatten() {
+                    if let Some(w) = words.get_mut(start + (place / 8) as usize) {
                         *w = word;
                     }
                 }
@@ -6847,6 +6874,86 @@ impl State {
         host.null_raw_at(index);
         self.list_views.insert((heap_key, 0), index);
         Some(index)
+    }
+
+    /// With ray tracing off, what `reader` is to find in place of the world's
+    /// light cache in its table at `table` (`crate::norays::lent`): places in
+    /// the table, in dwords, and the words of a list for them. Each slot is
+    /// made once a list, under a key no scratch chunk's address is.
+    fn lent_light(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        table: u64,
+        reader: crate::norays::Reader,
+        compute: bool,
+    ) -> Option<[(u32, u32); 3]> {
+        use crate::norays::{CELLS_OF, PROBES, ROOM, SIGHT, UNKNOWN_ROOM};
+        const PROBES_KEY: usize = 1;
+        const SIGHT_KEY: usize = 2;
+        const CELLS_KEY: usize = 0x10_0000;
+        let lent = crate::norays::lent()?;
+        // The room of what is drawn, as the title wrote it for the draw.
+        let room = || {
+            let (slot, place) = reader.drawn;
+            let &Root::Table(of) = self.roots_ref(compute).get(usize::from(slot))? else {
+                return None;
+            };
+            let view = crate::descriptor::view(of + u64::from(place) * 4)?;
+            let (at, len) = crate::descriptor::host::buffer_range(&view)?;
+            let at = (at + ROOM) as *const u32;
+            if len < ROOM + 4 || !at.is_aligned() || !crate::texture::committed(at.cast(), 4) {
+                return None;
+            }
+            // SAFETY: committed, aligned memory of the title's.
+            Some(unsafe { at.read_volatile() } & UNKNOWN_ROOM)
+        };
+        let room = room().unwrap_or_else(|| {
+            once!("ray tracing off: the room of a see-through surface is not known");
+            UNKNOWN_ROOM
+        });
+        let cells = match self.list_views.get(&(heap_key, CELLS_KEY | room as usize)) {
+            Some(&index) => index,
+            None => {
+                // As many as the title's own view has, and read as it is.
+                let view = crate::descriptor::view(table + u64::from(CELLS_OF) * 4)?;
+                let (Some((_, bytes)), Some(format)) =
+                    (crate::descriptor::host::buffer_range(&view), crate::descriptor::host::typed_32(&view))
+                else {
+                    once!(view = ?view, "ray tracing off: the world cache's cells are not as expected, no light lent");
+                    return None;
+                };
+                once!(format = format.0, cells = bytes / 4, "ray tracing off: the world cache's cells");
+                let (buffer, count) = crate::norays::cells(room, (bytes / 4) as usize)?;
+                let index = self.single(heap_key, host)?;
+                list.keep(&buffer);
+                host.typed_at(index, &buffer, format, count);
+                self.list_views.insert((heap_key, CELLS_KEY | room as usize), index);
+                index
+            }
+        };
+        let probes = match self.list_views.get(&(heap_key, PROBES_KEY)) {
+            Some(&index) => index,
+            None => {
+                let index = self.single(heap_key, host)?;
+                list.keep(&lent.probe);
+                host.raw_at(index, &lent.probe, 0, lent.probe_bytes);
+                self.list_views.insert((heap_key, PROBES_KEY), index);
+                index
+            }
+        };
+        let sight = match self.list_views.get(&(heap_key, SIGHT_KEY)) {
+            Some(&index) => index,
+            None => {
+                let index = self.single(heap_key, host)?;
+                list.keep(&lent.sight);
+                host.texture_at(index, &lent.sight);
+                self.list_views.insert((heap_key, SIGHT_KEY), index);
+                index
+            }
+        };
+        Some([(PROBES, probes), (CELLS_OF, cells), (SIGHT, sight)])
     }
 
     /// A single dynamic slot of the view heap `heap_key`
