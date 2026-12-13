@@ -2757,6 +2757,8 @@ pub(crate) fn freed_held(handle: u64, view: Option<&View>, for_draw: bool) -> bo
 /// from here on ([`linger`]).
 pub(crate) fn handle_released(handle: u64) {
     let _ = release(handle, 1, HANDLE_RELEASES);
+    // A first texture no view was written of has no entry, only its wait.
+    with_registry(|r| r.remove_entry(handle));
 }
 
 /// The mip handle `handle` (`crate::mips`) shows `hosted`, of `shape`, of
@@ -2787,16 +2789,27 @@ pub(crate) fn handle_released(handle: u64) {
 /// A texture already sent (a kept one drained before) replaces the entry
 /// at once, and those waiting before it are passed over; so does any
 /// texture at a handle with no entry yet (its first: no older texture to
-/// show; the records written before it are its creation view, null).
+/// show; the records written before it are its creation view, null), if
+/// something names the handle (`named`: a view was written of it, or an
+/// object made at it). One nothing names can be read by no list: it waits
+/// as the others do, with no entry before it, until a drain has sent it or
+/// the first view asks for it ([`handle_named`]).
 /// Either way a staged view of the handle is made again at its next use.
 ///
 /// Whether it is the entry at once, which the next submission's lists may
 /// read: its copies go ahead of that one, whatever they wait for.
-pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) -> bool {
+pub(crate) fn handle_shows(
+    handle: u64,
+    key: [u32; 14],
+    first: u32,
+    shape: Arc<Shape>,
+    hosted: Arc<Hosted>,
+    named: bool,
+) -> bool {
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
     let replaced = with_registry(|r| {
-        let waits = hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
+        let waits = hosted.sent.load(Relaxed) == 0 && (!named || r.entries.contains_key(&handle));
         hosted.enter();
         let entry = Entry {
             key,
@@ -2832,6 +2845,30 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
     replaced
 }
 
+/// The first view of `handle` is about to be written, or the first object
+/// made at it: from here on the next submission's lists may read it, so the
+/// oldest texture waiting at it becomes its entry if it has none
+/// ([`handle_shows`]). That texture, whose exchange is at once from now on.
+pub(crate) fn handle_named(handle: u64) -> Option<Arc<Hosted>> {
+    let named = with_registry(|r| {
+        if r.entries.contains_key(&handle) {
+            return None;
+        }
+        let waiting = r.waiting.get_mut(&handle)?;
+        let entry = waiting.remove(0);
+        if waiting.is_empty() {
+            r.waiting.remove(&handle);
+        }
+        let hosted = entry.hosted.clone();
+        r.entries.insert(handle, entry);
+        Some(hosted)
+    });
+    if named.is_some() {
+        told(handle);
+    }
+    named
+}
+
 /// A drain sent `hosted`'s copies ahead of its submission's lists
 /// (`Host::mips_send`, after [`Hosted::set_sent`] and before it makes the
 /// slots showing `handle` again): if it waits behind the handle's entry
@@ -2851,13 +2888,11 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
         for e in ahead {
             e.hosted.leave();
         }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
+        // (With no entry before it: the handle's first texture, which
+        // nothing named yet. A release takes those waiting with it.)
+        if let Some(shown) = r.entries.insert(handle, entry) {
+            shown.hosted.leave();
+        }
         add(HANDLE_SENT, 1);
         true
     });

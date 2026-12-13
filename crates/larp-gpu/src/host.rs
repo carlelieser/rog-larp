@@ -119,7 +119,7 @@ pub(crate) struct Host {
     /// behind each, and the last value signalled.
     mip_queue: ID3D12CommandQueue,
     mip_fence: ID3D12Fence,
-    mip_sent: Mutex<u64>,
+    mip_sends: Mutex<MipSends>,
     /// Signalled on the graphics queue behind each send that maps chunks
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -569,6 +569,27 @@ static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
 /// ([`FINISHED`]), which its queue ran behind the list's copies.
 type CopyList = (u64, Option<crate::allocators::Lease>, ID3D12GraphicsCommandList);
 static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
+
+/// The mip handles' copies on their way to the copy queue
+/// ([`Host::mip_upload`]).
+#[derive(Default)]
+struct MipSends {
+    /// The fence's value behind the last list begun.
+    sent: u64,
+    /// What came since: the next list's.
+    open: Vec<MipCopies>,
+    /// A thread is sending, and takes what is open before it stops.
+    sending: bool,
+}
+
+/// One [`Host::mip_upload`]'s copies of `buffer` into `texture`.
+struct MipCopies {
+    texture: ID3D12Resource,
+    buffer: ID3D12Resource,
+    copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+}
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for MipCopies {}
 
 /// The mip handles' copy queue's lists ([`Host::mip_upload`]), each with the
 /// value its fence reaches behind it: used again from there.
@@ -4513,7 +4534,7 @@ fn create() -> windows::core::Result<Host> {
             copy_waited: Mutex::new([0; 2]),
             mip_queue,
             mip_fence,
-            mip_sent: Mutex::new(0),
+            mip_sends: Mutex::default(),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -9991,6 +10012,11 @@ impl Host {
     /// common state, on the mip handles' copy queue, from any thread: the
     /// value [`Host::mip_reached`] says once they have run. The caller keeps
     /// both until then (`crate::mips::take`).
+    ///
+    /// A thread that finds another one sending leaves its copies with that
+    /// one, which sends all that came meanwhile as one list: a list is a job
+    /// of the card's whatever it holds. The value may then be signalled
+    /// after the return, by that thread.
     pub(crate) fn mip_upload(
         &self,
         texture: &ID3D12Resource,
@@ -9998,36 +10024,53 @@ impl Host {
         copies: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
     ) -> u64 {
         let _zone = larp_tracy::zone!("mips: an upload sent");
+        let mut sends = self.mip_sends.lock().unwrap_or_else(|e| e.into_inner());
+        sends.open.push(MipCopies { texture: texture.clone(), buffer: buffer.clone(), copies: copies.to_vec() });
+        let value = sends.sent + 1;
+        if std::mem::replace(&mut sends.sending, true) {
+            return value;
+        }
+        while !sends.open.is_empty() {
+            let batch = std::mem::take(&mut sends.open);
+            sends.sent += 1;
+            let number = sends.sent;
+            drop(sends);
+            self.mip_batch(&batch, number);
+            sends = self.mip_sends.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        sends.sending = false;
+        value
+    }
+
+    /// One list of `batch`'s copies on the mip handles' copy queue, `value`
+    /// signalled behind it. One thread at a time ([`MipSends::sending`]).
+    fn mip_batch(&self, batch: &[MipCopies], value: u64) {
         let Some((lease, list)) = self.open_copy_list(reuse_copy_list(&MIP_LISTS, self.mip_reached())) else {
             fail(format_args!("no host list for a mip handle's copies on the copy queue"));
         };
-        // SAFETY: an open copy list; a copy queue takes the texture from the
+        // SAFETY: an open copy list; a copy queue takes each texture from the
         // common state to the copy destination by itself and back at its
-        // end; the caller keeps the texture and the buffer.
+        // end; their callers keep the textures and the buffers.
         let closed = unsafe {
-            copy_subresources(&list, texture, buffer, copies);
+            for c in batch {
+                copy_subresources(&list, &c.texture, &c.buffer, &c.copies);
+            }
             list.Close().and_then(|()| list.cast::<ID3D12CommandList>())
         };
         let command = match closed {
             Ok(command) => command,
             Err(e) => fail(format_args!("the list of a mip handle's copies did not close ({e})")),
         };
-        // The fence's values in the order the queue has the lists.
-        let mut sent = self.mip_sent.lock().unwrap_or_else(|e| e.into_inner());
-        *sent += 1;
-        let value = *sent;
         // SAFETY: our queue, a closed list and our fence.
         let signalled = unsafe {
             self.mip_queue.ExecuteCommandLists(&[Some(command)]);
             self.mip_queue.Signal(&self.mip_fence, value)
         };
-        drop(sent);
         if let Err(e) = signalled {
             fail(format_args!("the mip handles' copy queue could not be signalled ({e})"));
         }
         lease.closed();
         MIP_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((value, Some(lease), list));
-        value
     }
 
     /// Tests: the mip handles' copy queue runs nothing sent from here on
@@ -10045,9 +10088,8 @@ impl Host {
     /// Tests: waits until every upload sent ([`Host::mip_upload`]) has run.
     #[cfg(test)]
     pub(crate) fn mip_uploads_run_for_test(&self) {
-        let sent = *self.mip_sent.lock().unwrap();
         let start = std::time::Instant::now();
-        while self.mip_reached() < sent {
+        while { let s = self.mip_sends.lock().unwrap(); s.sending || self.mip_reached() < s.sent } {
             assert!(start.elapsed().as_secs() < 10, "an upload did not run");
             std::thread::yield_now();
         }
