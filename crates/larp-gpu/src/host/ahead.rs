@@ -151,4 +151,256 @@ mod tests {
             assert!(read.iter().enumerate().all(|(i, &w)| w == words(i)), "round {round}: a list ran out of its place");
         }
     }
+
+    /// What a title's frame does with what the layer sends ahead of it: a
+    /// texture made in this round and filled, in memory another texture had
+    /// the round before; constants, words and the arguments of an indirect
+    /// dispatch copied up; read by a shader in the call behind them, with
+    /// work of the round before still on the card.
+    #[test]
+    fn held_uploads_reach_every_reader() {
+        use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile, ID3DBlob};
+        let Some(host) = host() else { return };
+        if !super::holds() {
+            return;
+        }
+        const CODE: &str = "Texture2D<uint> image : register(t0); ByteAddressBuffer words : register(t1);
+            cbuffer C : register(b0) { uint4 c[64]; } cbuffer R : register(b1) { uint at; };
+            RWByteAddressBuffer o : register(u0);
+            [numthreads(64,1,1)] void main(uint3 i : SV_DispatchThreadID) {
+                o.Store4(at + i.x * 16, uint4(image[uint2(i.x % 256, i.x / 256)], words.Load(i.x * 4), c[i.x % 64].x, i.y + 1)); }";
+        const WORDS: usize = 256 * 256;
+        const OUT: u64 = WORDS as u64 * 16;
+        let device = &host.device;
+        // SAFETY: plain D3D12 calls on live objects, sizes as asked for here.
+        unsafe {
+            let mut code: Option<ID3DBlob> = None;
+            D3DCompile(CODE.as_ptr().cast(), CODE.len(), None, None, None, windows::core::s!("main"), windows::core::s!("cs_5_1"), 0, 0, &mut code, None).unwrap();
+            let code = code.unwrap();
+            let range = D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1, ..Default::default() };
+            let root = |kind, register| D3D12_ROOT_PARAMETER {
+                ParameterType: kind,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: register, RegisterSpace: 0 } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            };
+            let parameters = [
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                root(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+                root(D3D12_ROOT_PARAMETER_TYPE_CBV, 0),
+                root(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 1, RegisterSpace: 0, Num32BitValues: 1 } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+            ];
+            let mut blob = None;
+            D3D12SerializeRootSignature(&D3D12_ROOT_SIGNATURE_DESC { NumParameters: 5, pParameters: parameters.as_ptr(), ..Default::default() }, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            let signature: ID3D12RootSignature = device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize())).unwrap();
+            let pipeline: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&signature),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+                ..Default::default()
+            }).unwrap();
+            // A root constant and a dispatch: vkd3d-proton makes commands of
+            // its own from such arguments, ahead of the list.
+            let arguments = [
+                D3D12_INDIRECT_ARGUMENT_DESC {
+                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 { RootParameterIndex: 4, DestOffsetIn32BitValues: 0, Num32BitValuesToSet: 1 } },
+                },
+                D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+            ];
+            let mut commands: Option<ID3D12CommandSignature> = None;
+            device.CreateCommandSignature(&D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 16, NumArgumentDescs: 2, pArgumentDescs: arguments.as_ptr(), NodeMask: 0 }, &signature, &mut commands).unwrap();
+            let commands = commands.unwrap();
+            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 64, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }).unwrap();
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let memory: ID3D12Heap = {
+                let mut made = None;
+                device.CreateHeap(&D3D12_HEAP_DESC {
+                    SizeInBytes: 1 << 20,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                }, &mut made).unwrap();
+                made.unwrap()
+            };
+            let size = WORDS as u64 * 4;
+            let card = host.uav_buffer(Pool::Copies, 1 << 20).unwrap();
+            let out = host.uav_buffer(Pool::Copies, OUT).unwrap();
+            let shape = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Alignment: 0, Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 1,
+                Format: DXGI_FORMAT_R32_UINT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, Flags: D3D12_RESOURCE_FLAG_NONE,
+            };
+            let open = || {
+                let (allocator, list) = host.own_pair().unwrap();
+                allocator.Reset().unwrap();
+                list.Reset(&allocator, None).unwrap();
+                (allocator, list)
+            };
+            let mut kept = Vec::new();
+            let mut reads = Vec::new();
+            for round in 0..64u32 {
+                let word = |i: usize| (round + 1).wrapping_mul(0x9e37_79b9) ^ i as u32;
+                let (up, at) = host.upload_buffer(Pool::Upload, 2 << 20).unwrap();
+                let mapped = std::slice::from_raw_parts_mut(at.cast::<u32>(), (2 << 20) / 4);
+                mapped.iter_mut().enumerate().for_each(|(i, w)| *w = word(i));
+                // Behind the words: constants, and the arguments.
+                let (constants, indirect) = (size as usize / 4, size as usize / 4 + 1024);
+                mapped[indirect..indirect + 4].copy_from_slice(&[0, WORDS as u32 / 64, 1, 1]);
+                let mut texture: Option<ID3D12Resource> = None;
+                device.CreatePlacedResource(&memory, 0, &shape, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture).unwrap();
+                let texture = texture.unwrap();
+                let mut cpu = views.GetCPUDescriptorHandleForHeapStart();
+                cpu.ptr += (round * step) as usize;
+                let mut gpu = views.GetGPUDescriptorHandleForHeapStart();
+                gpu.ptr += u64::from(round * step);
+                device.CreateShaderResourceView(&texture, None, cpu);
+
+                let (buffers, textures, title) = (open(), open(), open());
+                buffers.1.CopyBufferRegion(&card, 0, &up, 0, size + 8192);
+                let to = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&texture), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&up),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32_UINT, Width: 256, Height: 256, Depth: 1, RowPitch: 1024 },
+                    } },
+                };
+                textures.1.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                textures.1.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE)]);
+
+                let read = host.read_back_buffer(Pool::Copies, OUT).unwrap();
+                let t = &title.1;
+                t.SetDescriptorHeaps(&[Some(views.clone())]);
+                t.SetComputeRootSignature(&signature);
+                t.SetPipelineState(&pipeline);
+                t.SetComputeRootDescriptorTable(0, gpu);
+                t.SetComputeRootShaderResourceView(1, card.GetGPUVirtualAddress());
+                t.SetComputeRootConstantBufferView(2, card.GetGPUVirtualAddress() + constants as u64 * 4);
+                t.SetComputeRootUnorderedAccessView(3, out.GetGPUVirtualAddress());
+                t.ExecuteIndirect(&commands, 1, &card, indirect as u64 * 4, None, 0);
+                t.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                t.CopyBufferRegion(&read, 0, &out, 0, OUT);
+                t.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                t.Close().unwrap();
+
+                host.send_ahead(&textures.1).unwrap();
+                host.send_ahead(&buffers.1).unwrap();
+                let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                let value = host.send_lists(&mut submitted, crate::queues::GRAPHICS, &[t.cast().ok()], &scopes::Scopes::default(), 0).unwrap();
+                drop(submitted);
+                kept.push((buffers, textures, title, texture, up));
+                reads.push((read, value));
+            }
+            let mut wrong = [0usize; 4];
+            for (round, (read, value)) in reads.iter().enumerate() {
+                host.fences[crate::queues::GRAPHICS].SetEventOnCompletion(*value, HANDLE::default()).unwrap();
+                let word = |i: usize| (round as u32 + 1).wrapping_mul(0x9e37_79b9) ^ i as u32;
+                let mut data = std::ptr::null_mut();
+                read.Map(0, None, Some(&mut data)).unwrap();
+                let got = std::slice::from_raw_parts(data.cast::<[u32; 4]>(), WORDS);
+                for (i, g) in got.iter().enumerate() {
+                    let want = [word(i), word(i), word(size as usize / 4 + (i % 64) * 4), 1];
+                    (0..4).for_each(|k| wrong[k] += usize::from(g[k] != want[k]));
+                }
+            }
+            assert_eq!(wrong, [0; 4], "texels, words, constants, groups that are not their round's");
+        }
+    }
+
+    /// A texture object filled ahead of a list whose barrier names it with
+    /// nothing to wait for (`SyncBefore` NONE: legal for the first use in a
+    /// call only). Folded, the fill is an earlier use in the same call.
+    #[test]
+    fn a_held_fill_is_done_before_a_barrier_that_waits_for_nothing() {
+        let Some(host) = host() else { return };
+        if !super::holds() {
+            return;
+        }
+        const SIDE: u32 = 2048;
+        const BYTES: u64 = SIDE as u64 * SIDE as u64 * 4;
+        let mut wrong = Vec::new();
+        for flags in [D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS] {
+            for folded in [false, true] {
+                // SAFETY: plain D3D12 calls on live objects, sizes as asked for here.
+                unsafe {
+                    let shape = D3D12_RESOURCE_DESC1 {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: SIDE.into(), Height: SIDE, DepthOrArraySize: 1, MipLevels: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: flags, ..Default::default()
+                    };
+                    let mut texture: Option<ID3D12Resource> = None;
+                    host.device.cast::<ID3D12Device10>().unwrap().CreateCommittedResource3(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &shape,
+                        D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, None, None, None, &mut texture).unwrap();
+                    let texture = texture.unwrap();
+                    let barrier = |sync: [D3D12_BARRIER_SYNC; 2], access: [D3D12_BARRIER_ACCESS; 2], layout: [D3D12_BARRIER_LAYOUT; 2]| D3D12_TEXTURE_BARRIER {
+                        SyncBefore: sync[0], SyncAfter: sync[1], AccessBefore: access[0], AccessAfter: access[1], LayoutBefore: layout[0], LayoutAfter: layout[1],
+                        pResource: std::mem::transmute_copy(&texture),
+                        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                    };
+                    let place = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(buffer),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: SIDE, Height: SIDE, Depth: 1, RowPitch: SIDE * 4 },
+                        } },
+                    };
+                    let whole = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&texture), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+                    let put = |list: &ID3D12GraphicsCommandList, one: D3D12_TEXTURE_BARRIER| list.cast::<ID3D12GraphicsCommandList7>().unwrap().Barrier(&[D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &one },
+                    }]);
+                    let (sampled, dest, source) = (D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_COPY_SOURCE);
+                    let mut kept = Vec::new();
+                    for round in 0..24u32 {
+                        let (up, at) = host.upload_buffer(Pool::Upload, BYTES).unwrap();
+                        std::slice::from_raw_parts_mut(at.cast::<u32>(), (BYTES / 4) as usize).iter_mut().enumerate().for_each(|(i, w)| *w = (round + 1).wrapping_mul(0x0101_0101) ^ i as u32);
+                        let read = host.read_back_buffer(Pool::Copies, BYTES).unwrap();
+                        let lists = [(); 2].map(|_| {
+                            let (allocator, list) = host.own_pair().unwrap();
+                            allocator.Reset().unwrap();
+                            list.Reset(&allocator, None).unwrap();
+                            (allocator, list)
+                        });
+                        let [(_, fill), (_, title)] = &lists;
+                        put(fill, barrier([D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY], [D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST], [sampled, dest]));
+                        fill.CopyTextureRegion(&whole, 0, 0, 0, &place(&up), None);
+                        put(fill, barrier([D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL], [D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COMMON], [dest, sampled]));
+                        put(title, barrier([D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COPY], [D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE], [sampled, source]));
+                        title.CopyTextureRegion(&place(&read), 0, 0, 0, &whole, None);
+                        put(title, barrier([D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL], [D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON], [source, sampled]));
+                        title.Close().unwrap();
+                        host.send_ahead(fill).unwrap();
+                        if !folded {
+                            host.with_queue(crate::queues::GRAPHICS, |_| ());
+                        }
+                        let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                        let value = host.send_lists(&mut submitted, crate::queues::GRAPHICS, &[title.cast().ok()], &scopes::Scopes::default(), 0).unwrap();
+                        drop(submitted);
+                        kept.push((lists, up, read, value));
+                    }
+                    let mut texels = 0;
+                    for (round, (_, _, read, value)) in kept.iter().enumerate() {
+                        host.fences[crate::queues::GRAPHICS].SetEventOnCompletion(*value, HANDLE::default()).unwrap();
+                        let mut data = std::ptr::null_mut();
+                        read.Map(0, None, Some(&mut data)).unwrap();
+                        texels += std::slice::from_raw_parts(data.cast::<u32>(), (BYTES / 4) as usize).iter().enumerate()
+                            .filter(|&(i, w)| *w != (round as u32 + 1).wrapping_mul(0x0101_0101) ^ i as u32).count();
+                    }
+                    wrong.push((flags.0, folded, texels));
+                }
+            }
+        }
+        println!("(flags, folded, wrong texels) {wrong:?}");
+        assert!(wrong.iter().all(|w| w.2 == 0), "(flags, folded, wrong texels) {wrong:?}");
+    }
 }
