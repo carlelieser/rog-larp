@@ -4618,8 +4618,30 @@ impl State {
                 return true;
             }
             Role::Radiance | Role::Sky => return false,
+            Role::Air => {
+                if let Some(Work::PutBack { image, before, .. }) = self.put_back_work(p)
+                    && crate::norays::record(list, &Work::Save { image, before })
+                {
+                    self.set_again(list);
+                }
+                return false;
+            }
             Role::Resolve => self.resolve_work(p),
-            Role::Miss => self.miss_work(p),
+            Role::Miss => {
+                let Some((depth, image, surfaces)) = self.miss_work(p) else {
+                    return false;
+                };
+                if crate::norays::missed_already(surfaces, &image, &depth) {
+                    return true;
+                }
+                let work = Work::Miss { depth: depth.clone(), image: image.clone() };
+                let recorded = crate::norays::record(list, &work);
+                if recorded {
+                    crate::norays::note_missed(surfaces, &image, &depth);
+                    self.set_again(list);
+                }
+                return recorded;
+            }
         };
         let recorded = work.is_some_and(|work: Work| crate::norays::record(list, &work));
         if recorded {
@@ -4639,6 +4661,12 @@ impl State {
                 self.set_again(list);
             } else {
                 once!(program = %p.name, "ray tracing off: see-through surfaces keep the sky's light");
+            }
+            return;
+        }
+        if role == Some(Role::Air) {
+            if self.put_back_work(p).is_some_and(|work| crate::norays::record(list, &work)) {
+                self.set_again(list);
             }
             return;
         }
@@ -4803,24 +4831,50 @@ impl State {
         Some(Far { views: [map, stencil, normals].map(Seen::Title), frame, camera, exposure, room_light })
     }
 
-    /// What the estimate writes in place of the program that gives
-    /// reflection rays that found nothing the sky's light; `None` for water.
-    fn miss_work(&self, p: &HostPipeline) -> Option<crate::norays::Work> {
-        use crate::norays::{MISS_ALPHA, MISS_LIGHT, MISS_OPAQUE, Work};
+    /// What the estimate needs to stand in for a program that gives
+    /// reflection rays that found nothing the sky's light: the depth, the
+    /// image and the surfaces ([`Self::reflections`]).
+    fn miss_work(&self, p: &HostPipeline) -> Option<(ID3D12Resource, ID3D12Resource, u32)> {
+        let (image, size, surfaces) = self.reflections(p)?;
+        let Some(depth) = self.picture_depth(&size) else {
+            once!(program = %p.name, "ray tracing off: no depth of the picture's size for reflections");
+            return None;
+        };
+        Some((depth, image, surfaces))
+    }
+
+    /// The image of reflected light a miss program or the one of the air is
+    /// to write, and the surfaces it is of; none for water's.
+    fn reflections(&self, p: &HostPipeline) -> Option<(ID3D12Resource, D3D12_RESOURCE_DESC, u32)> {
+        use crate::norays::{MISS_ALPHA, MISS_OPAQUE, REFLECTIONS};
         let t = p.stages.first()?.translated();
         let of = t.used.iter().find(|u| u.root == RootType::Constants)?;
         let Some(Root::Constants(c)) = self.compute.get(usize::from(of.slot)) else {
             return None;
         };
-        if !matches!(c.first().copied(), Some(MISS_OPAQUE | MISS_ALPHA)) {
-            return None;
-        }
-        let (image, size) = self.table_image(MISS_LIGHT)?;
-        let Some(depth) = self.picture_depth(&size) else {
-            once!(program = %p.name, "ray tracing off: no depth of the picture's size for reflections");
+        let surfaces = c.first().copied().filter(|c| matches!(*c, MISS_OPAQUE | MISS_ALPHA))?;
+        let light = t.used.iter().find(|u| {
+            u.kind == ResourceType::Uav && u.root == RootType::Table && u.lower_bound == REFLECTIONS
+        })?;
+        let (image, size) = self.table_image((light.slot, light.table_offset_dwords))?;
+        Some((image, size, surfaces))
+    }
+
+    /// What puts the reflections of `p`, the program of the air, back as they
+    /// were before it where no ray found anything.
+    fn put_back_work(&self, p: &HostPipeline) -> Option<crate::norays::Work> {
+        use crate::norays::{Seen, WENT, Work, before_air};
+        let (image, ..) = self.reflections(p)?;
+        let t = p.stages.first()?.translated();
+        let went = t.used.iter().find(|u| {
+            u.kind == ResourceType::Srv && u.root == RootType::Table && u.lower_bound == WENT
+        })?;
+        let Some(&Root::Table(table)) = self.compute.get(usize::from(went.slot)) else {
             return None;
         };
-        Some(Work::Miss { depth, image })
+        let went = crate::descriptor::view(table + u64::from(went.table_offset_dwords) * 4)?;
+        let before = before_air(&image)?;
+        Some(Work::PutBack { image, before, went: Seen::Title(went) })
     }
 
     /// The picture's depth, for an image of reflections of `size` (half the

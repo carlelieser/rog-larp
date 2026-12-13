@@ -26,6 +26,14 @@
 //!   lists of rays that found nothing are the title's, and in place of the
 //!   sky's light they get the estimate along the reflected direction
 //!   ([`Role::Miss`]). What the screen's own march found is untouched;
+//! - the title puts the air between a surface and what it reflects into the
+//!   reflection: for a ray that found nothing, all the fog out to twice the
+//!   far plane. With every ray one of those, a bar's floor, tables and guests
+//!   mirrored kilometres of fog. The program that does it
+//!   (`CS_ResolveVolumetrics_*`) runs for what the screen's march found, and
+//!   where no ray found anything the light from before it is put back
+//!   ([`Role::Air`]); the one that gives such rays sky and fog at once
+//!   (`CS_RayMiss_Volumetrics_*`) is stood in for as the plain one is;
 //! - the reflections of see-through surfaces the title traces no ray for
 //!   take the light of the caches' probes, and the sky's where there is none
 //!   (`CS_DeferredFallbacksAlpha_SkyProbe_*`). Here there never is one, so a
@@ -73,7 +81,7 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::s;
+use windows::core::{Interface, s};
 
 use crate::host::{HostList, host};
 
@@ -120,6 +128,8 @@ pub(crate) enum Role {
     /// Gives reflection rays that found nothing the sky's light: the
     /// estimate in its place, but for water.
     Miss,
+    /// Run, and what it made of reflections whose ray found nothing undone.
+    Air,
     /// Run, and the sky's light it gives see-through surfaces written over
     /// with the estimate.
     Sky,
@@ -166,8 +176,13 @@ fn named(name: &[u8]) -> Option<Role> {
     if name.starts_with(b"CS_DeferredFallbacksAlpha_SkyProbe_") {
         return Some(Role::Sky);
     }
-    // `CS_RayMiss_` and the eight hex digits of a variant: not the volumes'.
+    if name.starts_with(b"CS_ResolveVolumetrics_") {
+        return Some(Role::Air);
+    }
+    // `CS_RayMiss_`, for the one with the fog `Volumetrics_`, and the eight
+    // hex digits of a variant.
     if let Some(variant) = name.strip_prefix(b"CS_RayMiss_") {
+        let variant = variant.strip_prefix(b"Volumetrics_").unwrap_or(variant);
         let hex = variant.len() > 8 && variant[..8].iter().all(u8::is_ascii_hexdigit) && variant[8] == b'_';
         return hex.then_some(Role::Miss);
     }
@@ -203,9 +218,11 @@ pub(crate) const FLAGS: u32 = 246;
 pub(crate) const DEPTH: u32 = 59;
 /// Where `CS_CacheScreenSpaceRadiance` writes (slot and place).
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
-/// Where the miss program writes the reflected light (half the picture's
-/// size).
-pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
+/// The register of the image of reflected light (half the picture's size) in
+/// the miss programs and the one of the air, and in the latter that of how
+/// far each ray went: below 0 if it found nothing.
+pub(crate) const REFLECTIONS: u32 = 31;
+pub(crate) const WENT: u32 = 388;
 /// Places of the scene's depth in the table the reflections' programs have at
 /// slot 0: as the scene has it, and a copy with a flag in its sign.
 const SCENE_DEPTHS: [u32; 2] = [752, 808];
@@ -466,6 +483,25 @@ pub(crate) fn depth_read(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
         DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT => Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
         _ => None,
     }
+}
+
+/// The frame, the image and the scene's depth the miss programs' stand-in
+/// last wrote by, for each kind of surfaces.
+static MISSED: Mutex<[(u64, usize, usize); 2]> = Mutex::new([(u64::MAX, 0, 0); 2]);
+
+fn missed_by(image: &ID3D12Resource, depth: &ID3D12Resource) -> (u64, usize, usize) {
+    (crate::queue::presented(), image.as_raw() as usize, depth.as_raw() as usize)
+}
+
+/// Whether this frame's reflections off `surfaces` in `image` have the
+/// estimate already: the title has two miss programs and may run both.
+pub(crate) fn missed_already(surfaces: u32, image: &ID3D12Resource, depth: &ID3D12Resource) -> bool {
+    MISSED.lock().unwrap_or_else(|e| e.into_inner())[surfaces as usize & 1] == missed_by(image, depth)
+}
+
+/// Says that they have it.
+pub(crate) fn note_missed(surfaces: u32, image: &ID3D12Resource, depth: &ID3D12Resource) {
+    MISSED.lock().unwrap_or_else(|e| e.into_inner())[surfaces as usize & 1] = missed_by(image, depth);
 }
 
 const SOURCE: &str = r#"
@@ -788,6 +824,20 @@ void gather(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef AIR
+// The reflections before the title puts the air into them, and how far each
+// ray went (below 0: it found nothing).
+RWTexture2D<float3> reflected : register(u0);
+RWTexture2D<float3> before : register(u3);
+Texture2D<float> went : register(t1);
+[numthreads(8, 8, 1)]
+void save_light(uint3 at : SV_DispatchThreadID) { before[at.xy] = reflected[at.xy]; }
+[numthreads(8, 8, 1)]
+void put_back(uint3 at : SV_DispatchThreadID) {
+    if (went.Load(int3(at.xy, 0)) < 0.0) reflected[at.xy] = before[at.xy];
+}
+#endif
+
 #ifdef REFLECT
 RWTexture2D<float3> reflected : register(u0);
 #ifdef SKY
@@ -1026,6 +1076,8 @@ struct Pass {
     reflect: ID3D12PipelineState,
     /// The same for see-through surfaces, their depth as integers or floats.
     sky: [ID3D12PipelineState; 2],
+    /// Around the program of the air: keeps the reflections, puts them back.
+    air: [ID3D12PipelineState; 2],
     cells: ID3D12Resource,
     points: ID3D12Resource,
     /// The probes lent ([`lent`]), their sight, of one texel, and what they
@@ -1087,13 +1139,13 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
     )
 }
 
-/// A texture of one row for what the probes lent see. Read by programs of
-/// lists of any queue, so in no state of its own.
-fn row(device: &ID3D12Device, width: u64, format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
+/// A texture of the layer's own, as for what the probes lent see. Used by
+/// programs of lists of any queue, so in no state of its own.
+fn image(device: &ID3D12Device, width: u64, height: u32, format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: width,
-        Height: 1,
+        Height: height,
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: format,
@@ -1140,6 +1192,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         pipeline(&["REFLECT", "SKY"], s!("reflect_light"))?,
         pipeline(&["REFLECT", "SKY", "FLOATS"], s!("reflect_light"))?,
     ];
+    let air = [pipeline(&["AIR"], s!("save_light"))?, pipeline(&["AIR"], s!("put_back"))?];
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // SAFETY: plain heap creation and queries.
@@ -1165,11 +1218,12 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         reflect,
         sky,
+        air,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         probe: made(PROBE_BYTES)?,
-        sight: row(device, 1, DXGI_FORMAT_R32_FLOAT)?,
-        looks: row(device, 3, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
+        sight: image(device, 1, 1, DXGI_FORMAT_R32_FLOAT)?,
+        looks: image(device, 3, 1, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
         views,
         cpu,
         gpu,
@@ -1214,6 +1268,38 @@ pub(crate) enum Work {
     /// The light of see-through surfaces, with their own depth and what is
     /// asked for each texel.
     Sky { depth: ID3D12Resource, surface: ID3D12Resource, asked: ID3D12Resource, image: ID3D12Resource },
+    /// The reflections before the air is put into them, kept in `before`
+    /// ([`before_air`]).
+    Save { image: ID3D12Resource, before: ID3D12Resource },
+    /// And put back after it where `went` is below 0.
+    PutBack { image: ID3D12Resource, before: ID3D12Resource, went: Seen },
+}
+
+/// A texture to keep `of`'s texels in between two programs of one list.
+pub(crate) fn before_air(of: &ID3D12Resource) -> Option<ID3D12Resource> {
+    struct Kept(Vec<ID3D12Resource>);
+    // SAFETY: D3D12 resources are free-threaded.
+    unsafe impl Send for Kept {}
+    static KEPT: Mutex<Kept> = Mutex::new(Kept(Vec::new()));
+    // SAFETY: live resources.
+    let shape = |r: &ID3D12Resource| unsafe {
+        let d = r.GetDesc();
+        (d.Width, d.Height, d.Format)
+    };
+    let wanted = shape(of);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = kept.0.iter().find(|r| shape(r) == wanted) {
+        return Some(found.clone());
+    }
+    let made = image(&host()?.device, wanted.0, wanted.1, wanted.2)
+        .inspect_err(|e| once!(error = %e, "ray tracing off: no texture to keep the reflections in"))
+        .ok()?;
+    // A change of the render size leaves the old ones to the lists in flight.
+    if kept.0.len() >= 4 {
+        kept.0.remove(0);
+    }
+    kept.0.push(made.clone());
+    Some(made)
 }
 
 /// Whether the slow mean has been written.
@@ -1240,6 +1326,8 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
         Work::Sky { depth, surface, asked, image } => {
             (3, REFLECTED, Some(depth), Some(surface), [Some(image), Some(asked), None, None])
         }
+        Work::Save { image, before } => (4, 0.0, None, None, [Some(image), Some(before), None, None]),
+        Work::PutBack { image, before, .. } => (5, 0.0, None, None, [Some(image), Some(before), None, None]),
     };
     let Some(first) = images[0] else {
         return false;
@@ -1253,7 +1341,7 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
             None => return false,
         },
     };
-    static SAID: Mutex<[bool; 4]> = Mutex::new([false; 4]);
+    static SAID: Mutex<[bool; 6]> = Mutex::new([false; 6]);
     if !std::mem::replace(&mut SAID.lock().unwrap_or_else(|e| e.into_inner())[which], true) {
         tracing::info!(
             what = [
@@ -1261,6 +1349,8 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
                 "writes the indirect light",
                 "writes the reflected light",
                 "writes see-through surfaces' reflected light",
+                "keeps the reflections before the air is put into them",
+                "puts back the reflections whose rays found nothing",
             ][which],
             width = of.Width,
             height = of.Height,
@@ -1341,6 +1431,8 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
             "layer: light estimate, surfaces",
             "layer: light estimate, reflections",
             "layer: light estimate, see-through surfaces",
+            "layer: light estimate, reflections kept",
+            "layer: light estimate, reflections put back",
         ][which]
             .into()
     });
@@ -1365,6 +1457,22 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
             None => flags.map_or(DXGI_FORMAT_R8G8B8A8_UINT, |f| f.GetDesc().Format),
         };
         host.device.CreateShaderResourceView(flags, Some(&shader_view(flags_format)), cpu(1));
+        if let Work::PutBack { went, .. } = work {
+            match went {
+                Seen::Title(view) => match crate::descriptor::host::title_view(view, cpu(1)) {
+                    Some(resource) => list.keep(&resource),
+                    None => {
+                        once!(view = ?view, "ray tracing off: no view of how far reflections' rays went, the fog stays in them");
+                        return false;
+                    }
+                },
+                #[cfg(test)]
+                Seen::Whole(texture) => {
+                    host.device.CreateShaderResourceView(texture, None, cpu(1));
+                    list.keep(texture);
+                }
+            }
+        }
         for (i, image) in images.iter().enumerate() {
             let format = image.map_or(of.Format, |r| r.GetDesc().Format);
             let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -1427,6 +1535,8 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
             // before the resolve, and to gather them twice costs more than
             // a frame's lag in a reflection shows.
             Work::Miss { .. } => run(&pass.reflect, wide, high),
+            Work::Save { .. } => run(&pass.air[0], wide, high),
+            Work::PutBack { .. } => run(&pass.air[1], wide, high),
             Work::Sky { .. } => run(&pass.sky[usize::from(surface.is_some_and(|(_, floats)| floats))], wide, high),
         }
     }
@@ -1458,11 +1568,13 @@ mod tests {
             assert_eq!(role(resolve), Some(Role::Resolve));
         }
         assert_eq!(role("CS_CacheScreenSpaceRadiance_eed2fc35_Wrapped"), Some(Role::Radiance));
-        assert_eq!(role("CS_RayMiss_de6b91a6_Wrapped"), Some(Role::Miss));
+        for miss in ["CS_RayMiss_de6b91a6_Wrapped", "CS_RayMiss_Volumetrics_3c5d8c00_Wrapped"] {
+            assert_eq!(role(miss), Some(Role::Miss), "{miss}");
+        }
+        assert_eq!(role("CS_ResolveVolumetrics_a82a83f4_Wrapped"), Some(Role::Air));
         assert_eq!(role("CS_DeferredFallbacksAlpha_SkyProbe_99ec4412_Wrapped"), Some(Role::Sky));
         for run in [
             "CS_DeferredFallbacksWater_SkyProbe_05c8acba_Wrapped",
-            "CS_RayMiss_Volumetrics_3c5d8c00_Wrapped",
             "CS_Primary_ResetVirtualTable_1ba1bef2_Wrapped",
             "CS_Primary_GenerateArgs_dd7b4baa_Wrapped",
             "CS_IrradianceCache_GenerateShaderBins_700a079e_Wrapped",
@@ -1541,6 +1653,8 @@ mod tests {
             ("#define RAISE\n#define FAR\n", s!("raise")),
             ("#define RAISE\n#define PACKED\n", s!("raise")),
             ("#define RAISE\n", s!("raise")),
+            ("#define AIR\n", s!("save_light")),
+            ("#define AIR\n", s!("put_back")),
             ("#define REFLECT\n", s!("reflect_light")),
             ("#define REFLECT\n#define SKY\n", s!("reflect_light")),
             ("#define REFLECT\n#define SKY\n#define FLOATS\n", s!("reflect_light")),
@@ -1681,6 +1795,17 @@ mod tests {
             if y < sky { 0 } else { (-0.1f32 / 4.0).to_bits() }
         });
         let [by_water, by_signed] = [0; 2].map(|_| filled(DXGI_FORMAT_R11G11B10_FLOAT, half, true, &|_, _| 0));
+        // Reflections, what fog makes of them, and rays that found something
+        // 0 and 3 m away in the left half, and nothing in the right.
+        let (light_before, foggy) = (0x3c0, 0x1e0 << 22);
+        let aired = filled(DXGI_FORMAT_R11G11B10_FLOAT, half, true, &|_, _| light_before);
+        let fog = filled(DXGI_FORMAT_R11G11B10_FLOAT, half, true, &|_, _| foggy);
+        let after_air = filled(DXGI_FORMAT_R11G11B10_FLOAT, half, true, &|_, _| 0);
+        let before = before_air(&aired).expect("a texture to keep them in");
+        assert_eq!(before_air(&fog).as_ref(), Some(&before), "one for each size and format");
+        let went = filled(DXGI_FORMAT_R32_FLOAT, half, false, &|x, y| {
+            (if x >= WIDE / 4 { -1.0f32 } else if y & 1 == 0 { 0.0 } else { 3.0 }).to_bits()
+        });
         // An exposure of 2, and readers that multiply a probe by 4.
         let (exposure, data) = host.upload_buffer(Pool::Upload, 16).expect("an upload buffer");
         // SAFETY: inside the mapped buffer.
@@ -1699,6 +1824,10 @@ mod tests {
             Work::Miss { depth: dry, image: by_water.clone() },
             Work::Miss { depth: signed, image: by_signed.clone() },
             Work::Sky { depth, surface, asked, image: mirrored.clone() },
+            // The title's program of the air, between the two: fog over all.
+            Work::Save { image: aired.clone(), before: before.clone() },
+            Work::Save { image: fog, before: after_air.clone() },
+            Work::PutBack { image: after_air.clone(), before, went: Seen::Whole(went) },
         ] {
             let list = host.new_list().unwrap();
             assert!(record(&list, &work));
@@ -1777,6 +1906,10 @@ mod tests {
         let (probes, rays) = (mirrored[(200 * WIDE / 2 + 50) as usize], mirrored[(200 * WIDE / 2 + 400) as usize]);
         assert!(probes & 0x7ff > 0x200 && probes >> 22 == 0, "the sky is still in it: {probes:#x}");
         assert_eq!(rays, blue, "a texel of the rays' was written");
+        for (i, &v) in read(&after_air, half).iter().enumerate() {
+            let found = (i as u32 % half.0) < WIDE / 4;
+            assert_eq!(v, if found { foggy } else { light_before }, "the air at texel {i}");
+        }
     }
 
     /// A slot of the title's shows the layer's texture only where the view the
