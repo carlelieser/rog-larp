@@ -164,8 +164,14 @@
 //! what is in use and not free space fits under the target with the
 //! reserve, which the next textures take. With the use past the target
 //! from other pools that asks for more free space than the reserve, down
-//! to nothing kept: a heap all of whose textures went is given back to the
-//! system by the allocator. The measure is the heaps' free space and not
+//! to [`KEPT_PAST_TARGET`] kept, as long as the heaps have that much free
+//! besides: a heap goes back to the system only when all its textures went,
+//! so the last of the kept ones lie in memory the heaps hold anyway, and
+//! what was dropped last is what is asked for again soonest. The bound is
+//! one of kept bytes, not of free space alone: a heap made for a texture
+//! that fits nowhere is free space too, which the kept side would fill, so
+//! that the next texture needs another heap. Past the system's own budget
+//! nothing stays kept. The measure is the heaps' free space and not
 //! the system's figure alone, because a dropped texture's piece goes back
 //! to its heap and the heap stays while a texture is in it: the memory in
 //! use does not fall at once, and dropping while it is above a limit
@@ -1890,7 +1896,7 @@ impl Store {
         };
         let Some([heaps, taken]) = heap_bytes else { return };
         let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        while must_drop(self.kept_bytes, free, asked, f.used > f.system) {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
         }
@@ -1918,6 +1924,17 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// What stays kept while the card is past the layer's target, and the free
+/// space of the heaps it leaves then (module comment, "The limit").
+const KEPT_PAST_TARGET: u64 = 64 << 20;
+
+/// Whether the least recently kept texture goes: `kept` bytes are kept, the
+/// heaps have `free` bytes and the target asks for `asked`. `short`: the use
+/// is past the system's own budget.
+fn must_drop(kept: u64, free: u64, asked: u64, short: bool) -> bool {
+    free < asked && (short || kept > KEPT_PAST_TARGET || free < KEPT_PAST_TARGET)
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling,
@@ -1950,7 +1967,41 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{KEPT_PAST_TARGET, kept_limit, must_drop, parse_kept_cap};
+
+    const MB: u64 = 1 << 20;
+
+    /// What is left of `kept` bytes, in textures of 1 MB, with `free` bytes free.
+    fn left(mut kept: u64, mut free: u64, asked: u64, short: bool) -> u64 {
+        while kept > 0 && must_drop(kept, free, asked, short) {
+            kept -= MB;
+            free += MB;
+        }
+        kept
+    }
+
+    #[test]
+    fn past_the_target_the_last_dropped_stay_in_space_the_heaps_have() {
+        // 820 MB asked for, as a 4096 MB budget with 4500 MB in use asks.
+        assert_eq!(left(300 * MB, 250 * MB, 820 * MB, false), KEPT_PAST_TARGET);
+        assert_eq!(left(40 * MB, 250 * MB, 820 * MB, false), 40 * MB);
+        // The next textures' space comes first.
+        assert_eq!(left(64 * MB, 34 * MB, 820 * MB, false), 34 * MB);
+        assert_eq!(left(20 * MB, 10 * MB, 820 * MB, false), 0);
+        // Heaps made since are not filled with kept textures.
+        assert_eq!(left(400 * MB, 2048 * MB, 4096 * MB, false), KEPT_PAST_TARGET);
+    }
+
+    #[test]
+    fn past_the_systems_budget_nothing_stays_kept() {
+        assert_eq!(left(300 * MB, 250 * MB, 820 * MB, true), 0);
+    }
+
+    #[test]
+    fn under_the_target_only_the_space_asked_for_is_made() {
+        assert_eq!(left(300 * MB, 250 * MB, 0, false), 300 * MB);
+        assert_eq!(left(300 * MB, 200 * MB, 256 * MB, false), 244 * MB);
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
