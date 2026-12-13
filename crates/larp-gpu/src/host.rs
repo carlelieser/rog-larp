@@ -12074,12 +12074,12 @@ impl Host {
         })
     }
 
-    /// Whether host queue `of` has at least two signals' worth of work the
-    /// card has not done: it will not run dry while one submission is
-    /// prepared in one piece.
-    fn behind_by_two(&self, of: usize) -> bool {
+    /// The last value host queue `of`'s fence was signalled to, and the one
+    /// the card has reached.
+    fn signals(&self, of: usize) -> (u64, u64) {
         // SAFETY: a plain query.
-        self.signalled[of].load(Ordering::Acquire) >= unsafe { self.fences[of].GetCompletedValue() }.saturating_add(2)
+        let done = unsafe { self.fences[of].GetCompletedValue() };
+        (self.signalled[of].load(Ordering::Acquire), done)
     }
 
     /// Whether host queue `of` still has work signalled above `floor` that

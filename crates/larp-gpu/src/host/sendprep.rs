@@ -7,7 +7,8 @@
 //! no other submission path (`drain_held`, `execute_own`, `watch_values`, or the
 //! other queue) can interleave between groups or invalidate the `LINE` snapshot.
 //!
-//! Only while the card may run dry meanwhile (`Host::behind_by_two`).
+//! Only while the card may run dry before the whole is prepared ([`Pace`]): a
+//! split gives it more and smaller jobs.
 //!
 //! A cut between `lists[..j]` and `lists[j..]` is taken only when the suffix
 //! cannot invalidate or depend on the prefix's preparation:
@@ -20,6 +21,9 @@
 //! - No non-carded `Shadow` refreshed in both the prefix and the suffix
 //!   (preventing write-after-read into host-readable shadow memory while the
 //!   prefix is still executing on the GPU).
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::object::This;
 
@@ -45,6 +49,65 @@ fn page_align(from: usize, to: usize) -> (usize, usize) {
     let a = from & !mask;
     let b = to.saturating_add(mask) & !mask;
     (a, b.max(a))
+}
+
+/// How long a host queue's work lasts and how long preparing takes, as they
+/// were lately.
+#[derive(Default)]
+struct Pace {
+    /// When the queue's fence was looked at last, and its value then.
+    seen: Option<(Instant, u64)>,
+    /// Microseconds from one signal reached to the next (0: not known).
+    signal: f64,
+    /// Microseconds of preparing to a unit of weight (0: not known).
+    unit: f64,
+}
+
+/// Per host queue; taken under the submission lock, for sums alone.
+static PACE: [Mutex<Pace>; 2] = [const { Mutex::new(Pace { seen: None, signal: 0.0, unit: 0.0 }) }; 2];
+
+/// The time between two looks at a fence that count for [`Pace::signal`]: a
+/// frame or so at least, so that what one signal is worth averages out, and no
+/// stretch in which the title stood still.
+const LOOKS: std::ops::Range<Duration> = Duration::from_millis(40)..Duration::from_millis(400);
+
+/// The card's work must last this many times as long as preparing is expected
+/// to take.
+const MARGIN: f64 = 1.5;
+
+fn eased(old: f64, new: f64) -> f64 {
+    if old == 0.0 { new } else { old + (new - old) / 8.0 }
+}
+
+impl Pace {
+    /// The queue's fence has the value `done` at `now`.
+    fn looked(&mut self, now: Instant, done: u64) {
+        let Some((at, before)) = self.seen else {
+            self.seen = Some((now, done));
+            return;
+        };
+        let passed = now.saturating_duration_since(at);
+        if passed < LOOKS.start {
+            return;
+        }
+        if passed < LOOKS.end && done > before {
+            self.signal = eased(self.signal, passed.as_micros() as f64 / (done - before) as f64);
+        }
+        self.seen = Some((now, done));
+    }
+
+    /// A submission of `weight` took `took` to prepare and send.
+    fn prepared(&mut self, weight: u64, took: Duration) {
+        self.unit = eased(self.unit, took.as_micros() as f64 / weight.max(1) as f64);
+    }
+
+    /// Whether the card has work until a submission of `weight` is prepared,
+    /// with `left` signals not reached (the first of them may be about to be).
+    fn covers(&self, left: u64, weight: u64) -> bool {
+        self.signal > 0.0
+            && self.unit > 0.0
+            && left.saturating_sub(1) as f64 * self.signal >= weight as f64 * self.unit * MARGIN
+    }
 }
 
 #[derive(Default)]
@@ -264,32 +327,20 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
     bounds
 }
 
-/// Cheap zero-allocation weight pre-check: returns `true` only if `hosts`
-/// reaches `MIN_WEIGHT`, stopping as soon as the threshold is crossed so small
-/// submissions skip cloning `line` and allocating per-list `Summary` vectors.
-fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
+/// What preparing `hosts` weighs, as [`Summary`] counts it, with nothing cloned
+/// or allocated.
+fn weight_of(hosts: &[Vec<&super::HostList>]) -> u64 {
     let mut weight = 0u64;
-    for group in hosts {
-        for h in group {
-            let d = h.deferred();
-            weight += 1 + d.copies.len() as u64;
-            if weight >= MIN_WEIGHT {
-                return true;
-            }
-            for step in &d.copies {
-                match step {
-                    &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
-                        weight += (len >> 16) as u64;
-                        if weight >= MIN_WEIGHT {
-                            return true;
-                        }
-                    }
-                    _ => {}
-                }
+    for h in hosts.iter().flatten() {
+        let d = h.deferred();
+        weight += 1 + d.copies.len() as u64;
+        for step in &d.copies {
+            if let &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) = step {
+                weight += (len >> 16) as u64;
             }
         }
     }
-    false
+    weight
 }
 
 /// Splits `lists` into safe closed groups when worthwhile and sends each group
@@ -304,18 +355,24 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }
-    // The card has work of ours until this submission is prepared: a split
-    // would only give it more and smaller jobs.
-    if host.behind_by_two(queue) {
-        super::ahead::count(super::ahead::Count::Whole, 1);
-        let (taken, order) = crate::list::detach(lists);
-        return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
-    }
+    let pace = || PACE[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let began = Instant::now();
+    let (signalled, done) = host.signals(queue);
+    pace().looked(began, done);
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    if !reaches_min_weight(&hosts) {
+    let weight = weight_of(&hosts);
+    let covered = weight >= MIN_WEIGHT && pace().covers(signalled.saturating_sub(done), weight);
+    if weight < MIN_WEIGHT || covered {
         drop(hosts);
+        if covered {
+            super::ahead::count(super::ahead::Count::Whole, 1);
+        }
         let (taken, order) = crate::list::detach(lists);
-        return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+        let sent = host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+        if covered {
+            pace().prepared(weight, began.elapsed());
+        }
+        return sent;
     }
     let (written, by_copy) = {
         let line = super::line();
@@ -328,12 +385,40 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
         total_lists += host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }
+    pace().prepared(weight, began.elapsed());
     total_lists
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{K_COPY, K_REFRESH, Summary, page_align, plan_bounds};
+    use super::{Duration, Instant, K_COPY, K_REFRESH, Pace, Summary, page_align, plan_bounds};
+
+    /// Signals 4 ms apart cover a submission by how long it takes to prepare,
+    /// not by their number.
+    #[test]
+    fn a_submission_stays_whole_only_while_the_card_has_work_for_as_long() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut pace = Pace::default();
+        assert!(!pace.covers(100, 1), "nothing is known yet");
+        pace.looked(at(0), 10);
+        pace.looked(at(20), 14);
+        assert_eq!(pace.signal, 0.0, "too short a look");
+        pace.looked(at(48), 22);
+        assert_eq!(pace.signal, 4000.0);
+        pace.prepared(1000, Duration::from_millis(5));
+        assert_eq!(pace.unit, 5.0);
+        // 100 units: 0.5 ms. 2000: 10 ms.
+        assert!(pace.covers(2, 100));
+        assert!(!pace.covers(1, 100), "the only signal may be about to be reached");
+        assert!(!pace.covers(2, 2000));
+        assert!(!pace.covers(4, 2000));
+        assert!(pace.covers(5, 2000));
+        // The title stood still, or the fence did: not how long work lasts.
+        pace.looked(at(5000), 23);
+        pace.looked(at(5050), 23);
+        assert_eq!(pace.signal, 4000.0);
+    }
 
     #[test]
     fn splits_independent_heavy_lists_into_groups() {
