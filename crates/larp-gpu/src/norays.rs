@@ -1833,7 +1833,7 @@ mod tests {
         // The room: what it sends back of its light, and a lamp's.
         let mut of_room = 1.0f32;
         let mut last = [0f32; 3];
-        for i in 0..240 {
+        for _ in 0..240 {
             let lit = picture(0.1 + 0.9 * of_room);
             of_room = lit[open(WIDE * 3 / 4, HIGH * 3 / 4)][0];
             last = [last[1], last[2], of_room];
