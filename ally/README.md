@@ -41,7 +41,7 @@ side by side.
 | `LARP_DSTORAGE_WORKERS` | `4` |
 | `LARP_DSTORAGE_STAGING_MB` | `32` |
 | `LARP_RESOLUTION` | `1080p` |
-| `LARP_UPSCALER_SCALE` | `ultra performance` |
+| `LARP_UPSCALER_SCALE` | `performance` |
 | `LARP_FSR_MODEL` | `lite` |
 | `LARP_MEMORY_LINE` | `1` |
 | `LARP_CARD_TIMES` | `0` |
