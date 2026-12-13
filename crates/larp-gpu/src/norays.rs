@@ -57,6 +57,11 @@
 //! between the points of its own depth. It assumes that what is not on the
 //! screen sends out what is, with a slow mean so that a turn of the camera
 //! does not change a room's light at once.
+//!
+//! What a room's picture shows of the open, through a door or a window, lies
+//! behind the wall the opening is in. Its light is kept apart from the
+//! room's: it falls only on what faces it, and has no part in the slow mean,
+//! which would keep it after an elevator's doors have closed.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -424,12 +429,26 @@ cbuffer Set : register(b0) {
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
-// CELLS + 1 on where they are, and last the slow mean without exposure.
+// CELLS + 1 on where they are (the fourth: the distance squared, negative for
+// a cell of the open), and last the slow mean without exposure (the fourth: 1
+// for a mean of all cells, 2 for one of rooms').
 RWStructuredBuffer<float4> cells : register(u1);
 #define MEAN (2 * CELLS + 1)
-// Four a point: red, green and blue, each a mean and a direction; then 1 for
-// a point in the open.
+// Eight a point: red, green and blue, each a mean and a direction; then 1 for
+// a point in the open. Of a point in a room these are the room's light; then
+// come the open's red, green and blue as it sees them, and the share of what
+// is around it that the open is, each a sum and a direction.
+#define POINT 8
 RWStructuredBuffer<float4> points : register(u2);
+// How much of such a sum falls on a surface of normal `n`: none from behind it.
+float facing(float4 s, float3 n) { return 1.7 * max(dot(s.xyz, n) + 0.3 * s.w, 0.0); }
+// A room's light `found` with the open's along `n` in its part of it.
+float3 with_open(float3 found, float4 red, float4 green, float4 blue, float4 share, float3 n) {
+    float3 of_open = float3(facing(red, n), facing(green, n), facing(blue, n));
+    // Never more than all of what is around: with more a room feeds itself.
+    float part = facing(share, n);
+    return found * (1.0 - min(part, 1.0)) + of_open / max(part, 1.0);
+}
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // Whether a channel is infinite or no number, by its bits: Wine's compiler has no `isinf`.
@@ -531,17 +550,28 @@ void keep(uint3 at : SV_DispatchThreadID) {
 }
 [numthreads(1, 1, 1)]
 void mean() {
-    float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    // The rooms' cells, by where the frame before had them; all of them while
+    // no room has been seen.
+    float3 sum = 0, rooms = 0;
+    uint count = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        sum += cells[i].rgb;
+        if (cells[CELLS + 1 + i].w >= 0.0) { rooms += cells[i].rgb; count++; }
+    }
     float4 was = cells[MEAN];
-    float3 now = sum / CELLS;
+    bool room = follow < 1.0 && count >= CELLS / 50;
+    bool of_rooms = follow < 1.0 && was.a > 1.5;
+    float3 now = room ? rooms / count : sum / CELLS;
     // Without the exposure, so that its changes are none of the light's.
     float y = (has & 4) != 0 && exposure[0].y > 0.0 ? exposure[0].y : 1.0;
     now /= y;
     // `follow` is 1 for the first mean: the buffer is new and its contents
     // undefined, so the mean before is not read at all.
-    float3 kept = follow < 1.0 && was.a > 0.0 ? lerp(was.rgb, now, follow) : now;
-    cells[MEAN] = float4(kept, 1.0);
+    // A room's mean takes the place of one of all cells at once, and stays
+    // while no room is in view.
+    float3 kept = follow < 1.0 && was.a > 0.0 && room == of_rooms ? lerp(was.rgb, now, follow) : now;
+    if (of_rooms && !room) kept = was.rgb;
+    cells[MEAN] = float4(kept, room || of_rooms ? 2.0 : 1.0);
     cells[CELLS] = float4(kept * y, 1.0);
 }
 #endif
@@ -596,8 +626,13 @@ void lend_far() {
 [numthreads(8, 4, 1)]
 void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
-    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+    int2 texel = int2((float2(at.xy) + 0.5) * size / float2(CX, CY));
+    float3 p = seen(texel, size);
+    float far_off = p.z * p.z;
+#ifdef FAR
+    if (open_at(texel)) far_off = -far_off;
+#endif
+    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, far_off);
 }
 #endif
 
@@ -606,7 +641,7 @@ void place(uint3 at : SV_DispatchThreadID) {
 void gather(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     int2 texel = int2((float2(at.xy) + 0.5) * size / float2(PX, PY));
-    uint at0 = (at.y * PX + at.x) * 4;
+    uint at0 = (at.y * PX + at.x) * POINT;
 #ifdef FAR
     if (open_at(texel)) {
         // The map's light as a mean and a direction in the camera's axes.
@@ -619,20 +654,31 @@ void gather(uint3 at : SV_DispatchThreadID) {
         points[at0 + 1] = float4(mul(axes, float3(o.c[1].w, o.c[1].g, o.c[2].g)) * to, mean.g);
         points[at0 + 2] = float4(mul(axes, float3(o.c[2].w, o.c[1].b, o.c[2].b)) * to, mean.b);
         points[at0 + 3] = 1.0;
+        for (uint k = 4; k < POINT; k++) points[at0 + k] = 0.0;
         return;
     }
 #endif
     float3 p = seen(texel, size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
-    float whole = 0;
-    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    // A little of the mean, for a point that sees nothing of its room.
+    float whole = 1e-3;
+    float3 toward = 0, light = cells[CELLS].rgb * whole, red = 0, green = 0, blue = 0;
+    float4 out_red = 0, out_green = 0, out_blue = 0, out_share = 0;
     for (uint i = 0; i < CELLS; i++) {
         float4 c = cells[CELLS + 1 + i];
         float3 L = cells[i].rgb;
         float3 d = c.xyz - p;
         float dd = dot(d, d);
-        float w = c.w / (dd + r2);
+        float w = abs(c.w) / (dd + r2);
         float3 dir = d / sqrt(dd + 0.25 * r2);
+        if (c.w < 0.0) {
+            float4 one = w * float4(dir, 1.0);
+            out_share += one;
+            out_red += one * L.r;
+            out_green += one * L.g;
+            out_blue += one * L.b;
+            continue;
+        }
         whole += w;
         toward += w * dir;
         light += w * L;
@@ -640,7 +686,11 @@ void gather(uint3 at : SV_DispatchThreadID) {
         green += w * L.g * dir;
         blue += w * L.b * dir;
     }
-    whole = max(whole, 1e-6);
+    float all = whole + out_share.w;
+    points[at0 + 4] = out_red / all;
+    points[at0 + 5] = out_green / all;
+    points[at0 + 6] = out_blue / all;
+    points[at0 + 7] = out_share / all;
     light /= whole;
     toward /= whole;
     points[at0 + 3] = 0.0;
@@ -699,17 +749,21 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
-    float4 sr = 0, sg = 0, sb = 0;
+    float4 sr = 0, sg = 0, sb = 0, open_r = 0, open_g = 0, open_b = 0, open_s = 0;
     float sum = 0, out_there = 0;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-        uint at0 = (q.y * PX + q.x) * 4;
+        uint at0 = (q.y * PX + q.x) * POINT;
         sr += wgt * points[at0];
         sg += wgt * points[at0 + 1];
         sb += wgt * points[at0 + 2];
+        open_r += wgt * points[at0 + 4];
+        open_g += wgt * points[at0 + 5];
+        open_b += wgt * points[at0 + 6];
+        open_s += wgt * points[at0 + 7];
         out_there += wgt * points[at0 + 3].x;
         sum += wgt;
     }
@@ -718,7 +772,8 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2 * (1.0 - out_there / sum)) * level;
+    found = lerp(found, cells[CELLS].rgb, 0.2 * (1.0 - out_there / sum));
+    found = with_open(found, open_r / sum, open_g / sum, open_b / sum, open_s / sum, ray) * level;
     reflected[at.xy] = broken(found) ? 0.0 : max(found, 0.0);
 }
 #endif
@@ -753,8 +808,7 @@ float3 along(float4 sr, float4 sg, float4 sb, float3 n) {
     float3 all = float3(sr.w, sg.w, sb.w);
     float3 found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n));
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
-    return broken(found) ? 0.0 : max(found, 0.0);
+    return lerp(found, cells[CELLS].rgb, 0.2);
 }
 
 [numthreads(8, 8, 1)]
@@ -818,22 +872,27 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
-    float4 sr = 0, sg = 0, sb = 0;
+    float4 sr = 0, sg = 0, sb = 0, open_r = 0, open_g = 0, open_b = 0, open_s = 0;
     float sum = 0;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-        uint at0 = (q.y * PX + q.x) * 4;
+        uint at0 = (q.y * PX + q.x) * POINT;
         // In a room, next to a door: the room's points first.
         w *= points[at0 + 3].x > 0.0 ? 0.02 : 1.0;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
         sb += w * points[at0 + 2];
+        open_r += w * points[at0 + 4];
+        open_g += w * points[at0 + 5];
+        open_b += w * points[at0 + 6];
+        open_s += w * points[at0 + 7];
         sum += w;
     }
     sr /= sum; sg /= sum; sb /= sum;
+    open_r /= sum; open_g /= sum; open_b /= sum; open_s /= sum;
     float3 room = 0;
 #ifdef FAR
     if ((has & 3) == 3) {
@@ -844,8 +903,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
         room = broken(room) ? 0.0 : room;
     }
 #endif
-    light[p] = form((along(sr, sg, sb, n) + room) * open);
-    through[p] = form(thin ? along(sr, sg, sb, -n) : 0.0);
+    float3 front = with_open(along(sr, sg, sb, n), open_r, open_g, open_b, open_s, n) * level;
+    float3 behind = with_open(along(sr, sg, sb, -n), open_r, open_g, open_b, open_s, -n) * level;
+    light[p] = form(((broken(front) ? 0.0 : front) + room) * open);
+    through[p] = form(thin && !broken(behind) ? behind : 0.0);
 }
 #endif
 "#;
@@ -853,7 +914,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 2) * 16;
-const POINT_BYTES: u64 = 80 * 45 * 64;
+const POINT_BYTES: u64 = 80 * 45 * 128;
 /// Bytes of the buffer of the probes lent.
 const PROBE_BYTES: u64 = 256;
 /// The views of one use: t0, t1, then u0, u3, u4, u5, then t6, t7, t8.
@@ -868,8 +929,9 @@ struct Pass {
     mean: ID3D12PipelineState,
     lend: ID3D12PipelineState,
     lend_far: ID3D12PipelineState,
-    place: ID3D12PipelineState,
     /// Without the title's light of the open ([`Far`]), and with it.
+    place: [ID3D12PipelineState; 2],
+    /// The same.
     gather: [ID3D12PipelineState; 2],
     /// The same, each with the packed images and with those of floats.
     raise: [[ID3D12PipelineState; 2]; 2],
@@ -977,7 +1039,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline(&["KEEP"], s!("mean"))?;
     let lend = pipeline(&["LEND", "KEEP"], s!("lend"))?;
     let lend_far = pipeline(&["LEND", "FAR"], s!("lend_far"))?;
-    let place = pipeline(&["PLACE"], s!("place"))?;
+    let place = [pipeline(&["PLACE"], s!("place"))?, pipeline(&["PLACE", "FAR"], s!("place"))?];
     let gather = [pipeline(&["GATHER"], s!("gather"))?, pipeline(&["GATHER", "FAR"], s!("gather"))?];
     let raise = [
         [pipeline(&["RAISE", "PACKED"], s!("raise"))?, pipeline(&["RAISE"], s!("raise"))?],
@@ -1063,6 +1125,9 @@ pub(crate) enum Work {
     Sky { depth: ID3D12Resource, surface: ID3D12Resource, asked: ID3D12Resource, image: ID3D12Resource },
 }
 
+/// Whether the slow mean has been written.
+static KEPT: AtomicBool = AtomicBool::new(false);
+
 /// Records the estimate's part for `work` in `list`. It sets a view heap, a
 /// compute root signature and pipelines of its own; false if it recorded
 /// nothing.
@@ -1132,7 +1197,6 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
     words[6] = size[0];
     words[7] = size[1];
     // The first mean is all of the frame's: the buffer before it is new.
-    static KEPT: AtomicBool = AtomicBool::new(false);
     let follow = if which == 0 && !KEPT.swap(true, Ordering::Relaxed) { 1.0f32 } else { 0.04 };
     words[8] = follow.to_bits();
     let exposure = match work {
@@ -1255,8 +1319,8 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
                 }
             }
             Work::Resolve { .. } => {
-                run(&pass.place, 8, 9);
                 let open = usize::from(far.is_some());
+                run(&pass.place[open], 8, 9);
                 run(&pass.gather[open], 80 / 8, 45u32.div_ceil(2));
                 run(&pass.raise[open][usize::from(!packed(of.Format))], wide, high);
                 if far.is_some() && LENT.load(Ordering::Relaxed) {
@@ -1353,6 +1417,7 @@ mod tests {
             ("#define LEND\n#define KEEP\n", s!("lend")),
             ("#define LEND\n#define FAR\n", s!("lend_far")),
             ("#define PLACE\n", s!("place")),
+            ("#define PLACE\n#define FAR\n", s!("place")),
             ("#define GATHER\n", s!("gather")),
             ("#define GATHER\n#define FAR\n", s!("gather")),
             ("#define RAISE\n#define PACKED\n#define FAR\n", s!("raise")),
@@ -1436,7 +1501,7 @@ mod tests {
     #[test]
     #[ignore = "requires D3D12: the card runs the estimate"]
     fn the_estimate_on_the_card() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = alone();
         use crate::hostmem::Pool;
         let host = host().expect("a D3D12 host");
         let filled = |format, (w, h): (u32, u32), write, texel: &dyn Fn(u32, u32) -> u32| {
@@ -1600,6 +1665,13 @@ mod tests {
     /// The estimate's buffers are one set: one test at a time.
     static ONE: Mutex<()> = Mutex::new(());
 
+    /// Until it is dropped no other test runs the estimate, which starts anew.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        KEPT.store(false, Ordering::Relaxed);
+        one
+    }
+
     /// The half `h` as a number.
     fn half(h: u32) -> f32 {
         let size = (1.0 + (h & 0x3ff) as f32 / 1024.0) * ((h >> 10 & 31) as f32 - 15.0).exp2();
@@ -1692,7 +1764,7 @@ mod tests {
     #[test]
     #[ignore = "requires D3D12: the card runs the estimate"]
     fn the_open_keeps_its_light_and_a_room_settles() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = alone();
         use crate::hostmem::Pool;
         let host = host().expect("a D3D12 host");
         // SAFETY: a live buffer.
@@ -1830,15 +1902,122 @@ mod tests {
             let got = dark[open(x, y)];
             assert!(got.iter().zip(wanted).all(|(g, w)| (g - w).abs() < 0.02 * w.max(0.1)), "{got:?} for {wanted:?}");
         }
-        // The room: what it sends back of its light, and a lamp's.
+        // The room: what it sends back of its light, and a lamp's: 1 in the
+        // end, whatever the bright picture before left in the slow mean.
         let mut of_room = 1.0f32;
         let mut last = [0f32; 3];
-        for _ in 0..240 {
+        for _ in 0..800 {
             let lit = picture(0.1 + 0.9 * of_room);
             of_room = lit[open(WIDE * 3 / 4, HIGH * 3 / 4)][0];
             last = [last[1], last[2], of_room];
         }
-        assert!(of_room < 1.2, "the room feeds itself: {of_room}");
+        println!("larp: the room settles at {of_room}");
+        assert!((of_room - 1.0).abs() < 0.05, "the room feeds itself: {of_room}");
         assert!((last[2] - last[0]).abs() < 0.01 * last[2], "{last:?}");
+    }
+
+    /// What the estimate gives the surfaces of a room, by the light of the
+    /// street seen through the doorway of its far wall: that wall beside the
+    /// doorway, the floor before it, and the near part of a side wall.
+    ///
+    /// The room is 6 m wide, 3 m high and 4 m deep before the eye; the street
+    /// is its ground and a front 20 m away, not of a room.
+    fn room_beside_a_street(street: f32) -> [f32; 3] {
+        use crate::hostmem::Pool;
+        const ROOM: f32 = 0.2;
+        let host = host().expect("a D3D12 host");
+        // SAFETY: a live buffer.
+        let gpu_of = |b: &ID3D12Resource| unsafe { b.GetGPUVirtualAddress() };
+        let buffer = |words: &[f32]| {
+            let (up, data) = host.upload_buffer(Pool::Upload, 256).expect("an upload buffer");
+            for (i, w) in words.iter().enumerate() {
+                // SAFETY: inside the mapped buffer.
+                unsafe { data.cast::<f32>().add(i).write(*w) };
+            }
+            up
+        };
+        let (near, tan_y) = (0.1f32, 0.45f32);
+        let tan_x = tan_y * WIDE as f32 / HIGH as f32;
+        // The distance at a place of the picture (0 to 1), and whether it is
+        // the street.
+        let seen_at = |u: f32, v: f32| {
+            let (x, y) = ((u * 2.0 - 1.0) * tan_x, (1.0 - v * 2.0) * tan_y);
+            let z = (3.0 / x.abs().max(1e-6)).min(1.5 / y.abs().max(1e-6)).min(4.0);
+            let door = z == 4.0 && (0.2..1.2).contains(&(x * z)) && y * z < 0.6;
+            if door { ((1.5 / (-y).max(1e-6)).min(20.0), true) } else { (z, false) }
+        };
+        let place = |x: u32, y: u32| seen_at((x as f32 + 0.5) / WIDE as f32, (y as f32 + 0.5) / HIGH as f32);
+        let mut camera = [0f32; 13];
+        (camera[2], camera[3], camera[6], camera[7], camera[11]) = (-near, -1.0, 1.0, -tan_x, tan_y);
+        let camera = buffer(&camera);
+        let exposure = buffer(&[1.0, 1.0, 1.0, 1.0]);
+        let frame = buffer(&[0.5, 0.5, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let map = full(host, DXGI_FORMAT_R32G32B32A32_FLOAT, (16, 16, 7), false, &|_, _, k| [if k == 0 { street } else { 0.0 }; 4]);
+        let stencil = full(host, DXGI_FORMAT_R8G8_UINT, (WIDE, HIGH, 1), false, &|x, y, _| [0u8, if place(x, y).1 { 0 } else { 8 }]);
+        let normals = full(host, DXGI_FORMAT_R8G8B8A8_UNORM, (WIDE, HIGH, 1), false, &|_, _, _| [0u8, 8, 128, 0]);
+        let depth = full(host, DXGI_FORMAT_R32_FLOAT, (WIDE, HIGH, 1), false, &|x, y, _| near / place(x, y).0);
+        let flags = full(host, DXGI_FORMAT_R8G8B8A8_UINT, (WIDE, HIGH, 1), false, &|_, _, _| 0u32);
+        let light = texture(host, DXGI_FORMAT_R32_UINT, (WIDE, HIGH), true);
+        let half_of = |v: f32| ((((v.to_bits() >> 23) - 112) << 10) | (v.to_bits() >> 13 & 0x3ff)) as u16;
+        // Long enough for the slow mean.
+        for _ in 0..150 {
+            let seen = full(host, DXGI_FORMAT_R16G16B16A16_FLOAT, (320, 180, 1), true, &|x, y, _| {
+                let out = seen_at((x as f32 + 0.5) / 320.0, (y as f32 + 0.5) / 180.0).1;
+                let c = half_of(if out { street } else { ROOM });
+                [c, c, c, half_of(1.0)]
+            });
+            for work in [
+                Work::Radiance { image: seen, exposure: Some(gpu_of(&exposure)) },
+                Work::Resolve {
+                    depth: depth.clone(),
+                    flags: Some(flags.clone()),
+                    images: [Some(light.clone()), None, None, None],
+                    far: Some(Far {
+                        views: [Seen::Whole(map.clone()), Seen::Whole(stencil.clone()), Seen::Whole(normals.clone())],
+                        frame: gpu_of(&frame),
+                        camera: gpu_of(&camera),
+                        exposure: gpu_of(&exposure),
+                        room_light: None,
+                    }),
+                },
+            ] {
+                let list = host.new_list().unwrap();
+                assert!(record(&list, &work));
+                list.close();
+                host.execute(&[&list]);
+                list.release();
+            }
+        }
+        let back = host.read_back_buffer(Pool::Upload, u64::from(WIDE * 4 * HIGH)).expect("a readback buffer");
+        let list = host.new_list().unwrap();
+        copy(&list, &light, &back, false);
+        list.close();
+        host.execute(&[&list]);
+        list.release();
+        let at = |x: f32, y: f32, z: f32| {
+            let p = [(x / z / tan_x + 1.0) * 0.5 * WIDE as f32, (1.0 - y / z / tan_y) * 0.5 * HIGH as f32].map(|v| v as u32);
+            // SAFETY: the copy has run; the texel lies in the mapping.
+            let v = unsafe {
+                let mut at = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut at)).unwrap();
+                at.cast::<u32>().add((p[1] * WIDE + p[0]) as usize).read()
+            };
+            (v & 511) as f32 * ((v >> 27) as f32 - 24.0).exp2()
+        };
+        [at(-0.6, 0.0, 4.0), at(0.7, -1.5, 3.6), at(-3.0, 0.0, 3.85)]
+    }
+
+    /// The street behind a room's wall does not light the wall's room side;
+    /// through the doorway it lights the floor.
+    #[test]
+    #[ignore = "requires D3D12: the card runs the estimate"]
+    fn a_street_lights_a_room_through_its_doorway_only() {
+        let _one = alone();
+        let (dark, bright) = (room_beside_a_street(0.2), room_beside_a_street(15.0));
+        println!("larp: dark street {dark:?}, bright street {bright:?}");
+        let more = [0, 1, 2].map(|i| bright[i] / dark[i]);
+        assert!((0.15..0.25).contains(&dark[0]), "the room's own light: {dark:?}");
+        assert!(more[0] < 1.05, "the street lights the wall it is behind: {more:?}");
+        assert!(more[1] > 1.3 && more[2] > 1.3, "no light comes in: {more:?}");
     }
 }
