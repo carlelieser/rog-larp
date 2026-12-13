@@ -397,9 +397,17 @@ fn set_budget(budget: u64) {
 /// title was refused 35 million hand-outs a minute. Never under
 /// [`AUTO_FLOOR`] (the least the title was seen to live with) nor over the
 /// title's own. A budget asked for at launch stays as asked.
+///
+/// Where there is swap to spare, the available memory does not say whether
+/// the machine is short: the system swaps cold pages out and holds the
+/// figure about where it is. What says it is the time its tasks stood still
+/// for memory (`/proc/pressure/memory`), so that decides there
+/// ([`ram_headroom`]).
 struct Adapt {
     at: std::time::Instant,
     refused: u64,
+    /// The system's count of microseconds stalled for memory at `at`.
+    stalled: Option<u64>,
     /// The least and most budget since the last line, and when it was.
     low: u64,
     high: u64,
@@ -416,6 +424,18 @@ const RAISE_ROOM: u64 = 4 * ADAPT_STEP;
 /// The system's available memory kept free. On the Ally at 2400 MB it went
 /// as low as 1855 MB with the session sound.
 const RAM_RESERVE: u64 = 1536 << 20;
+/// The same with [`SWAP_ROOM`] of swap free: what a burst may take before
+/// the system has swapped.
+const RAM_RESERVE_SWAP: u64 = 512 << 20;
+/// The free swap that takes the pool's growth to the title's own budget and
+/// the process's beside it.
+const SWAP_ROOM: u64 = 4 << 30;
+/// Thousandths of the time stalled for memory: under the first the budget
+/// may rise, over the second it falls. A session of 52 minutes on the Ally
+/// with 3.8 GB swapped out stood at 5 at most; a machine whose working set
+/// does not fit is at several hundred.
+const STALLED_CALM: u64 = 10;
+const STALLED_SHORT: u64 = 50;
 /// The GTT kept free under its limit.
 const GTT_RESERVE: u64 = 768 << 20;
 
@@ -436,6 +456,44 @@ fn adapt_step(budget: u64, used: u64, headroom: i64, wanted: bool, floor: u64, c
     to.clamp(floor, ceiling.max(floor))
 }
 
+/// The system's memory left for the pool to grow in, of `available` and
+/// `swap_free` bytes, with `stalled` thousandths of the time since the last
+/// look stalled for memory (none: not known). Negative: the budget falls.
+fn ram_headroom(available: u64, swap_free: u64, stalled: Option<u64>) -> i64 {
+    match stalled {
+        Some(s) if swap_free >= SWAP_ROOM => {
+            let room = available as i64 - RAM_RESERVE_SWAP as i64;
+            if s > STALLED_SHORT {
+                room.min(-1)
+            } else if s >= STALLED_CALM {
+                room.min(0)
+            } else {
+                room
+            }
+        }
+        _ => available as i64 - RAM_RESERVE as i64,
+    }
+}
+
+/// The bytes `/proc/meminfo`'s text gives for `key`.
+fn meminfo(text: &str, key: &str) -> Option<u64> {
+    let kb = text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))?;
+    Some(kb.trim().trim_end_matches("kB").trim().parse::<u64>().ok()? << 10)
+}
+
+/// The microseconds some task was stalled for memory since the start, of
+/// `/proc/pressure/memory`'s text.
+fn stalled_total(text: &str) -> Option<u64> {
+    text.lines().find_map(|l| l.strip_prefix("some "))?.split_once("total=")?.1.trim().parse().ok()
+}
+
+/// The swap left and [`stalled_total`] (none on a kernel without it).
+fn linux_swap() -> (u64, Option<u64>) {
+    let free = std::fs::read_to_string("Z:\\proc\\meminfo").ok().and_then(|t| meminfo(&t, "SwapFree"));
+    let stalled = std::fs::read_to_string("Z:\\proc\\pressure\\memory").ok().and_then(|t| stalled_total(&t));
+    (free.unwrap_or(0), stalled)
+}
+
 /// Linux's figures for [`Adapt`]: the system's available memory, and the
 /// GTT's use and limit of the adapter's DRM device, in bytes.
 fn linux_memory() -> Option<(u64, u64, u64)> {
@@ -443,10 +501,7 @@ fn linux_memory() -> Option<(u64, u64, u64)> {
 }
 
 fn linux_memory_of(dir: &str) -> Option<(u64, u64, u64)> {
-    let available = std::fs::read_to_string("Z:\\proc\\meminfo").ok()?.lines().find_map(|l| {
-        let kb = l.strip_prefix("MemAvailable:")?.trim().trim_end_matches("kB").trim().parse::<u64>().ok()?;
-        Some(kb << 10)
-    })?;
+    let available = meminfo(&std::fs::read_to_string("Z:\\proc\\meminfo").ok()?, "MemAvailable")?;
     let read = |name: &str| std::fs::read_to_string(format!("{dir}{name}")).ok()?.trim().parse::<u64>().ok();
     Some((available, read("mem_info_gtt_used")?, read("mem_info_gtt_total")?))
 }
@@ -531,16 +586,20 @@ pub(crate) fn adapt_tick() {
     let refused_total = REFUSED_TOTAL.load(Relaxed);
     let a = g.get_or_insert_with(|| {
         let (_, budget) = title_use();
-        Adapt { at: now, refused: refused_total, low: budget, high: budget, said: now }
+        Adapt { at: now, refused: refused_total, stalled: linux_swap().1, low: budget, high: budget, said: now }
     });
-    if now.duration_since(a.at) < ADAPT_EVERY {
+    let passed = now.duration_since(a.at);
+    if passed < ADAPT_EVERY {
         return;
     }
     a.at = now;
+    let (swap_free, stalled_now) = linux_swap();
+    let stalled = stalled_now.zip(a.stalled).map(|(to, from)| to.saturating_sub(from) * 1000 / passed.as_micros() as u64);
+    a.stalled = stalled_now;
     let wanted = refused_total > a.refused;
     a.refused = refused_total;
     let Some((available, gtt_used, gtt_total)) = linux_memory() else { return };
-    let headroom = (available as i64 - RAM_RESERVE as i64).min(gtt_total as i64 - gtt_used as i64 - GTT_RESERVE as i64);
+    let headroom = ram_headroom(available, swap_free, stalled).min(gtt_total as i64 - gtt_used as i64 - GTT_RESERVE as i64);
     let (used, budget) = title_use();
     let to = adapt_step(budget, used, headroom, wanted, AUTO_FLOOR, OWN[0].load(Relaxed));
     if to != budget {
@@ -556,6 +615,8 @@ pub(crate) fn adapt_tick() {
             high_mb = a.high >> 20,
             used_mb = used >> 20,
             available_mb = available >> 20,
+            swap_free_mb = swap_free >> 20,
+            stalled_permille = stalled.unwrap_or(0),
             gtt_used_mb = gtt_used >> 20,
             headroom_mb = headroom >> 20,
             "streamed memory: the adaptive pool budget over the last minute"
@@ -1760,6 +1821,52 @@ mod tests {
         // A title's own under the floor leaves the floor.
         assert_eq!(adapt_step(floor, none, room, true, floor, floor - ADAPT_STEP), floor);
         assert_eq!(ADAPT_STEP & 0xFFFF, 0);
+    }
+
+    #[test]
+    fn with_swap_to_spare_the_stalls_decide_and_not_the_available_memory() {
+        const MIB: u64 = 1 << 20;
+        let (floor, ceiling) = (AUTO_FLOOR, 3977 * MIB & !0xFFFF);
+        let step = |available: u64, swap_free: u64, stalled| {
+            let headroom = ram_headroom(available * MIB, swap_free * MIB, stalled);
+            adapt_step(2912 * MIB, 2400 * MIB, headroom, true, floor, ceiling) as i64 - (2912 * MIB) as i64
+        };
+        let one = ADAPT_STEP as i64;
+        // The Ally well into a session: 1074 to 1309 MB available, 8.3 GB of
+        // swap free, next to no stalls. It was held at the floor there.
+        for available in [1074, 1216, 1309] {
+            assert_eq!(step(available, 8300, Some(5)), one, "available {available}");
+        }
+        // Some stalls: held. Many: down, whatever is available.
+        assert_eq!(step(1216, 8300, Some(STALLED_CALM)), 0);
+        assert_eq!(step(6000, 8300, Some(STALLED_SHORT + 1)), -one);
+        // Nearly nothing available: down without waiting for the stalls.
+        assert_eq!(step(500, 8300, Some(0)), -one);
+        // Little swap left, or no count of stalls: the reserve as before.
+        for (swap, stalled) in [(2000, Some(0)), (0, Some(0)), (8300, None)] {
+            assert_eq!(step(1216, swap, stalled), -one);
+            assert_eq!(step(2307, swap, stalled), one);
+        }
+    }
+
+    #[test]
+    fn linux_memory_texts_are_read() {
+        let text = "MemTotal:       11916292 kB\nMemAvailable:    1245184 kB\nSwapCached:  7 kB\nSwapFree:        8499200 kB\n";
+        assert_eq!(meminfo(text, "MemAvailable"), Some(1216 << 20));
+        assert_eq!(meminfo(text, "SwapFree"), Some(8300 << 20));
+        assert_eq!(meminfo(text, "SwapTotal"), None);
+        let text = "some avg10=0.00 avg60=0.00 avg300=0.03 total=15268314\nfull avg10=0.00 avg60=0.00 avg300=0.03 total=13655234\n";
+        assert_eq!(stalled_total(text), Some(15268314));
+        assert_eq!(stalled_total(""), None);
+    }
+
+    /// On a Linux host, through drive Z:.
+    #[test]
+    #[ignore]
+    fn linux_swap_and_stalls_are_there() {
+        let (free, stalled) = linux_swap();
+        println!("swap free {} MB, stalled {stalled:?} us", free >> 20);
+        assert!(stalled.is_some_and(|s| s > 0));
     }
 
     fn sample(system: u64, budget: u64) -> Option<crate::cardmem::Figures> {
