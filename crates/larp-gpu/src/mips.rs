@@ -1630,6 +1630,50 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    dropped: Dropped,
+}
+
+/// How far the kept side fell short: the names dropped, each with the bytes
+/// dropped in all until then. A name asked for again would have been found
+/// had the kept side held the bytes dropped since besides (the least
+/// recently kept go first), so the asks by those bytes say what a larger
+/// one would answer.
+#[derive(Default)]
+struct Dropped {
+    at: HashMap<Name, u64>,
+    order: VecDeque<(Name, u64)>,
+    bytes: u64,
+    /// Since the last line: asks answered from a shown texture, from a kept
+    /// one, and of a name not on the card that was dropped within
+    /// [`DROPPED_WITHIN`] bytes, by them; then all others.
+    asks: [u64; 3 + DROPPED_WITHIN.len()],
+}
+
+/// The bytes dropped since, up to which [`Dropped`] counts an ask: past the
+/// last a name is forgotten.
+const DROPPED_WITHIN: [u64; 4] = [64 << 20, 128 << 20, 256 << 20, 512 << 20];
+
+impl Dropped {
+    fn add(&mut self, name: Name, bytes: u64) {
+        self.bytes += bytes;
+        self.at.insert(name, self.bytes);
+        self.order.push_back((name, self.bytes));
+        let last = DROPPED_WITHIN[DROPPED_WITHIN.len() - 1];
+        while let Some(&(name, at)) = self.order.front().filter(|f| self.bytes - f.1 > last) {
+            self.order.pop_front();
+            // (Dropped again since: that one stands.)
+            if self.at.get(&name) == Some(&at) {
+                self.at.remove(&name);
+            }
+        }
+    }
+
+    /// `name` is asked for and not on the card.
+    fn missed(&mut self, name: Name) {
+        let since = self.at.remove(&name).map(|at| self.bytes - at);
+        let class = since.map_or(DROPPED_WITHIN.len(), |b| DROPPED_WITHIN.partition_point(|&w| w < b));
+        self.asks[2 + class] += 1;
+    }
 }
 
 impl Store {
@@ -1638,6 +1682,7 @@ impl Store {
     /// hashes; none: not on the card (counted).
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
+            self.dropped.missed(name);
             add(NOT_FOUND, 1);
             return None;
         };
@@ -1656,8 +1701,10 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            self.dropped.asks[1] += 1;
             add(FROM_KEPT, 1);
         } else {
+            self.dropped.asks[0] += 1;
             add(FROM_SHOWN, 1);
         }
         s.users += 1;
@@ -1769,6 +1816,7 @@ impl Store {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.dropped.add(name, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
@@ -2610,6 +2658,35 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
 }
 
 #[cfg(test)]
+mod dropped_tests {
+    use super::{Dropped, Name};
+
+    /// An ask is counted by the bytes dropped since its name was, at its
+    /// last drop; one past the widest, or never dropped, with the others.
+    #[test]
+    fn an_ask_is_counted_by_the_bytes_dropped_since() {
+        let name = |index| Name { path: 1, index, first: 0 };
+        let mut d = Dropped::default();
+        let mb = |n: u64| n << 20;
+        d.add(name(1), mb(8));
+        d.add(name(2), mb(64));
+        d.missed(name(1));
+        d.add(name(3), mb(8));
+        d.add(name(2), mb(8));
+        d.add(name(4), mb(124));
+        d.missed(name(2));
+        d.missed(name(3));
+        d.missed(name(9));
+        assert_eq!(d.asks, [0, 0, 1, 1, 1, 0, 1]);
+        d.add(name(5), mb(600));
+        assert_eq!((d.at.len(), d.order.len()), (1, 1));
+        d.missed(name(4));
+        d.missed(name(5));
+        assert_eq!(d.asks, [0, 0, 2, 1, 1, 0, 2]);
+    }
+}
+
+#[cfg(test)]
 mod made_ahead_tests {
     use super::*;
 
@@ -2886,11 +2963,31 @@ pub(crate) fn remade(n: u64) {
     add(SLOTS_REMADE, n);
 }
 
+/// What the kept textures answered since the last line, said once in 60
+/// calls (a call a second).
+fn kept_line() {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if CALLS.fetch_add(1, Relaxed) % 60 != 59 {
+        return;
+    }
+    let [shown, kept, a, b, c, d, new] = with_mips(|m| std::mem::take(&mut m.store.dropped.asks));
+    if shown + kept + a + b + c + d + new == 0 {
+        return;
+    }
+    tracing::info!(
+        "streamed level sets asked for since the last line: {shown} on the card and shown, {kept} on the card and \
+         kept, {} read again that were dropped before ({a} with up to 64 MB dropped since, {b} up to 128, {c} up to \
+         256, {d} up to 512), {new} not dropped lately",
+        a + b + c + d
+    );
+}
+
 /// The periodic line, beside the allocator's (`crate::host`): in a
 /// diagnostics build the handles' counts per frame; in every build the
 /// premises found wrong since the start, when one of the counts moved since
 /// the line last said them.
 pub(crate) fn line(frames: f64) {
+    kept_line();
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
