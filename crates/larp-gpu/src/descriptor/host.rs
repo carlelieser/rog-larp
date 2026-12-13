@@ -1800,6 +1800,34 @@ impl HostHeap {
         self.keep_shown(index, texture);
     }
 
+    /// Makes title slot `index` show `texture`, one of the layer's, in place
+    /// of the view the title wrote there, if `fits` says that view is the one
+    /// meant: whether the slot shows it now. `fits` is asked only of a slot
+    /// that does not. A later write of the title's makes the slot its own
+    /// again.
+    pub(crate) fn lend_texture(&self, index: u32, texture: &ID3D12Resource, fits: impl FnOnce() -> bool) -> bool {
+        use windows::core::Interface;
+        if self.sampler || index >= self.count {
+            return false;
+        }
+        let shown = || {
+            let kept = self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner());
+            kept.as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
+        };
+        if shown() {
+            return true;
+        }
+        if !fits() {
+            return false;
+        }
+        self.apart(index, || {
+            if !shown() {
+                self.texture_at(index, texture);
+            }
+        });
+        true
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
@@ -4225,6 +4253,21 @@ pub(crate) fn preview(hosted: &crate::texevents::Hosted, words: &[u32; 10], by: 
 
 /// Views made ahead by [`preview`].
 pub(crate) static PREVIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The width and height of the 2D texture shader view `view` is of.
+pub(crate) fn texture_size(view: &View) -> Option<[u32; 2]> {
+    const TEXTURE_2D: u32 = 3;
+    match view {
+        // (A resource description's dimension, width and height.)
+        View::Placed(false, resource, _) if resource[0] == TEXTURE_2D => Some([resource[4], resource[6]]),
+        View::Shader(resource, _) => {
+            // SAFETY: a live resource.
+            let desc = unsafe { crate::resource::host_resource(*resource as crate::object::This)?.GetDesc() };
+            (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D).then_some([desc.Width as u32, desc.Height])
+        }
+        _ => None,
+    }
+}
 
 /// A shader view of a texture the title placed in memory itself, as a view
 /// of the resource made for that memory (on first use); one in another

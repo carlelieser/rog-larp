@@ -6973,6 +6973,30 @@ impl State {
             // SAFETY: committed, aligned memory of the title's.
             Some(unsafe { at.read_volatile() } & UNKNOWN_ROOM)
         };
+        // What the probes see, in the slot of the title's image of it. Without
+        // it no probe is lent: the title's image has what was in its memory.
+        let looks = || {
+            let view = crate::descriptor::view(table + u64::from(reader.frame) * 4)?;
+            let (at, len) = crate::descriptor::host::buffer_range(&view)?;
+            let words = at as *const u32;
+            let bytes = crate::norays::FRAME_BYTES;
+            if len < bytes || !words.is_aligned() || !crate::texture::committed(words.cast(), bytes as usize) {
+                return None;
+            }
+            // SAFETY: committed, aligned memory of the title's; `looks` reads
+            // within the structure.
+            let looks = crate::norays::looks(|byte| unsafe { words.byte_add(byte).read_volatile() })?;
+            let title = crate::descriptor::heap(self.heaps[0] as This);
+            let fits = || {
+                let view = title.handle(looks.slot).and_then(crate::descriptor::view);
+                view.and_then(|view| crate::descriptor::host::texture_size(&view)) == Some(looks.size)
+            };
+            host.lend_texture(looks.slot, &lent.looks, fits).then_some(())
+        };
+        if looks().is_none() {
+            once!("ray tracing off: the image of what the world cache's probes see is not where it was, no light lent");
+            return None;
+        }
         let room = room().unwrap_or_else(|| {
             once!("ray tracing off: the room of a see-through surface is not known");
             UNKNOWN_ROOM

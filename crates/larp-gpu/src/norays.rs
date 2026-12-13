@@ -33,9 +33,14 @@
 //!   ([`Role::Sky`]);
 //! - the pixel programs of see-through surfaces look the light around them up
 //!   in the world's cache themselves, and here every look-up found nothing:
-//!   in the shade they were black. They are lent a cache of two probes
+//!   in the shade they were black. They are lent a cache of three probes
 //!   ([`Reader`], [`lent`]): the title's own light of the open at the camera,
-//!   and for rooms the estimate's mean. The title's own cache stays as it is.
+//!   for rooms the estimate's mean, and for what may be in either the light
+//!   around the camera. What such a surface reflects, and all that smoke and
+//!   dust take, is not in the probes' records but in an image of what each
+//!   probe sees ([`Looks`]), which only programs that trace rays fill: the
+//!   lent probes' own is shown in its slot. The title's own cache stays as it
+//!   is.
 //!
 //! In the open the light is the title's, not the estimate ([`Far`]). It
 //! keeps a map of the light around the camera, worked out without rays from
@@ -233,9 +238,19 @@ pub(crate) const PROBES: u32 = 224;
 pub(crate) const CELLS_OF: u32 = 720;
 pub(crate) const SIGHT: u32 = 840;
 
+/// The lent probes. Places in a cache of [`COLUMNS`] probes a row: the light
+/// in the open, that around the camera, and that of the rooms.
+const OPEN: u32 = 0;
+const HERE: u32 = 64;
+const ROOMS: u32 = 127;
+const COLUMNS: u32 = 128;
+
 /// A pixel program that looks the light around it up in the world's cache.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Reader {
+    /// Where the frame's constants are ([`Looks`]): the place in the table of
+    /// slot 0.
+    pub(crate) frame: u32,
     /// Where it reads what it draws: the structure (slot and place) with the
     /// number of its room at [`ROOM`]. It takes the light of no other room's
     /// probes.
@@ -259,20 +274,53 @@ pub(crate) fn reader(used: &[larp_shader::UsedResource]) -> Option<Reader> {
         return None;
     }
     let drawn = views().find(|u| u.slot == 1 && u.stride == 68)?;
-    Some(Reader { drawn: (drawn.slot, drawn.table_offset_dwords) })
+    let frame = views().find(|u| u.slot == 0 && u64::from(u.stride) == FRAME_BYTES)?;
+    Some(Reader { drawn: (drawn.slot, drawn.table_offset_dwords), frame: frame.table_offset_dwords })
+}
+
+/// The image of what each probe sees in every direction, which a [`Reader`]
+/// takes reflected light from (smoke and dust have no other light of the
+/// cache): not a view of its table but a slot of the view heap, by its number
+/// in the frame's constants. The programs that fill the image trace rays.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Looks {
+    pub(crate) slot: u32,
+    /// Its size in texels.
+    pub(crate) size: [u32; 2],
+}
+
+/// In the frame's constants: one over the image's width and height, its slot,
+/// and the texels of a probe's side without the border of one around it.
+const LOOKS_SIZE: usize = 0x550;
+const LOOKS_SLOT: usize = 0x568;
+const LOOKS_SIDE: usize = 0x588;
+
+/// [`Looks`] by the frame's constants `word` reads, if they are of an image
+/// of [`COLUMNS`] probes a row.
+pub(crate) fn looks(word: impl Fn(usize) -> u32) -> Option<Looks> {
+    let size = [word(LOOKS_SIZE), word(LOOKS_SIZE + 4)].map(|v| (1.0 / f32::from_bits(v)).round());
+    if !size.iter().all(|v| (1.0..=16384.0).contains(v)) {
+        return None;
+    }
+    let size = size.map(|v| v as u32);
+    (word(LOOKS_SIDE).checked_add(2)?.checked_mul(COLUMNS)? == size[0]).then(|| Looks { slot: word(LOOKS_SLOT), size })
 }
 
 /// What cell `i` says for a draw in `room`: a probe, in that room.
 /// Of eight cells around a point half have each parity, so where the room is
-/// not known every other cell says outside and the rest some room.
-/// The first probe is the open's, the second the rooms'.
+/// not known every other cell says outside and the rest some room. What may
+/// be in a room or not gets the light around the camera, never the open's as
+/// such: smoke in a bar glowed with the light of the sky.
 fn cell(room: u32, i: usize) -> u32 {
-    let inside = |room: u32| room << 17 | u32::from(room != 0);
     match room & UNKNOWN_ROOM {
-        VEHICLE => 1 << 31,
-        ANY_ROOM => 0,
-        UNKNOWN_ROOM => inside((i & 1) as u32),
-        room => inside(room & 0xfff),
+        VEHICLE => 1 << 31 | OPEN,
+        ANY_ROOM => HERE,
+        UNKNOWN_ROOM if i & 1 == 0 => HERE,
+        UNKNOWN_ROOM => 1 << 17 | ROOMS,
+        room => match room & 0xfff {
+            0 => OPEN,
+            room => room << 17 | ROOMS,
+        },
     }
 }
 
@@ -284,15 +332,22 @@ pub(crate) struct Lent {
     pub(crate) probe: ID3D12Resource,
     pub(crate) probe_bytes: u64,
     pub(crate) sight: ID3D12Resource,
+    /// What the probes see, in place of the image of [`Looks`].
+    pub(crate) looks: ID3D12Resource,
 }
 
-/// The probe and its sight, once the estimate has given it light.
+/// The probes and their sight, once the estimate has given it light.
 pub(crate) fn lent() -> Option<Lent> {
     if !LENT.load(Ordering::Relaxed) {
         return None;
     }
     let pass = pass()?;
-    Some(Lent { probe: pass.probe.clone(), probe_bytes: 2 * 56, sight: pass.sight.clone() })
+    Some(Lent {
+        probe: pass.probe.clone(),
+        probe_bytes: PROBE_BYTES,
+        sight: pass.sight.clone(),
+        looks: pass.looks.clone(),
+    })
 }
 
 /// Cells (a multiple of two) that all have a probe lent, in `room`. The
@@ -430,10 +485,13 @@ cbuffer Set : register(b0) {
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are (the fourth: the distance squared, negative for
-// a cell of the open), and last the slow mean without exposure (the fourth: 1
-// for a mean of all cells, 2 for one of rooms').
+// a cell of the open), then the slow mean without exposure (the fourth: 1
+// for a mean of all cells, 2 for one of rooms'), and last, as the title's
+// probes have light, the mean of the open's and of that around the camera.
 RWStructuredBuffer<float4> cells : register(u1);
 #define MEAN (2 * CELLS + 1)
+#define MEAN_OPEN (2 * CELLS + 2)
+#define MEAN_HERE (2 * CELLS + 3)
 // Eight a point: red, green and blue, each a mean and a direction; then 1 for
 // a point in the open. Of a point in a room these are the room's light; then
 // come the open's red, green and blue as it sees them, and the share of what
@@ -578,45 +636,75 @@ void mean() {
 
 #ifdef LEND
 // The probes as the readers load them (56 bytes: halves, nine coefficients of
-// three colours, the mean first): the open's, then the rooms'.
-#define ROOMS 14
+// three colours, the mean first), by their places in the cache.
+#define PROBE 14
+#define OPEN 0
+#define HERE (64 * PROBE)
+#define ROOMS (127 * PROBE)
 RWStructuredBuffer<uint> probe : register(u6);
 // How far the probe sees in every direction.
 RWTexture2D<float> sight : register(u3);
+// What the probes see, the same in every direction: a texel each for the
+// first, the middle and the last of a row's. A reader asks at the probe's
+// place in the row, over the row's length.
+RWTexture2D<float4> looks : register(u4);
 // The bits of a half next to `v` towards 0, 0 for one too small to matter.
 uint half_of(float v) {
     if (!(abs(v) >= 6.2e-5)) return 0;
     uint bits = asuint(min(abs(v), 65504.0));
     return (((bits >> 23) - 112) << 10) | ((bits >> 13) & 0x3ff) | (v < 0.0 ? 0x8000 : 0);
 }
+// The rooms' light as a probe has it: without the exposure its reader gives it.
+float3 rooms_light() {
+    float z = exposure[0].z;
+    return z > 0.0 ? cells[MEAN].rgb * level / z : 0.0;
+}
+// A reader takes 0.886 of the mean's coefficient for the light that falls on
+// a surface: pi times the mean.
+static const float COEFFICIENT = 3.14159265 / 0.886227;
+void even(uint at, float3 light) {
+    float3 c = light * COEFFICIENT;
+    probe[at] = half_of(c.r) | (half_of(c.g) << 16);
+    probe[at + 1] = half_of(c.b);
+    for (uint k = 2; k < PROBE; k++) probe[at + k] = 0;
+}
 [numthreads(1, 1, 1)]
 void lend() {
-    float4 e = exposure[0];
-    float3 lit = cells[MEAN].rgb;
-    // A reader takes 0.886 of the mean's coefficient for the light that
-    // falls on a surface: pi times the mean.
-    float3 c = e.z > 0.0 ? lit * level * (3.14159265 / 0.886227) / e.z : 0.0;
-    uint first = half_of(c.r) | (half_of(c.g) << 16);
-    uint second = half_of(c.b);
-    probe[ROOMS] = first;
-    probe[ROOMS + 1] = second;
-    for (uint k = 2; k < 14; k++) probe[ROOMS + k] = 0;
-    // Until the resolve has the map's ([`Far`]), the open's is the same.
+    float3 rooms = rooms_light();
+    even(ROOMS, rooms);
+    // Until the resolve has the map's ([`Far`]), the others are the same.
     if (fresh > 0.0) {
-        probe[0] = first;
-        probe[1] = second;
-        for (uint j = 2; j < 14; j++) probe[j] = 0;
+        even(OPEN, rooms);
+        even(HERE, rooms);
+        cells[MEAN_OPEN] = float4(rooms, 1.0);
+        cells[MEAN_HERE] = float4(rooms, 1.0);
     }
     sight[uint2(0, 0)] = 65504.0;
+    looks[uint2(0, 0)] = float4(min(cells[MEAN_OPEN].rgb, 65504.0), 1.0);
+    looks[uint2(1, 0)] = float4(min(cells[MEAN_HERE].rgb, 65504.0), 1.0);
+    looks[uint2(2, 0)] = float4(min(rooms, 65504.0), 1.0);
 }
 #ifdef FAR
-// The map where the camera is: its seven texels are a probe as it is.
+// The map where the camera is: its seven texels are a probe as it is. Around
+// the camera it is the rooms' light once half of what is seen is of rooms.
 [numthreads(1, 1, 1)]
 void lend_far() {
     Probe p = far_at(0.0);
+    uint count = 0;
+    for (uint i = 0; i < CELLS; i++) count += cells[CELLS + 1 + i].w >= 0.0 ? 1 : 0;
+    float inside = saturate(4.0 * float(count) / float(CELLS) - 1.0);
+    float3 rooms = rooms_light();
+    float3 open = max(p.c[0].rgb, 0.0) / COEFFICIENT;
+    cells[MEAN_OPEN] = float4(open, 1.0);
+    cells[MEAN_HERE] = float4(lerp(open, rooms, inside), 1.0);
     for (uint k = 0; k < 7; k++) {
-        probe[2 * k] = half_of(p.c[k].r) | (half_of(p.c[k].g) << 16);
-        probe[2 * k + 1] = half_of(p.c[k].b) | (k < 6 ? half_of(p.c[k].a) << 16 : 0);
+        float4 c = p.c[k];
+        probe[OPEN + 2 * k] = half_of(c.r) | (half_of(c.g) << 16);
+        probe[OPEN + 2 * k + 1] = half_of(c.b) | (k < 6 ? half_of(c.a) << 16 : 0);
+        c *= 1.0 - inside;
+        if (k == 0) c.rgb += rooms * COEFFICIENT * inside;
+        probe[HERE + 2 * k] = half_of(c.r) | (half_of(c.g) << 16);
+        probe[HERE + 2 * k + 1] = half_of(c.b) | (k < 6 ? half_of(c.a) << 16 : 0);
     }
 }
 #endif
@@ -913,10 +1001,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 2) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 4) * 16;
 const POINT_BYTES: u64 = 80 * 45 * 128;
 /// Bytes of the buffer of the probes lent.
-const PROBE_BYTES: u64 = 256;
+const PROBE_BYTES: u64 = COLUMNS as u64 * 56;
 /// The views of one use: t0, t1, then u0, u3, u4, u5, then t6, t7, t8.
 const VIEWS: u32 = 9;
 /// Uses the heap has room for before the first is written over: far more
@@ -940,9 +1028,11 @@ struct Pass {
     sky: [ID3D12PipelineState; 2],
     cells: ID3D12Resource,
     points: ID3D12Resource,
-    /// The probe lent ([`lent`]) and its sight, of one texel.
+    /// The probes lent ([`lent`]), their sight, of one texel, and what they
+    /// see, of three.
     probe: ID3D12Resource,
     sight: ID3D12Resource,
+    looks: ID3D12Resource,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -997,16 +1087,16 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
     )
 }
 
-/// The texture of one float that says how far the probe lent sees. Read by
-/// programs of lists of any queue, so in no state of its own.
-fn sight(device: &ID3D12Device) -> windows::core::Result<ID3D12Resource> {
+/// A texture of one row for what the probes lent see. Read by programs of
+/// lists of any queue, so in no state of its own.
+fn row(device: &ID3D12Device, width: u64, format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        Width: 1,
+        Width: width,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
-        Format: DXGI_FORMAT_R32_FLOAT,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
         ..Default::default()
@@ -1078,7 +1168,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         probe: made(PROBE_BYTES)?,
-        sight: sight(device)?,
+        sight: row(device, 1, DXGI_FORMAT_R32_FLOAT)?,
+        looks: row(device, 3, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
         views,
         cpu,
         gpu,
@@ -1137,7 +1228,7 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
     };
     let none = [None, None, None, None];
     let (which, level, depth, flags, images) = match work {
-        Work::Radiance { image, .. } => (0, SHARE, None, None, [Some(image), Some(&pass.sight), None, None]),
+        Work::Radiance { image, .. } => (0, SHARE, None, None, [Some(image), Some(&pass.sight), Some(&pass.looks), None]),
         Work::Resolve { depth, flags, images, .. } => {
             let mut of = none;
             for (to, image) in of.iter_mut().zip(images) {
@@ -1311,7 +1402,7 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
                 if exposure.is_some() {
                     run(&pass.lend, 1, 1);
                     // For the draws of this list and later ones to read.
-                    let read = [&pass.probe, &pass.sight].map(|r| {
+                    let read = [&pass.probe, &pass.sight, &pass.looks].map(|r| {
                         crate::host::transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)
                     });
                     l.ResourceBarrier(&read);
@@ -1400,12 +1491,38 @@ mod tests {
         for of in [0, 1, 37, 0xfff, VEHICLE] {
             for i in 0..4 {
                 let v = cell(of, i);
-                let probe = u32::from(!matches!(of, 0 | VEHICLE));
+                let probe = if matches!(of, 0 | VEHICLE) { OPEN } else { ROOMS };
                 assert_eq!((room(v), v & 0x1ffff, v >> 29 & 1), (of, probe, 0), "{of:#x}");
             }
         }
         let unknown = [cell(UNKNOWN_ROOM, 6), cell(UNKNOWN_ROOM, 7)].map(room);
         assert!(unknown.contains(&0) && unknown.iter().any(|&r| r != 0 && r != VEHICLE), "{unknown:?}");
+        // What may be in a room never gets the light of the open as such.
+        for of in [ANY_ROOM, UNKNOWN_ROOM] {
+            assert!((0..8).all(|i| cell(of, i) & 0x1ffff != OPEN), "{of:#x}");
+        }
+    }
+
+    /// The image a reader takes reflected light from, by the frame's
+    /// constants; none by constants that are not of such an image.
+    #[test]
+    fn the_image_of_what_the_probes_see() {
+        let of = |width: f32, height: f32, side: u32| {
+            looks(move |at| match at {
+                LOOKS_SIZE => (1.0 / width).to_bits(),
+                0x554 => (1.0 / height).to_bits(),
+                LOOKS_SLOT => 4321,
+                LOOKS_SIDE => side,
+                _ => panic!("{at:#x} is not read"),
+            })
+        };
+        assert_eq!(of(1024.0, 2048.0, 6), Some(Looks { slot: 4321, size: [1024, 2048] }));
+        assert_eq!(of(2048.0, 1024.0, 14), Some(Looks { slot: 4321, size: [2048, 1024] }));
+        assert_eq!(of(1000.0, 2048.0, 6), None);
+        assert_eq!(of(0.0, 2048.0, 6), None);
+        assert_eq!(of(1024.0, f32::NAN, 6), None);
+        assert_eq!(looks(|_| 0), None);
+        assert_eq!(looks(|_| u32::MAX), None);
     }
 
     /// The passes compile with the system's compiler and the host takes them.
@@ -1608,7 +1725,7 @@ mod tests {
                 at.cast::<f32>().read()
             };
             assert_eq!(sight, 65504.0);
-            let words = probes(host)[1];
+            let words = probes(host)[ROOMS as usize];
             let falls = [words[0] & 0xffff, words[0] >> 16].map(|h| super::tests::half(h) * 0.886_227 * 4.0);
             let wanted = 3.141_59 * (0.5 / 2.0) * SHARE;
             assert!(falls.iter().all(|f| (f - wanted).abs() < 0.02 * wanted), "{falls:?} for {wanted}");
@@ -1662,6 +1779,22 @@ mod tests {
         assert_eq!(rays, blue, "a texel of the rays' was written");
     }
 
+    /// A slot of the title's shows the layer's texture only where the view the
+    /// title wrote there is the one meant, and is not asked about again.
+    #[test]
+    #[ignore = "requires D3D12: a host view heap"]
+    fn a_lent_texture_in_a_title_slot() {
+        let host = host().expect("a D3D12 host");
+        let heap = crate::descriptor::host::HostHeap::new(false, 64).expect("a host view heap");
+        let lent = texture(host, DXGI_FORMAT_R32_UINT, (3, 1), true);
+        assert!(!heap.lend_texture(5, &lent, || false), "shown in place of another view");
+        assert!(heap.kept_by(5).is_none());
+        assert!(heap.lend_texture(5, &lent, || true));
+        assert_eq!(heap.kept_by(5).as_ref(), Some(&lent));
+        assert!(heap.lend_texture(5, &lent, || unreachable!("asked about a slot that shows it")));
+        assert!(!heap.lend_texture(64, &lent, || true), "past the title's slots");
+    }
+
     /// The estimate's buffers are one set: one test at a time.
     static ONE: Mutex<()> = Mutex::new(());
 
@@ -1678,10 +1811,28 @@ mod tests {
         if h & 0x7fff == 0 { 0.0 } else if h >> 15 & 1 == 1 { -size } else { size }
     }
 
-    /// The probes lent, 14 words each.
-    fn probes(host: &crate::host::Host) -> [[u32; 14]; 2] {
+    /// What the lent probes see: the open's, that around the camera, the rooms'.
+    fn seen_by_probes(host: &crate::host::Host) -> [[f32; 3]; 3] {
         let lent = lent().expect("a probe");
         let back = host.read_back_buffer(crate::hostmem::Pool::Upload, 256).expect("a readback buffer");
+        let list = host.new_list().unwrap();
+        copy(&list, &lent.looks, &back, false);
+        list.close();
+        host.execute(&[&list]);
+        list.release();
+        // SAFETY: the copy has run; three texels of four halves.
+        let texels = unsafe {
+            let mut at = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut at)).unwrap();
+            at.cast::<[[u16; 4]; 3]>().read()
+        };
+        texels.map(|t| [t[0], t[1], t[2]].map(|h| half(u32::from(h))))
+    }
+
+    /// The probes lent, 14 words each.
+    fn probes(host: &crate::host::Host) -> Vec<[u32; 14]> {
+        let lent = lent().expect("a probe");
+        let back = host.read_back_buffer(crate::hostmem::Pool::Upload, PROBE_BYTES).expect("a readback buffer");
         let list = host.new_list().unwrap();
         // SAFETY: live buffers of these sizes; the list is open, and has run
         // when the mapping is read.
@@ -1692,7 +1843,7 @@ mod tests {
             list.release();
             let mut at = std::ptr::null_mut();
             back.Map(0, None, Some(&mut at)).unwrap();
-            at.cast::<[[u32; 14]; 2]>().read()
+            std::slice::from_raw_parts(at.cast::<[u32; 14]>(), COLUMNS as usize).to_vec()
         }
     }
 
@@ -1875,12 +2026,29 @@ mod tests {
         }
         // The probe lent for the open is the map at the camera, coefficient
         // by coefficient.
-        let open_probe = probes(host)[0];
+        let open_probe = probes(host)[OPEN as usize];
+        let here_probe = probes(host)[HERE as usize];
         for i in 0..27u32 {
             let got = half(open_probe[(i / 2) as usize] >> (16 * (i & 1)) & 0xffff);
             let wanted = coefficient(7.5, 7.5, i / 4, i % 4);
             assert!((got - wanted).abs() < 0.002 * wanted.abs().max(0.1), "coefficient {i}: {got} for {wanted}");
         }
+        // Half of the view is a room: around the camera it is the rooms' light
+        // (one mean for all directions), and none of the open's.
+        assert_eq!(here_probe, probes(host)[ROOMS as usize], "the open's light around a camera in a room");
+        // What the probes see, for a reader that multiplies it by the
+        // exposure's third: the mean the map has for the open, and the rooms'.
+        let [open_seen, here_seen, rooms_seen] = seen_by_probes(host);
+        for c in 0..3 {
+            let wanted = coefficient(7.5, 7.5, 0, c as u32) * 0.282_095;
+            assert!((open_seen[c] - wanted).abs() < 0.002 * wanted, "{open_seen:?}: {c} for {wanted}");
+        }
+        let of_probe = half(here_probe[0] & 0xffff) * 0.282_095;
+        for seen in [here_seen, rooms_seen] {
+            // (That around the camera was made a frame before the probe.)
+            assert!(seen.iter().all(|s| *s > 0.0 && s.is_finite()), "{seen:?} for {of_probe}");
+        }
+        assert!((rooms_seen[0] - of_probe).abs() < 0.01 * of_probe, "{rooms_seen:?} for {of_probe}");
         // Worked out here from what the map was filled with.
         for (x, y) in [(40, 60), (200, 130), (440, 200), (60, 400), (300, 500), (470, 300)] {
             let n = if y < HIGH / 2 { back } else { [0.0, 0.0, 1.0] };
