@@ -56,7 +56,7 @@ RUN="$PKG/ally/run.sh"
 
 out="$(launch "$RUN" --no-tail "$GAME")"
 for want in LARP_UMA:1 LARP_PACK_COPIES:1 LARP_TITLE_MEMORY:title LARP_DSTORAGE_WORKERS:4 \
-  LARP_DSTORAGE_STAGING_MB:32 LARP_RESOLUTION:1080p LARP_UPSCALER_SCALE:performance LARP_FSR_MODEL:lite \
+  LARP_DSTORAGE_STAGING_MB:32 LARP_RESOLUTION:1080p LARP_UPSCALER_SCALE:ultra-performance LARP_FSR_MODEL:lite \
   LARP_MEMORY_LINE:1 LARP_CARD_TIMES:0 LARP_FRAME_RATE:60; do
   check "${want%%:*} by default" "^${want%%:*}=${want#*:}\$" "$out"
 done
