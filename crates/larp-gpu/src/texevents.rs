@@ -550,6 +550,14 @@ impl Hosted {
         Some(Arc::new(hosted))
     }
 
+    /// The state it is made in, and is in until a drain moves it to its
+    /// resting one: the copy destination its first drain copies in; for a
+    /// mip handle's the common state, which the copy queue takes a texture
+    /// in and leaves it in (`Host::mip_upload`).
+    pub(crate) fn made_in(&self) -> D3D12_RESOURCE_STATES {
+        if self.kind == MIP_HANDLE { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_COPY_DEST }
+    }
+
     /// The state each drain leaves it in ([`Hosted::rest`]).
     pub(crate) fn rest(&self) -> D3D12_RESOURCE_STATES {
         self.rest
@@ -562,8 +570,7 @@ impl Hosted {
 
     /// A drain moved it to the shader-read state, ahead of a submission
     /// that is not yet the one readers may rely on ([`Hosted::set_sent`]
-    /// is told that one): a mip handle's texture between its first upload
-    /// and the completion of its level set.
+    /// is told that one).
     pub(crate) fn drained(&self) {
         self.ready.store(true, Relaxed);
     }
@@ -585,7 +592,7 @@ impl Hosted {
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let Some(texture) = crate::resource::placed_host_texture(&self.title, self.made_in()) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
@@ -2782,7 +2789,10 @@ pub(crate) fn handle_released(handle: u64) {
 /// texture at a handle with no entry yet (its first: no older texture to
 /// show; the records written before it are its creation view, null).
 /// Either way a staged view of the handle is made again at its next use.
-pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
+///
+/// Whether it is the entry at once, which the next submission's lists may
+/// read: its copies go ahead of that one, whatever they wait for.
+pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) -> bool {
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
     let replaced = with_registry(|r| {
@@ -2819,6 +2829,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
     if replaced {
         told(handle);
     }
+    replaced
 }
 
 /// A drain sent `hosted`'s copies ahead of its submission's lists
