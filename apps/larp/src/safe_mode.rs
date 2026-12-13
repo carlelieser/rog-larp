@@ -154,15 +154,22 @@ fn marker_text(exe: &Executable) -> Option<String> {
     ))
 }
 
-/// Parses [`marker_text`]. Every line it needs must be there once: a
+/// How a launcher that outlives the run notes, as a line `ended=<how>` of
+/// the marker, that the player stopped it. A process ended from outside
+/// cannot tell that itself: Steam and Lutris end the game's whole process
+/// tree, the launcher in it, where a crash ends the process alone.
+const STOPPED: &str = "stopped";
+
+/// Parses [`marker_text`], with how the run ended if a launcher noted it
+/// ([`STOPPED`]). Every line it needs must be there once: a
 /// truncated file, a partial write, or anything else gives `None`, which
 /// the caller treats as no marker rather than as a crash.
-fn parse_marker(text: &str) -> Option<Executable> {
+fn parse_marker(text: &str) -> Option<(Executable, Option<&str>)> {
     let mut lines = text.lines();
     if lines.next()? != "larp-safe-mode-marker=1" {
         return None;
     }
-    let (mut path, mut size, mut modified) = (None, None, None);
+    let (mut path, mut size, mut modified, mut ended) = (None, None, None, None);
     for line in lines.filter(|line| !line.is_empty()) {
         let (key, value) = line.split_once('=')?;
         match key {
@@ -175,14 +182,16 @@ fn parse_marker(text: &str) -> Option<Executable> {
                     Some(value.parse::<u128>().ok()?)
                 });
             }
+            "ended" if ended.is_none() => ended = Some(value),
             _ => return None,
         }
     }
-    Some(Executable {
+    let exe = Executable {
         path: path?,
         size: size?,
         modified: modified?,
-    })
+    };
+    Some((exe, ended))
 }
 
 /// The marker's path in the cache.
@@ -213,15 +222,22 @@ impl CrashMarker {
     /// Takes the marker a previous run may have left. `true` only when it
     /// names this exact executable: a forced termination, so Safe Mode is
     /// asked for once. A marker from an older build, or one that is
-    /// truncated or corrupt, is removed and gives `false`; the marker is
-    /// removed in every case it is read.
+    /// truncated or corrupt, is removed and gives `false`, as does one of a
+    /// run the player stopped ([`STOPPED`]); the marker is removed in every
+    /// case it is read.
     pub fn take_previous(&self) -> bool {
         let Ok(text) = std::fs::read_to_string(&self.path) else {
             return false;
         };
-        let current = parse_marker(&text).is_some_and(|previous| previous == self.exe);
+        let previous = parse_marker(&text).filter(|(exe, _)| *exe == self.exe);
         self.clear();
-        current
+        match previous {
+            Some((_, Some(STOPPED))) => {
+                println!("last run       stopped from outside, no crash: a normal start");
+                false
+            }
+            previous => previous.is_some(),
+        }
     }
 
     /// Writes the marker for this run, atomically: a temporary file in the
@@ -740,6 +756,27 @@ mod tests {
     }
 
     #[test]
+    fn a_run_noted_as_stopped_is_no_crash() {
+        let dir = Scratch::new("stopped");
+        let exe = write_exe(dir.path(), b"title");
+        let marker = CrashMarker::new(dir.path(), &exe).expect("a marker");
+        let note = |line: &str| {
+            marker.arm();
+            let text = std::fs::read_to_string(&marker.path).unwrap();
+            std::fs::write(&marker.path, text + line).unwrap();
+        };
+        note("ended=stopped\n");
+        assert!(!marker.take_previous(), "the player stopped it");
+        assert!(!marker.path.exists(), "the marker is consumed");
+        // Any other end is a crash, and so is the run after a stopped one
+        // that is killed with no note.
+        note("ended=killed\n");
+        assert!(marker.take_previous());
+        marker.arm();
+        assert!(marker.take_previous());
+    }
+
+    #[test]
     fn an_orderly_close_clears_the_marker_before_the_next_launch() {
         let dir = Scratch::new("orderly-close");
         let exe = write_exe(dir.path(), b"build 1");
@@ -822,10 +859,10 @@ mod tests {
         let marker = CrashMarker::new(dir.path(), &exe).expect("a marker");
         marker.arm();
         let first = std::fs::read_to_string(&marker.path).expect("the marker");
-        assert_eq!(parse_marker(&first), Some(marker.exe.clone()), "{first}");
+        assert_eq!(parse_marker(&first), Some((marker.exe.clone(), None)), "{first}");
         marker.arm();
         let second = std::fs::read_to_string(&marker.path).expect("the marker");
-        assert_eq!(parse_marker(&second), Some(marker.exe.clone()), "{second}");
+        assert_eq!(parse_marker(&second), Some((marker.exe.clone(), None)), "{second}");
         let temporary: Vec<_> = std::fs::read_dir(dir.path())
             .expect("the test folder")
             .flatten()
