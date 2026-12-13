@@ -14,7 +14,8 @@ Series S console, frame_rate and stream_budget of the package's options.ini,
 and every run saved with its memory over time (ally/tools/save-run.sh).
 
 Options:
-  --no-record              Do not watch the memory nor save the run
+  --no-record              Do not watch the memory nor save the run (how it ended
+                           is still noted, see ally/tools/how-ended.sh)
   --setup                  Run ally/setup.sh before launching
   -h, --help               Show this help message
 All others are linux/run.sh's (linux/run.sh --help).
@@ -24,6 +25,7 @@ EOF
 }
 
 RECORD=1
+WATCH=1
 PRINT_ENV=0
 ARGS=()
 LARP_ARGS=()
@@ -32,8 +34,8 @@ while [[ $# -gt 0 ]]; do
     --no-record) RECORD=0 ;;
     --setup) "$SCRIPT_DIR/setup.sh" ;;
     -h|--help) usage; exit 0 ;;
-    --print-env) PRINT_ENV=1; RECORD=0; ARGS+=("$1") ;;
-    --dry-run|--zip-logs) RECORD=0; ARGS+=("$1") ;;
+    --print-env) PRINT_ENV=1; WATCH=0; ARGS+=("$1") ;;
+    --dry-run|--zip-logs) WATCH=0; ARGS+=("$1") ;;
     --) shift; LARP_ARGS=("$@"); break ;;
     *) ARGS+=("$1") ;;
   esac
@@ -67,16 +69,27 @@ if [[ "$PRINT_ENV" -eq 1 ]]; then
   done
 fi
 
-# In a user unit of its own, outside the game's scope: if the kernel kills
-# the game for its memory it takes the whole scope, and the record is of
-# most use then. $$ is this run to its end (exec below).
-if [[ "$RECORD" -eq 1 ]]; then
-  runs="$(ally_runs_dir)"
-  mkdir -p "$runs"
-  systemd-run --user --quiet --collect --unit "larp-record-$$" \
-    --setenv=ALLY_RUNS_DIR="$runs" --setenv=LARP_LINUX_LOG="$LARP_LINUX_LOG" \
-    "$SCRIPT_DIR/tools/save-run.sh" --watch "$$" ||
-    printf 'warning: no systemd user session: this run is not saved.\n' >&2
+if [[ "$WATCH" -eq 0 ]]; then
+  exec "$LINUX_DIR/run.sh" "${ARGS[@]}" -- "${LARP_ARGS[@]}"
 fi
 
-exec "$LINUX_DIR/run.sh" "${ARGS[@]}" -- "${LARP_ARGS[@]}"
+runs="$(ally_runs_dir)"
+mkdir -p "$runs" "$LARP_LINUX_CACHE"
+# How the last run ended is noted before this one reads it; the watcher holds
+# the lock until then.
+(flock -w 10 9 || true) 9>> "$LARP_LINUX_CACHE/ally-run.lock"
+
+# In a user unit of its own, outside the game's scope: the kernel, Steam and
+# Lutris end that scope whole, and what is left to tell is out here.
+systemd-run --user --quiet --collect --unit "larp-record-$$" \
+  --setenv=ALLY_RUNS_DIR="$runs" --setenv=LARP_LINUX_LOG="$LARP_LINUX_LOG" \
+  --setenv=LARP_LINUX_CACHE="$LARP_LINUX_CACHE" --setenv=ALLY_RECORD="$RECORD" \
+  "$SCRIPT_DIR/tools/save-run.sh" --watch "$$" ||
+  printf 'warning: no systemd user session: this run is not watched.\n' >&2
+
+# Not exec: that this script goes on after it tells an end of larp's own
+# from a stop.
+returned=0
+"$LINUX_DIR/run.sh" "${ARGS[@]}" -- "${LARP_ARGS[@]}" || returned=$?
+echo "$returned" > "$runs/.returned-$$"
+exit "$returned"

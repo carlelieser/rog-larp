@@ -55,8 +55,9 @@ if [[ "$CHECK" -eq 1 ]]; then
     "$(ally_swap_active && echo "on ($ALLY_SWAPFILE)" || echo 'OFF')" \
     "$(swap_kept && echo 'comes back after a restart' || echo 'GONE after a restart')"
   larp_load_config "$(larp_repo_root)"
-  if [[ -f "$LARP_LINUX_CACHE/safe-mode.marker" ]]; then
-    printf '  next start:  SAFE MODE (the last run was killed or crashed): streaming held at 2000 MB\n'
+  marker="$LARP_LINUX_CACHE/safe-mode.marker"
+  if [[ -f "$marker" ]] && ! grep -qx 'ended=stopped' "$marker"; then
+    printf '  next start:  SAFE MODE (the last run crashed): streaming held at 2000 MB\n'
   else
     printf '  next start:  normal\n'
   fi

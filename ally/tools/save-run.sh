@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Saves a run: play.log, the memory over time (ally/tools/memwatch.sh), the kernel's
 # kills for memory, and summary.txt of them.
-# Usage: save-run.sh --watch <pid>    watch the run of that ally/run.sh, then save it
+# Usage: save-run.sh --watch <pid>    watch the run of that ally/run.sh, note how it
+#                                     ended (how-ended.sh), then save it
+#                                     (ALLY_RECORD=0: only the note)
 #        save-run.sh [memwatch.tsv]   save the last run
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -9,13 +11,40 @@ data="${LARP_LINUX_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/larp}"
 log="${LARP_LINUX_LOG:-$data/play.log}"
 runs="${ALLY_RUNS_DIR:-$data/runs}"
 mw="${1:-}"
+ended=""
 if [[ "$mw" == --watch ]]; then
   run="${2:?usage: save-run.sh --watch <pid>}"
+  begun="$(date +%s)"
   mkdir -p "$runs"
-  mw="$runs/.memwatch-$run.tsv"
-  "$HERE/memwatch.sh" "$mw" 2>/dev/null &
-  watcher=$!
-  while kill -0 "$run" 2>/dev/null; do sleep 2; done
+  # ally/run.sh waits for this lock before it starts the next run.
+  exec 9>> "${LARP_LINUX_CACHE:?}/ally-run.lock"
+  flock 9
+  watcher=""
+  if [[ "${ALLY_RECORD:-1}" -ne 0 ]]; then
+    mw="$runs/.memwatch-$run.tsv"
+    "$HERE/memwatch.sh" "$mw" 2>/dev/null 9>&- &
+    watcher=$!
+  fi
+  # The session ends (a shutdown, a logout): the run is being ended with it.
+  leaving=0
+  trap 'leaving=1' TERM
+  # (By its command line: the process has its first thread's name, "main".)
+  while kill -0 "$run" 2>/dev/null || pgrep -f '^"?[A-Z]:\\.*larp\.exe"? +run ' >/dev/null; do
+    [[ "$leaving" -eq 0 || "$((leaving++))" -lt 25 ]] || break
+    sleep 0.2
+  done
+  ended="$("$HERE/how-ended.sh" "$begun" "$(cat "$runs/.returned-$run" 2>/dev/null)")"
+  rm -f "$runs/.returned-$run"
+  echo "$ended"
+  # (The next run starts this log anew.)
+  kept="$runs/.play-$run.log"
+  cp "$log" "$kept"
+  log="$kept"
+  exec 9>&-
+  if [[ -z "$watcher" ]]; then
+    rm "$kept"
+    exit 0
+  fi
   # (It ends by itself once larp.exe is gone.)
   for _ in $(seq 20); do kill -0 "$watcher" 2>/dev/null || break; sleep 1; done
   kill "$watcher" 2>/dev/null
@@ -23,6 +52,10 @@ fi
 out="$runs/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$out"
 cp "$log" "$out/play.log"
+if [[ -n "$ended" ]]; then
+  rm "$log"
+  log="$out/play.log"
+fi
 strip() { sed 's/\x1b\[[0-9;]*m//g' "$1"; }
 
 start=$(strip "$log" | grep -m1 -oE '^[0-9T:-]+\.[0-9]+Z' || true)
@@ -51,7 +84,7 @@ fi
   strip "$log" | grep -oE 'streamed memory: [0-9]+ refusals of [0-9.]+ MB' | tail -3 | sed 's/^/   /'
   echo "-- fps (last 3 reports):"
   strip "$log" | grep -oE 'INFO larp_gpu::host: [0-9.]+ fps' | tail -3 | sed 's/^.*: /   /'
-  echo "-- ending:"
+  echo "-- ending: $ended"
   strip "$log" | grep -E 'unhandled exception|larp exited' | sort -u | sed 's/^/   /'
   [[ -s "$out/oom.txt" ]] && sed 's/^/   /' "$out/oom.txt"
   [[ -s "$out/oom.txt" ]] || strip "$log" | grep -qE 'larp exited|unhandled' || echo "   log ends with no exit line (killed? check journalctl -k)"

@@ -67,8 +67,10 @@ if grep -q 'no swap on disk' <<<"$out"; then
 fi
 
 check "the run is recorded, outside the game's scope" '^systemd-run --user .*ally/tools/save-run.sh --watch [0-9]+$' "$out"
-if launch "$RUN" --no-tail --no-record "$GAME" | grep -q '^systemd-run'; then
-  printf 'FAIL: recorded with --no-record\n' >&2
+out="$(launch "$RUN" --no-tail --no-record "$GAME")"
+check "--no-record: its end is noted, nothing saved" '^systemd-run --user .*--setenv=ALLY_RECORD=0 .*save-run.sh --watch [0-9]+$' "$out"
+if launch "$RUN" --dry-run --no-tail "$GAME" | grep -q '^systemd-run'; then
+  printf 'FAIL: a dry run is watched\n' >&2
   FAILED=1
 fi
 

@@ -9,6 +9,7 @@ call those, and `linux/` itself stays as upstream has it.
 | `setup.sh` | 8 GB of swap on disk, on again after every restart. `--check` says what is in place. |
 | `run.sh` | The settings below, `--console series-s`, the package's `options.ini`, and every run saved. |
 | `build.sh` | Builds in a distrobox, as Bazzite has no compiler. `--make-box` makes it, once. |
+| `tools/how-ended.sh` | Tells a crash from a stop, so that only a crash makes the next start a safe mode. |
 | `tools/save-run.sh`, `tools/memwatch.sh` | The log, the memory over time and a summary of each run, in `~/.local/share/larp/runs`. |
 
 ## Once
@@ -51,7 +52,8 @@ free memory, from 2400 MB up. A number holds it where it is.
 ## Blurry textures, pop-in, flicker
 
 Look for `SAFE MODE` at the top of the run's `summary.txt`, or run
-`ally/setup.sh --check`. larp starts in its safe mode after a run that did not
-end by itself, and holds the streaming budget at 2000 MB there, too little for
-the world. Stopping the game from Steam or Lutris kills it, which larp cannot
-tell from a crash; closing its window (Alt+F4) ends it in order.
+`ally/setup.sh --check`. larp starts in its safe mode after a run that crashed,
+and holds the streaming budget at 2000 MB there, too little for the world; the
+start after that one is normal again. Stopping the game from Steam or Lutris is
+no crash: `run.sh` has it noted, and the next start is normal. The last lines of
+`summary.txt` say how the run ended.
