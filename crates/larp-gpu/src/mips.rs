@@ -362,6 +362,10 @@ struct Change {
     hosted: Option<Arc<Hosted>>,
     /// Its buffers not yet landed and detiled.
     open: u32,
+    /// Its reads' copies go on the copy queue (`Host::mip_upload`), or the
+    /// drain records them: settled by the first that landed, for all of
+    /// them, as nothing orders the two queues' writes to its texture.
+    beside: Option<bool>,
     issued: bool,
     /// The new levels' pieces detiled from its buffers, (level, slice).
     done: BTreeSet<(u32, u32)>,
@@ -655,6 +659,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         shape,
         hosted,
         open: 0,
+        beside: None,
         issued: false,
         done: BTreeSet::new(),
         name,
@@ -1077,9 +1082,7 @@ pub fn landed(into: Destination, ok: bool) {
             cpu: bool,
             image: Image,
             origin: (Kind, bool),
-            /// The handle shows a texture, which it goes on showing until
-            /// the new one's copies have run.
-            shows: bool,
+            beside: bool,
         },
         Check(Box<Check>, Image),
     }
@@ -1144,7 +1147,11 @@ pub fn landed(into: Destination, ok: bool) {
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
-            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin, shows }));
+            // A first texture is read by the next submission: its copies go
+            // ahead of that one on its own queue. A handle that shows one
+            // goes on showing it until the new one's copies have run.
+            let beside = *c.beside.get_or_insert(shows);
+            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin, beside }));
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
@@ -1176,13 +1183,11 @@ pub fn landed(into: Destination, ok: bool) {
             compare(&check, handle, &d.hashes);
             return;
         }
-        Work::Change { id, shape, hosted, new, cpu, image, origin, shows } => {
+        Work::Change { id, shape, hosted, new, cpu, image, origin, beside } => {
             let image = shifted_image(image);
             make_ahead(&hosted);
             let mut d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
-            // A first texture is read by the next submission: its copies go
-            // ahead of that one on its own queue.
-            if shows {
+            if beside {
                 send_upload(&mut d);
             }
             (id, d, shape, new, origin)
@@ -1499,14 +1504,13 @@ fn detile(
     d
 }
 
-/// Puts `d`'s copies on the copy queue from this thread, where they can go:
-/// the drain, on the title's submitting thread, then has nothing to record
+/// Puts `d`'s copies on the copy queue from this thread: the drain, on the title's submitting thread, then has nothing to record
 /// for them ([`take`]).
 fn send_upload(d: &mut Detiled) {
     let Some(Op::Upload { into, buffer, copies, sent }) = &mut d.upload else { return };
     if let Some((host, texture)) = crate::host::host().zip(into.made()) {
-        *sent = host.mip_upload(texture, buffer, copies).unwrap_or(0);
-        UPLOADS[0].fetch_add(u64::from(*sent != 0), Relaxed);
+        *sent = host.mip_upload(texture, buffer, copies);
+        UPLOADS[0].fetch_add(1, Relaxed);
     }
 }
 
@@ -2838,6 +2842,32 @@ mod worker_upload_tests {
     /// A 256x256 BC7 texture of 7 levels.
     const DESC: [u32; 14] = [3, 0, 0, 0, 256, 0, 256, 1 | 7 << 16, 98, 1, 0, 0, 0, 0];
 
+    /// `size` bytes of a texture in the title's layout, no two levels alike.
+    fn title_bytes(size: u64) -> Vec<u8> {
+        let mut x = 1u32;
+        (0..size)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// [`DESC`]'s texture of `size` bytes, its levels from the third on.
+    fn from_level_2(size: u64) -> Range {
+        Range {
+            kind: Kind::InPlace,
+            texinfo: 0,
+            class: 0,
+            desc: DESC,
+            first: 2,
+            size,
+            cpu_read: false,
+            shifted: false,
+            content: None,
+        }
+    }
+
     fn waiting() -> usize {
         OPS.lock().unwrap().len()
     }
@@ -2898,14 +2928,8 @@ mod worker_upload_tests {
             };
             let shape = crate::texevents::handle_shape(&DESC, 0).expect("a shape");
             let layout = shape.layout();
+            let bytes = title_bytes(layout.size);
             let size = layout.size;
-            let mut x = 1u32;
-            let bytes: Vec<u8> = (0..size)
-                .map(|_| {
-                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    (x >> 24) as u8
-                })
-                .collect();
             let memory = bytes.as_ptr() as usize;
             let loaded = hand_out_loaded(&Loaded { texture: 0, desc: DESC, memory, size, row_prefix_len: 0 });
             let expected: Vec<Vec<u8>> = (0..7).map(|l| level_image(loaded, l).expect("a level").bytes.to_vec()).collect();
@@ -2915,18 +2939,7 @@ mod worker_upload_tests {
             }
 
             // Its first texture: the drain records the upload.
-            let range = Range {
-                kind: Kind::InPlace,
-                texinfo: 0,
-                class: 0,
-                desc: DESC,
-                first: 2,
-                size,
-                cpu_read: false,
-                shifted: false,
-                content: None,
-            };
-            let handle = hand_out(&range);
+            let handle = hand_out(&from_level_2(size));
             bring(handle, &bytes, &[(0, size)]);
             assert_eq!(uploads(), [false]);
             host.mips_drain_for_test();
@@ -2977,6 +2990,50 @@ mod worker_upload_tests {
             host.mips_drain_for_test();
             assert_eq!(waiting(), 0);
             assert_eq!(Arc::strong_count(&texture), 1);
+        });
+    }
+
+    /// The reads of one change all go to the queue its first one went to,
+    /// though the handle's first texture is complete between them: on two
+    /// queues nothing would order their copies into the one texture.
+    #[test]
+    fn a_change_keeps_to_the_queue_of_its_first_read() {
+        crate::host::alone_in_process::alone(module_path!(), "a_change_keeps_to_the_queue_of_its_first_read", &[], || {
+            let Some(host) = crate::host::host() else {
+                eprintln!("skipped: no host GPU here");
+                return;
+            };
+            let shape = crate::texevents::handle_shape(&DESC, 0).expect("a shape");
+            let layout = shape.layout();
+            let size = layout.size;
+            let bytes = title_bytes(size);
+            let memory = bytes.as_ptr() as usize;
+            let loaded = hand_out_loaded(&Loaded { texture: 0, desc: DESC, memory, size, row_prefix_len: 0 });
+            let expected: Vec<Vec<u8>> = (0..7).map(|l| level_image(loaded, l).expect("a level").bytes.to_vec()).collect();
+            host.mips_drain_for_test();
+
+            let split = place(layout, 0, 0).0.max(place(layout, 1, 0).0);
+            let read = |handle, from: u64, to: u64| {
+                let len = (to - from) as usize;
+                let at = read_into(handle, from, to - from);
+                // SAFETY: a buffer of `len` bytes, its request not ended.
+                unsafe { std::ptr::copy_nonoverlapping(bytes[from as usize..].as_ptr(), at, len) };
+                destination(at as usize, len)
+            };
+            let handle = hand_out(&from_level_2(size));
+            let first = read(handle, 0, size);
+            issued(handle);
+            set_levels(handle, 0);
+            let (a, b) = (read(handle, 0, split), read(handle, split, size));
+            issued(handle);
+            landed(a, true);
+            landed(first, true);
+            assert_eq!(shown(handle).0, 2, "the first texture is complete");
+            landed(b, true);
+            assert_eq!(uploads(), [false; 3]);
+            host.mips_drain_for_test();
+            assert_eq!(waiting(), 0);
+            holds(host, handle, &expected);
         });
     }
 

@@ -9989,17 +9989,18 @@ impl Host {
 
     /// Puts `copies` of `buffer` into `texture`, a mip handle's in the
     /// common state, on the mip handles' copy queue, from any thread: the
-    /// value [`Host::mip_reached`] says once they have run, or none if they
-    /// could not go there. The caller keeps both until then
-    /// (`crate::mips::take`).
+    /// value [`Host::mip_reached`] says once they have run. The caller keeps
+    /// both until then (`crate::mips::take`).
     pub(crate) fn mip_upload(
         &self,
         texture: &ID3D12Resource,
         buffer: &ID3D12Resource,
         copies: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
-    ) -> Option<u64> {
+    ) -> u64 {
         let _zone = larp_tracy::zone!("mips: an upload sent");
-        let (lease, list) = self.open_copy_list(reuse_copy_list(&MIP_LISTS, self.mip_reached()))?;
+        let Some((lease, list)) = self.open_copy_list(reuse_copy_list(&MIP_LISTS, self.mip_reached())) else {
+            fail(format_args!("no host list for a mip handle's copies on the copy queue"));
+        };
         // SAFETY: an open copy list; a copy queue takes the texture from the
         // common state to the copy destination by itself and back at its
         // end; the caller keeps the texture and the buffer.
@@ -10009,10 +10010,7 @@ impl Host {
         };
         let command = match closed {
             Ok(command) => command,
-            Err(e) => {
-                tracing::warn!(error = %e, "mips: an upload's list did not close; the drain records it");
-                return None;
-            }
+            Err(e) => fail(format_args!("the list of a mip handle's copies did not close ({e})")),
         };
         // The fence's values in the order the queue has the lists.
         let mut sent = self.mip_sent.lock().unwrap_or_else(|e| e.into_inner());
@@ -10029,7 +10027,7 @@ impl Host {
         }
         lease.closed();
         MIP_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((value, Some(lease), list));
-        Some(value)
+        value
     }
 
     /// Tests: the mip handles' copy queue runs nothing sent from here on
