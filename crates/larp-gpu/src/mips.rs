@@ -33,7 +33,7 @@
 //! **Changes.** A handle's level set changes only through a change: the
 //! hand-out's (the levels from `first`), or one [`set_levels`] opens. Each
 //! has a host texture of its own (`crate::texevents::Hosted`, made by the
-//! first that needs it) of the levels from its first on, and the new levels
+//! thread that brings its levels, [`make_ahead`]) of the levels from its first on, and the new levels
 //! (those the handle did not hold before it: all of a hand-out's). A read
 //! of the change ([`read_into`]) gets a buffer of the read's size; when all
 //! its bytes have landed, the levels of the change whose bytes lie whole in
@@ -797,6 +797,9 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    if let Some(hosted) = with_mips(|m| record_in(&mut m.slots, handle).ok().and_then(|r| unread_texture(r))) {
+        make_ahead(&hosted);
+    }
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -808,6 +811,27 @@ pub fn issued(handle: u64) {
         }
         advance(&mut m.store, handle, r);
     });
+}
+
+/// The texture of `r`'s open change if no read is to land for it, so that
+/// its issue completes it ([`issued`]): none for a change found in the
+/// store, whose texture is made, and for one to the levels `r` shows
+/// already, which changes nothing ([`complete`]).
+fn unread_texture(r: &Record) -> Option<Arc<Hosted>> {
+    let c = r.changes.iter().rev().find(|c| !c.issued)?;
+    let same = c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first);
+    if c.found || c.open > 0 || same {
+        return None;
+    }
+    c.hosted.clone()
+}
+
+/// Makes a change's texture on the thread that brings it, before anything
+/// that names it is queued: the drain, on the title's submitting thread,
+/// finds it made and never waits for a making under way. Called with no
+/// lock of this module's held.
+fn make_ahead(hosted: &Hosted) {
+    let _ = hosted.texture(crate::texevents::Maker::Thread);
 }
 
 /// Whether a read into the handle is still to land (the title's question
@@ -1084,6 +1108,7 @@ pub fn landed(into: Destination, ok: bool) {
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
+            make_ahead(&hosted);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             (id, d, shape, new, origin)
         }
@@ -2052,6 +2077,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
+            make_ahead(hosted);
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
@@ -2581,6 +2607,60 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
         }
     }
     out
+}
+
+#[cfg(test)]
+mod made_ahead_tests {
+    use super::*;
+
+    /// A 256x256 BC7 texture of 7 levels.
+    const DESC: [u32; 14] = [3, 0, 0, 0, 256, 0, 256, 1 | 7 << 16, 98, 1, 0, 0, 0, 0];
+
+    /// Whether the texture of the exchange last queued for `handle` is
+    /// made: what a drain would find.
+    fn made(handle: u64) -> bool {
+        let ops = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        let shows = ops.iter().rev().find_map(|op| match op {
+            Op::Shows { handle: h, hosted } if *h == handle => Some(hosted.made().is_some()),
+            _ => None,
+        });
+        shows.expect("an exchange of the handle is queued")
+    }
+
+    /// The texture a drain is handed is made already, whatever brought it:
+    /// a read, a drop to fewer levels (no read), a loaded texture's place.
+    #[test]
+    fn a_drain_finds_every_texture_made() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let size = crate::texevents::handle_shape(&DESC, 0).expect("a shape").layout().size;
+        let range = Range {
+            kind: Kind::InPlace,
+            texinfo: 0,
+            class: 0,
+            desc: DESC,
+            first: 0,
+            size,
+            cpu_read: false,
+            shifted: false,
+            content: None,
+        };
+        let handle = hand_out(&range);
+        let at = read_into(handle, 0, size);
+        issued(handle);
+        landed(destination(at as usize, size as usize), true);
+        assert!(made(handle), "the texture of a read");
+        set_levels(handle, 2);
+        issued(handle);
+        assert!(made(handle), "the texture of a drop");
+        release(handle);
+
+        let bytes = vec![0u8; size as usize];
+        let memory = bytes.as_ptr() as usize;
+        let loaded = hand_out_loaded(&Loaded { texture: 0, desc: DESC, memory, size, row_prefix_len: 0 });
+        assert!(made(loaded), "a loaded texture");
+    }
 }
 
 #[cfg(test)]
