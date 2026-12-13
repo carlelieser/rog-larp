@@ -71,7 +71,7 @@ ok "labelled for SELinux" grep -q "^restorecon -F $SWAP" "$WORK/calls"
 ok "the unit names it, below zram" grep -qx "What=$SWAP" "$UNIT"
 ok "the unit's priority" grep -qx 'Priority=10' "$UNIT"
 ok "on at every start" grep -q '^systemctl enable --now' "$WORK/calls"
-ok "then linux/setup.sh, with its options" grep -q '^linux setup: --skip-fsr$' <<<"$out"
+ok "then linux/setup.sh, with its options" grep -q '^linux setup: --skip-fsr --skip-d3dcompiler$' <<<"$out"
 
 setup
 ok "in place: not touched again" no grep -q '^sudo' "$WORK/calls"
@@ -95,6 +95,8 @@ ok "with no unit for it" no test -e "$UNIT"
 
 setup --skip-swap
 ok "--skip-swap goes on without" grep -q '^linux setup:' <<<"$out"
+setup --skip-swap --force-d3dcompiler
+ok "--force-d3dcompiler is kept" grep -q '^linux setup: --force-d3dcompiler$' <<<"$out"
 echo 'Other device' > "$WORK/dmi/product_name"
 setup --skip-swap
 ok "another device is refused" grep -q 'not a ROG Ally' <<<"$out"

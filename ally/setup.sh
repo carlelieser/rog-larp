@@ -10,7 +10,9 @@ usage() {
 Usage: ally/setup.sh [options]
 
 Prepares a ROG Ally (RC71L) for larp: 8 GB of swap on disk, kept across
-restarts (asks for your password once), then everything linux/setup.sh does.
+restarts (asks for your password once), then what linux/setup.sh does, but for
+the native d3dcompiler_47.dll: it switches on larp's own ray tracing passes,
+which the Ally runs without. --force-d3dcompiler installs it.
 Safe to run again: what is in place already stays as it is.
 
 Options:
@@ -119,6 +121,10 @@ if [[ "$SKIP_SWAP" -eq 0 ]]; then
     ally_swap_active || { printf 'error: %s is not on after its setup; see: systemctl status %s\n' "$ALLY_SWAPFILE" "$unit" >&2; exit 1; }
     printf 'Swap on disk: on.\n'
   fi
+fi
+
+if ! ally_args_have --force-d3dcompiler "${ARGS[@]}"; then
+  ARGS+=(--skip-d3dcompiler)
 fi
 
 exec "$LINUX_DIR/setup.sh" "${ARGS[@]}"
