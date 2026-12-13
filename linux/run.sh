@@ -237,13 +237,7 @@ if [[ -d "$SHADER_REPLACE_DIR" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
   LARP_SHADER_REPLACE="$(larp_to_wine_path "$SHADER_REPLACE_DIR")"
 fi
 
-# options.ini in the package folder, as bin/launch.ps1 reads it on Windows.
-# The environment (or linux.env) still wins for frame_rate; a --stream-budget
-# passed to this script wins over stream_budget.
-if ! larp_read_options "$REPO_ROOT/options.ini"; then
-  exit 1
-fi
-export LARP_FRAME_RATE="${LARP_FRAME_RATE:-${LARP_OPT_FRAME_RATE:-60}}"
+export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
 # Leave LARP_PRELOAD_THREADS unset unless the user chose one so larp's
 # RAM- and UMA-aware worker cap protects 16 GB systems and handhelds (#456, #755).
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
@@ -328,9 +322,6 @@ RUN_ARGS=("run" "$GAME_EXE_WIN")
 if [[ "$DRY_RUN" -eq 0 ]]; then
   RUN_ARGS+=("--execute")
 fi
-if [[ -n "$LARP_OPT_STREAM_BUDGET" ]] && ! larp_args_have_stream_budget "${PASS_ARGS[@]}"; then
-  RUN_ARGS+=("--stream-budget" "$LARP_OPT_STREAM_BUDGET")
-fi
 RUN_ARGS+=("${PASS_ARGS[@]}")
 
 if [[ "$PRINT_ENV" -eq 1 ]]; then
@@ -356,8 +347,6 @@ LARP_DSTORAGE_WORKERS:        ${LARP_DSTORAGE_WORKERS:-}
 LARP_EXE_WIN:                 $LARP_EXE_WIN
 GAME_EXE_WIN:                 $GAME_EXE_WIN
 LOG_WIN:                      $LOG_WIN
-LARP_FRAME_RATE:              $LARP_FRAME_RATE
-larp arguments:               ${RUN_ARGS[*]}
 EOF
   exit 0
 fi
