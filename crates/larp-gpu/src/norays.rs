@@ -14,8 +14,7 @@
 //!   `CS_IrradianceCache_*`) are asked for no probe: what asks for them,
 //!   traces them and lights them is not run ([`Role::Skip`]). Their
 //!   bookkeeping runs and finds nothing to do, so the counts later indirect
-//!   dispatches read stay true. (That their asks can be left out is from
-//!   larpcity/larp#4576.)
+//!   dispatches read stay true;
 //! - the probes of the screen (`CS_ScreenProbes_*`, `CS_FinalGather_*`) are
 //!   not run at all. What reads their counts is of the same names, and
 //!   `CS_RaytracingResolve_*`, which works out the material at rays' hits:
@@ -51,8 +50,7 @@
 //! over 5/9 of its light grew brighter every frame, until all was white fog.
 //!
 //! The estimate is from Victory's GTX 1660 fork (`ambient.rs`, GPL-3.0-or-
-//! later) as larpcity/larp#3083 and #3084 ported it; the shade in creases is
-//! beloooo's. The frame before, at half size (`CS_CacheScreenSpaceRadiance`:
+//! later), the shade in creases beloooo's. The frame before, at half size (`CS_CacheScreenSpaceRadiance`:
 //! the whole picture, the sky that is seen with it), is averaged in 64x36
 //! cells; every one of 80x45 points gets the mean of the cells by the share
 //! of its surroundings each covers, as a directional value; a pixel takes it
@@ -319,7 +317,6 @@ pub(crate) fn cells(room: u32, count: usize) -> Option<(ID3D12Resource, u32)> {
     if rooms.len() >= ROOMS {
         rooms.remove(0);
     }
-    tracing::info!(room = format_args!("{room:#x}"), cells = count, "ray tracing off: see-through surfaces of a room are lent the estimate's light");
     rooms.push((room, count, buffer.clone()));
     Some((buffer, count as u32))
 }
@@ -1549,7 +1546,6 @@ mod tests {
             let words = probes(host)[1];
             let falls = [words[0] & 0xffff, words[0] >> 16].map(|h| super::tests::half(h) * 0.886_227 * 4.0);
             let wanted = 3.141_59 * (0.5 / 2.0) * SHARE;
-            println!("falls on a see-through surface {falls:?}, wanted {wanted}");
             assert!(falls.iter().all(|f| (f - wanted).abs() < 0.02 * wanted), "{falls:?} for {wanted}");
             assert!(words[1..].iter().all(|&w| w == 0), "blue, or a direction: {words:x?}");
         }
@@ -1581,8 +1577,6 @@ mod tests {
             [v & 511, (v >> 9) & 511, (v >> 18) & 511].map(|m| m as f32 * ((v >> 27) as f32 - 24.0).exp2())
         };
         let (left, right) = (at(&light, 100, 300), at(&light, 860, 300));
-        println!("left {left:?} middle {:?} right {right:?}", at(&light, 480, 200));
-        println!("through {:?}", at(&through, 450, 350));
         assert!(light[..(sky * WIDE) as usize].iter().all(|&v| at(&[v; 1], 0, 0) == [0.0; 3]), "the sky takes light");
         assert!(left[0] > 1.5 * left[1] && right[1] > 1.5 * right[0], "the light is not its side's");
         for c in [left, right] {
@@ -1594,13 +1588,11 @@ mod tests {
         assert!(caustics.iter().all(|&v| v & 0x7ff_ffff == 0), "caustics");
         let reflected = read(&reflected, (WIDE / 2, HIGH / 2));
         let mid = reflected[(200 * WIDE / 2 + 50) as usize];
-        println!("reflected {mid:#x}");
         assert!(mid & 0x7ff > 0x200, "no reflected red on the left: {mid:#x}");
         assert!(read(&by_water, half).iter().all(|&v| v == 0), "by the water's depth something is reflected");
         assert_eq!(read(&by_signed, half), reflected, "the flag in the depth's sign changes the reflections");
         let mirrored = read(&mirrored, half);
         let (probes, rays) = (mirrored[(200 * WIDE / 2 + 50) as usize], mirrored[(200 * WIDE / 2 + 400) as usize]);
-        println!("see-through {probes:#x}, left to rays {rays:#x}");
         assert!(probes & 0x7ff > 0x200 && probes >> 22 == 0, "the sky is still in it: {probes:#x}");
         assert_eq!(rays, blue, "a texel of the rays' was written");
     }
@@ -1815,7 +1807,6 @@ mod tests {
         for i in 0..27u32 {
             let got = half(open_probe[(i / 2) as usize] >> (16 * (i & 1)) & 0xffff);
             let wanted = coefficient(7.5, 7.5, i / 4, i % 4);
-            println!("coefficient {i}: {got}, wanted {wanted}");
             assert!((got - wanted).abs() < 0.002 * wanted.abs().max(0.1), "coefficient {i}: {got} for {wanted}");
         }
         // Worked out here from what the map was filled with.
@@ -1837,7 +1828,6 @@ mod tests {
                 m.max(0.0) * 2.0 * 4.0 / std::f32::consts::PI
             });
             let got = dark[open(x, y)];
-            println!("open {x} {y}: {got:?}, wanted {wanted:?}");
             assert!(got.iter().zip(wanted).all(|(g, w)| (g - w).abs() < 0.02 * w.max(0.1)), "{got:?} for {wanted:?}");
         }
         // The room: what it sends back of its light, and a lamp's.
@@ -1847,11 +1837,7 @@ mod tests {
             let lit = picture(0.1 + 0.9 * of_room);
             of_room = lit[open(WIDE * 3 / 4, HIGH * 3 / 4)][0];
             last = [last[1], last[2], of_room];
-            if i % 40 == 0 {
-                println!("room after {i}: {of_room}");
-            }
         }
-        println!("room settles at {of_room}");
         assert!(of_room < 1.2, "the room feeds itself: {of_room}");
         assert!((last[2] - last[0]).abs() < 0.01 * last[2], "{last:?}");
     }

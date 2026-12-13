@@ -4728,13 +4728,6 @@ impl State {
         };
         let through = alike([PACKED.through, FLOATS.through]);
         let caustics = alike([PACKED.caustics, FLOATS.caustics]);
-        once!(
-            program = %p.name,
-            format = size.Format.0,
-            through = through.is_some(),
-            caustics = caustics.is_some(),
-            "ray tracing off: the indirect light's images"
-        );
         Some(Work::Resolve {
             depth,
             flags: image(ResourceType::Srv, FLAGS).and_then(fits).map(|(r, _)| r),
@@ -4781,17 +4774,6 @@ impl State {
         let map = view(frame, FAR_MAP);
         let stencil = view(own, STENCIL);
         let normals = place(ResourceType::Srv, NORMALS).and_then(|at| view(mine, at));
-        once!(
-            noted = frame != own,
-            constants = ?constants,
-            exposure = ?exposed,
-            camera = ?camera,
-            room_light = room_light.is_some(),
-            map = ?map,
-            stencil = ?stencil,
-            normals = ?normals,
-            "ray tracing off: the title's own light of the open"
-        );
         let layers = |view: &View| {
             let placed = crate::descriptor::host::placed_texture(view);
             let &View::Shader(resource, _) = placed.as_ref().unwrap_or(view) else {
@@ -4801,10 +4783,15 @@ impl State {
             Some(unsafe { crate::resource::host_resource(resource as This)?.GetDesc() }.DepthOrArraySize)
         };
         let map = map.filter(|map| layers(map).is_some_and(|n| n >= 7));
+        let found = [map.is_some(), stencil.is_some(), normals.is_some(), constants.is_some(), exposed.is_some(), camera.is_some()];
         let (Some(map), Some(stencil), Some(normals), Some((constants, _)), Some((exposed, _)), Some((camera, _))) =
             (map, stencil, normals, constants, exposed, camera)
         else {
-            once!(program = %p.name, "ray tracing off: the title's light of the open is not where it was, the estimate stands for it");
+            once!(
+                program = %p.name,
+                map_stencil_normals_constants_exposure_camera = ?found,
+                "ray tracing off: the title's light of the open is not where it was, the estimate stands for it"
+            );
             return None;
         };
         let (Some(frame), Some(camera), Some(exposure)) =
@@ -4813,7 +4800,6 @@ impl State {
             once!(program = %p.name, "ray tracing off: no copy of what the title's light of the open is looked up with, the estimate stands for it");
             return None;
         };
-        once!("ray tracing off: the light in the open is the title's own map of it");
         Some(Far { views: [map, stencil, normals].map(Seen::Title), frame, camera, exposure, room_light })
     }
 
@@ -4847,10 +4833,7 @@ impl State {
                 && d.Width.abs_diff(size.Width * 2) <= 1
                 && u64::from(d.Height).abs_diff(u64::from(size.Height) * 2) <= 1
         };
-        let (place, (depth, d)) =
-            depth_places().find_map(|at| Some((at, self.table_image((0, at)).filter(|(_, d)| fits(d))?)))?;
-        once!(place, format = d.Format.0, "ray tracing off: the scene's depth for reflections");
-        Some(depth)
+        depth_places().find_map(|at| self.table_image((0, at)).filter(|(_, d)| fits(d))).map(|(depth, _)| depth)
     }
 
     /// What the estimate writes over the sky's light on see-through surfaces.
@@ -7005,7 +6988,6 @@ impl State {
                     once!(view = ?view, "ray tracing off: the world cache's cells are not as expected, no light lent");
                     return None;
                 };
-                once!(format = format.0, cells = bytes / 4, "ray tracing off: the world cache's cells");
                 let (buffer, count) = crate::norays::cells(room, (bytes / 4) as usize)?;
                 let index = self.single(heap_key, host)?;
                 list.keep(&buffer);

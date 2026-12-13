@@ -2051,7 +2051,7 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 // ---- the hooks ----
 
 /// Reads a `T` of title memory.
-pub(crate) fn read<T: Copy + Default>(at: u64) -> Option<T> {
+fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
     }
