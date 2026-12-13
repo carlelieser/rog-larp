@@ -39,6 +39,12 @@
 //!   (`CS_DeferredFallbacksAlpha_SkyProbe_*`). Here there never is one, so a
 //!   bin bag in the shade mirrored the sky: they get the estimate after it
 //!   ([`Role::Sky`]);
+//! - the fog near the camera takes its light from a volume of cells, each lit
+//!   by a ray in some direction (`CS_ShadeAlpha_*`), and by the sky and the
+//!   open's ground where the ray found nothing. With every ray one of those,
+//!   the air of a bar was lit as the street's: it stood full of grey fog. The
+//!   cells in rooms get the light of the room's surfaces after it
+//!   ([`Role::Haze`]);
 //! - the pixel programs of see-through surfaces look the light around them up
 //!   in the world's cache themselves, and here every look-up found nothing:
 //!   in the shade they were black. They are lent a cache of three probes
@@ -76,7 +82,7 @@
 //! room's: it falls only on what faces it, and has no part in the slow mean,
 //! which would keep it after an elevator's doors have closed.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -133,6 +139,9 @@ pub(crate) enum Role {
     /// Run, and the sky's light it gives see-through surfaces written over
     /// with the estimate.
     Sky,
+    /// Run, and the light it gives the air of rooms written over with that
+    /// of their surfaces ([`Haze`]).
+    Haze,
 }
 
 /// Families none of whose programs run, by the start of their names.
@@ -175,6 +184,9 @@ fn named(name: &[u8]) -> Option<Role> {
     }
     if name.starts_with(b"CS_DeferredFallbacksAlpha_SkyProbe_") {
         return Some(Role::Sky);
+    }
+    if name.starts_with(b"CS_ShadeAlpha_") || name.starts_with(b"CS_GatherAndShadeAlpha_Fallback_") {
+        return Some(Role::Haze);
     }
     if name.starts_with(b"CS_ResolveVolumetrics_") {
         return Some(Role::Air);
@@ -243,6 +255,16 @@ pub(crate) fn depth_places() -> impl Iterator<Item = u32> {
 pub(crate) const SKY_LIGHT: u32 = 31;
 pub(crate) const SKY_ASKED: u32 = 37;
 pub(crate) const SKY_DEPTH: u32 = 58;
+
+/// Of the programs that light the air ([`Role::Haze`]): the registers of their
+/// volumes, of light (a probe's mean coefficient) and of where it comes from
+/// (the direction, 0.5 for none, and flags: bit 0 for a cell without light).
+pub(crate) const HAZE_LIGHT: u32 = 63;
+pub(crate) const HAZE_TOWARD: u32 = 64;
+/// In the frame's constants: the volume's cells each way, then the two numbers
+/// that give a layer its distance (`a * (2^(b * layer) - 1)`).
+pub(crate) const HAZE_GRID: u64 = 0x3ec;
+pub(crate) const HAZE_GRID_BYTES: u64 = 20;
 
 /// Where the program that keeps the frame's light reads the frame's exposure
 /// (slot and place; 16 bytes).
@@ -472,6 +494,8 @@ pub(crate) const MISS_ALPHA: u32 = 1;
 /// it has every bounce already, and with more it feeds itself.
 const SHARE: f32 = 1.0;
 const REFLECTED: f32 = 1.0;
+/// Half the picture's height at a distance of 1, as the passes take it.
+const TAN_Y: f32 = 0.45;
 /// Strength and radius (metres) of the shade in creases.
 const SHADE: [f32; 2] = [1.0, 0.6];
 
@@ -838,6 +862,66 @@ void put_back(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef HAZE
+// The title's volume of light in the air, a probe's mean coefficient in every
+// cell, and where the light comes from; its grid ([`HAZE_GRID`]).
+RWTexture3D<float4> hazed : register(u0);
+RWTexture3D<float4> toward : register(u3);
+StructuredBuffer<uint> grid : register(t3);
+// A coarse grid over the same space: the light of the room around, times how
+// much of a room the place is in, which is the fourth.
+#define COARSE uint3(16, 9, 16)
+#define coarse points
+static const float COEFFICIENT = 3.14159265 / 0.886227;
+[numthreads(4, 3, 4)]
+void around(uint3 at : SV_DispatchThreadID) {
+    float3 part = (float3(at) + 0.5) / float3(COARSE);
+    float z = asfloat(grid[3]) * (exp2(asfloat(grid[4]) * part.z * float(grid[2])) - 1.0);
+    float3 p = float3((part.x * 2.0 - 1.0) * tan_y * float(width) / float(height), (1.0 - part.y * 2.0) * tan_y, 1.0) * z;
+    float r2 = 0.25 + 0.0025 * z * z;
+    float3 light = 0;
+    float room = 0, open = 0;
+    // Every other cell of a row, the others in the next.
+    for (uint j = 0; j < CELLS / 2; j++) {
+        uint i = 2 * j + (j / (CX / 2) & 1);
+        float4 c = cells[CELLS + 1 + i];
+        float3 d = c.xyz - p;
+        float w = abs(c.w) / (dot(d, d) + r2);
+        if (c.w < 0.0) { open += w; continue; }
+        room += w;
+        light += w * cells[i].rgb;
+    }
+    light /= max(room, 1e-9);
+    // Half of what is around the air is behind the camera: the slow mean's.
+    if (cells[MEAN].a > 1.5) light = lerp(light, cells[CELLS].rgb, 0.5);
+    float inside = saturate(4.0 * room / max(room + open, 1e-9) - 1.0);
+    coarse[(at.z * COARSE.y + at.y) * COARSE.x + at.x] = float4(light * (level * COEFFICIENT), 1.0) * inside;
+}
+[numthreads(4, 4, 4)]
+void fill(uint3 at : SV_DispatchThreadID) {
+    uint3 size = uint3(grid[0], grid[1], grid[2]);
+    if (any(at >= size)) return;
+    float3 g = (float3(at) + 0.5) / float3(size) * float3(COARSE) - 0.5;
+    int3 g0 = int3(floor(g));
+    float3 f = g - float3(g0);
+    float4 room = 0;
+    for (int k = 0; k < 8; k++) {
+        int3 o = int3(k & 1, k >> 1 & 1, k >> 2);
+        uint3 q = uint3(clamp(g0 + o, int3(0, 0, 0), int3(COARSE) - 1));
+        float3 b = lerp(1.0 - f, f, float3(o));
+        room += b.x * b.y * b.z * coarse[(q.z * COARSE.y + q.y) * COARSE.x + q.x];
+    }
+    if (room.a <= 0.0 || broken(room.rgb)) return;
+    float4 from = toward[at];
+    if ((uint(from.a * 255.0 + 0.5) & 1) != 0) return;
+    float3 was = hazed[at].rgb;
+    float3 light = (broken(was) ? 0.0 : was * (1.0 - room.a)) + room.rgb;
+    // The fourth is the red once more, as the title writes it.
+    hazed[at] = light.rgbr;
+    toward[at] = float4(lerp(from.rgb, 0.5, room.a), from.a);
+}
+#endif
+
 #ifdef REFLECT
 RWTexture2D<float3> reflected : register(u0);
 #ifdef SKY
@@ -1053,6 +1137,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 4) * 16;
 const POINT_BYTES: u64 = 80 * 45 * 128;
+/// Of the coarse grid of rooms' light in the air ([`Haze`]).
+const COARSE_BYTES: u64 = 16 * 9 * 16 * 16;
 /// Bytes of the buffer of the probes lent.
 const PROBE_BYTES: u64 = COLUMNS as u64 * 56;
 /// The views of one use: t0, t1, then u0, u3, u4, u5, then t6, t7, t8.
@@ -1078,8 +1164,11 @@ struct Pass {
     sky: [ID3D12PipelineState; 2],
     /// Around the program of the air: keeps the reflections, puts them back.
     air: [ID3D12PipelineState; 2],
+    /// The rooms' light in the air: the coarse grid, and the title's volume.
+    haze: [ID3D12PipelineState; 2],
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    coarse: ID3D12Resource,
     /// The probes lent ([`lent`]), their sight, of one texel, and what they
     /// see, of three.
     probe: ID3D12Resource,
@@ -1193,6 +1282,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         pipeline(&["REFLECT", "SKY", "FLOATS"], s!("reflect_light"))?,
     ];
     let air = [pipeline(&["AIR"], s!("save_light"))?, pipeline(&["AIR"], s!("put_back"))?];
+    let haze = [pipeline(&["HAZE"], s!("around"))?, pipeline(&["HAZE"], s!("fill"))?];
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // SAFETY: plain heap creation and queries.
@@ -1219,8 +1309,10 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         reflect,
         sky,
         air,
+        haze,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
+        coarse: made(COARSE_BYTES)?,
         probe: made(PROBE_BYTES)?,
         sight: image(device, 1, 1, DXGI_FORMAT_R32_FLOAT)?,
         looks: image(device, 3, 1, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
@@ -1371,7 +1463,7 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
         },
     };
     let mut words = [0u32; 10];
-    for (to, v) in words.iter_mut().zip([level, 0.0, SHADE[0], SHADE[1], 0.1, 0.45]) {
+    for (to, v) in words.iter_mut().zip([level, 0.0, SHADE[0], SHADE[1], 0.1, TAN_Y]) {
         *to = f32::to_bits(v);
     }
     let size = seen.map_or([of.Width as u32, of.Height], |d| [d.Width as u32, d.Height]);
@@ -1519,6 +1611,9 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
             }
             Work::Resolve { .. } => {
                 let open = usize::from(far.is_some());
+                // Without the stencil plane every cell is taken for a room's.
+                let picture = if far.is_some() { u64::from(size[0]) << 32 | u64::from(size[1]) } else { 0 };
+                PLACED.store(picture, Ordering::Relaxed);
                 run(&pass.place[open], 8, 9);
                 run(&pass.gather[open], 80 / 8, 45u32.div_ceil(2));
                 run(&pass.raise[open][usize::from(!packed(of.Format))], wide, high);
@@ -1538,6 +1633,88 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
             Work::Save { .. } => run(&pass.air[0], wide, high),
             Work::PutBack { .. } => run(&pass.air[1], wide, high),
             Work::Sky { .. } => run(&pass.sky[usize::from(surface.is_some_and(|(_, floats)| floats))], wide, high),
+        }
+    }
+    true
+}
+
+/// The size of the picture whose cells were last placed (width above height)
+/// with what is of a room told from the open; 0 for none.
+static PLACED: AtomicU64 = AtomicU64::new(0);
+
+/// The title's volume of light in the air, after the program that fills it.
+pub(crate) struct Haze {
+    /// Its views: the light, and where it comes from.
+    pub(crate) volumes: [Seen; 2],
+    /// The host address of [`HAZE_GRID`] in the frame's constants.
+    pub(crate) grid: u64,
+}
+
+/// Records in `list` the light of rooms for the cells of `haze` in them, as
+/// [`record`] does its work. With the cells of the frame before, as the
+/// reflections.
+pub(crate) fn record_haze(list: &HostList, haze: &Haze) -> bool {
+    let placed = PLACED.load(Ordering::Relaxed);
+    let (Some(pass), Some(host), true) = (pass(), host(), placed != 0) else {
+        return false;
+    };
+    let at = pass.next.fetch_add(1, Ordering::Relaxed) % USES * VIEWS;
+    let cpu = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((at + i) * pass.step) as usize };
+    let mut cells = [0u32; 3];
+    for (i, view) in haze.volumes.iter().enumerate() {
+        let made = match view {
+            Seen::Title(view) => crate::descriptor::host::title_view(view, cpu(2 + i as u32)),
+            #[cfg(test)]
+            Seen::Whole(texture) => {
+                // SAFETY: a slot of our heap and a live texture.
+                unsafe { host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, None, cpu(2 + i as u32)) };
+                Some(texture.clone())
+            }
+        };
+        // SAFETY: a live resource.
+        let made = made.map(|r| (unsafe { r.GetDesc() }, r));
+        let Some((desc, resource)) = made.filter(|(d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) else {
+            once!(which = i, view = ?view, "ray tracing off: the light in the air is not where it was, rooms keep the sky's");
+            return false;
+        };
+        cells = [desc.Width as u32, desc.Height, u32::from(desc.DepthOrArraySize)];
+        list.keep(&resource);
+    }
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(?cells, "ray tracing off: the air of rooms takes the light of the room");
+    }
+    for r in [&pass.cells, &pass.coarse] {
+        list.keep(r);
+    }
+    list.keep(&pass.views);
+    crate::cardzones::mark(list, 0xA3B1_E47F, || "layer: light estimate, the air of rooms".into());
+    let mut words = [0u32; 10];
+    words[0] = SHARE.to_bits();
+    words[5] = TAN_Y.to_bits();
+    words[6] = (placed >> 32) as u32;
+    words[7] = placed as u32;
+    let l = &list.list;
+    // SAFETY: as in [`record`]: the volumes are in the state the title's
+    // program wrote them in.
+    unsafe {
+        uav_barrier(l);
+        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 10, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(at * pass.step) });
+        let none = pass.cells.GetGPUVirtualAddress();
+        l.SetComputeRootUnorderedAccessView(2, none);
+        l.SetComputeRootUnorderedAccessView(3, pass.coarse.GetGPUVirtualAddress());
+        l.SetComputeRootShaderResourceView(4, none);
+        l.SetComputeRootUnorderedAccessView(5, pass.probe.GetGPUVirtualAddress());
+        l.SetComputeRootShaderResourceView(6, haze.grid);
+        l.SetComputeRootShaderResourceView(7, none);
+        l.SetComputeRootShaderResourceView(8, none);
+        for (pso, [x, y, z]) in pass.haze.iter().zip([[4, 3, 4], cells.map(|n| n.div_ceil(4))]) {
+            l.SetPipelineState(pso);
+            l.Dispatch(x, y, z);
+            uav_barrier(l);
         }
     }
     true
@@ -1573,8 +1750,12 @@ mod tests {
         }
         assert_eq!(role("CS_ResolveVolumetrics_a82a83f4_Wrapped"), Some(Role::Air));
         assert_eq!(role("CS_DeferredFallbacksAlpha_SkyProbe_99ec4412_Wrapped"), Some(Role::Sky));
+        for haze in ["CS_ShadeAlpha_68a7b5b7_Wrapped", "CS_GatherAndShadeAlpha_Fallback_2ac320bb_Wrapped"] {
+            assert_eq!(role(haze), Some(Role::Haze), "{haze}");
+        }
         for run in [
             "CS_DeferredFallbacksWater_SkyProbe_05c8acba_Wrapped",
+            "CS_GatherAlphaVBuffer_WithFar_e491b82f_Wrapped",
             "CS_Primary_ResetVirtualTable_1ba1bef2_Wrapped",
             "CS_Primary_GenerateArgs_dd7b4baa_Wrapped",
             "CS_IrradianceCache_GenerateShaderBins_700a079e_Wrapped",
@@ -1655,6 +1836,8 @@ mod tests {
             ("#define RAISE\n", s!("raise")),
             ("#define AIR\n", s!("save_light")),
             ("#define AIR\n", s!("put_back")),
+            ("#define HAZE\n", s!("around")),
+            ("#define HAZE\n", s!("fill")),
             ("#define REFLECT\n", s!("reflect_light")),
             ("#define REFLECT\n#define SKY\n", s!("reflect_light")),
             ("#define REFLECT\n#define SKY\n#define FLOATS\n", s!("reflect_light")),
@@ -2222,8 +2405,9 @@ mod tests {
     /// doorway, the floor before it, and the near part of a side wall.
     ///
     /// The room is 6 m wide, 3 m high and 4 m deep before the eye; the street
-    /// is its ground and a front 20 m away, not of a room.
-    fn room_beside_a_street(street: f32) -> [f32; 3] {
+    /// is its ground and a front 20 m away, not of a room. Without `indoors`
+    /// none of it is a room.
+    fn room_beside_a_street(street: f32, indoors: bool) -> [f32; 3] {
         use crate::hostmem::Pool;
         const ROOM: f32 = 0.2;
         let host = host().expect("a D3D12 host");
@@ -2254,7 +2438,7 @@ mod tests {
         let exposure = buffer(&[1.0, 1.0, 1.0, 1.0]);
         let frame = buffer(&[0.5, 0.5, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0]);
         let map = full(host, DXGI_FORMAT_R32G32B32A32_FLOAT, (16, 16, 7), false, &|_, _, k| [if k == 0 { street } else { 0.0 }; 4]);
-        let stencil = full(host, DXGI_FORMAT_R8G8_UINT, (WIDE, HIGH, 1), false, &|x, y, _| [0u8, if place(x, y).1 { 0 } else { 8 }]);
+        let stencil = full(host, DXGI_FORMAT_R8G8_UINT, (WIDE, HIGH, 1), false, &|x, y, _| [0u8, if !indoors || place(x, y).1 { 0 } else { 8 }]);
         let normals = full(host, DXGI_FORMAT_R8G8B8A8_UNORM, (WIDE, HIGH, 1), false, &|_, _, _| [0u8, 8, 128, 0]);
         let depth = full(host, DXGI_FORMAT_R32_FLOAT, (WIDE, HIGH, 1), false, &|x, y, _| near / place(x, y).0);
         let flags = full(host, DXGI_FORMAT_R8G8B8A8_UINT, (WIDE, HIGH, 1), false, &|_, _, _| 0u32);
@@ -2314,11 +2498,152 @@ mod tests {
     #[ignore = "requires D3D12: the card runs the estimate"]
     fn a_street_lights_a_room_through_its_doorway_only() {
         let _one = alone();
-        let (dark, bright) = (room_beside_a_street(0.2), room_beside_a_street(15.0));
+        let (dark, bright) = (room_beside_a_street(0.2, true), room_beside_a_street(15.0, true));
         println!("larp: dark street {dark:?}, bright street {bright:?}");
         let more = [0, 1, 2].map(|i| bright[i] / dark[i]);
         assert!((0.15..0.25).contains(&dark[0]), "the room's own light: {dark:?}");
         assert!(more[0] < 1.05, "the street lights the wall it is behind: {more:?}");
         assert!(more[1] > 1.3 && more[2] > 1.3, "no light comes in: {more:?}");
+    }
+
+    /// A volume of `cells` cells, each of the bytes of `texel`.
+    fn volume(host: &crate::host::Host, format: DXGI_FORMAT, cells: [u32; 3], texel: &[u8]) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Width: u64::from(cells[0]),
+            Height: cells[1],
+            DepthOrArraySize: cells[2] as u16,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: a plain creation on the live device.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+                .unwrap();
+        }
+        let image = made.unwrap();
+        let pitch = (cells[0] * texel.len() as u32).next_multiple_of(256);
+        let bytes = pitch * cells[1] * cells[2];
+        let (up, data) = host.upload_buffer(crate::hostmem::Pool::Upload, u64::from(bytes)).expect("an upload buffer");
+        for (row, x) in (0..cells[1] * cells[2]).flat_map(|row| (0..cells[0]).map(move |x| (row, x))) {
+            let to = (row * pitch) as usize + x as usize * texel.len();
+            // SAFETY: inside the mapped buffer.
+            unsafe { std::ptr::copy_nonoverlapping(texel.as_ptr(), data.cast::<u8>().add(to), texel.len()) };
+        }
+        let list = host.new_list().unwrap();
+        copy_volume(&list, &image, &up, pitch, true);
+        list.close();
+        host.execute(&[&list]);
+        list.release();
+        image
+    }
+
+    /// All of `volume` copied from or to `buffer`, rows on `pitch` bytes.
+    fn copy_volume(list: &HostList, volume: &ID3D12Resource, buffer: &ID3D12Resource, pitch: u32, up: bool) {
+        // SAFETY: an open list; live resources; the buffer holds the volume.
+        unsafe {
+            let desc = volume.GetDesc();
+            let mut at = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: Default::default(),
+            };
+            at.Anonymous.PlacedFootprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: desc.Format,
+                    Width: desc.Width as u32,
+                    Height: desc.Height,
+                    Depth: u32::from(desc.DepthOrArraySize),
+                    RowPitch: pitch,
+                },
+            };
+            let image = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(volume),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: Default::default(),
+            };
+            let (to, from) = if up { (&image, &at) } else { (&at, &image) };
+            list.list.CopyTextureRegion(to, 0, 0, 0, from, None);
+        }
+    }
+
+    /// The red light at a place (0 to 1 across and down, metres away) of the
+    /// air the title lit with 100 everywhere, after [`record_haze`]; `flags`
+    /// are those of its cells.
+    fn air_lit_by_the_sky(flags: u8) -> impl Fn(f32, f32, f32) -> f32 {
+        use crate::hostmem::Pool;
+        const GRID: [u32; 3] = [40, 24, 32];
+        // 64 m in 32 layers.
+        const DISTANCE: [f32; 2] = [0.5, 7.0112 / 32.0];
+        let host = host().expect("a D3D12 host");
+        let (constants, data) = host.upload_buffer(Pool::Upload, 256).expect("an upload buffer");
+        for (i, v) in GRID.into_iter().chain(DISTANCE.map(f32::to_bits)).enumerate() {
+            // SAFETY: inside the mapped buffer.
+            unsafe { data.cast::<u32>().add(i).write(v) };
+        }
+        // 100 and 1 as halves.
+        let sky: Vec<u8> = [0x5640u16, 0x5640, 0x5640, 0x3c00].iter().flat_map(|h| h.to_le_bytes()).collect();
+        let light = volume(host, DXGI_FORMAT_R16G16B16A16_FLOAT, GRID, &sky);
+        let toward = volume(host, DXGI_FORMAT_R8G8B8A8_UNORM, GRID, &[255, 128, 128, flags]);
+        let list = host.new_list().unwrap();
+        // SAFETY: a live buffer.
+        let grid = unsafe { constants.GetGPUVirtualAddress() };
+        assert!(record_haze(&list, &Haze { volumes: [Seen::Whole(light.clone()), Seen::Whole(toward)], grid }));
+        list.close();
+        host.execute(&[&list]);
+        list.release();
+        let pitch = (GRID[0] * 8).next_multiple_of(256);
+        let back = host.read_back_buffer(Pool::Upload, u64::from(pitch * GRID[1] * GRID[2])).expect("a readback buffer");
+        let list = host.new_list().unwrap();
+        copy_volume(&list, &light, &back, pitch, false);
+        list.close();
+        host.execute(&[&list]);
+        list.release();
+        move |x, y, z| {
+            let layer = ((z / DISTANCE[0] + 1.0).log2() / DISTANCE[1]) as u32;
+            let [x, y] = [(x * GRID[0] as f32) as u32, (y * GRID[1] as f32) as u32];
+            // SAFETY: the copy has run; the cell lies in the mapping.
+            unsafe {
+                let mut at = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut at)).unwrap();
+                half(u32::from(at.cast::<u8>().add(((layer * GRID[1] + y) * pitch + x * 8) as usize).cast::<u16>().read()))
+            }
+        }
+    }
+
+    /// The air of a room takes the light of the room, not the sky's the title
+    /// gives it where no ray finds anything; the street's keeps it, also the
+    /// part seen from the room, and so do cells the title left out.
+    #[test]
+    #[ignore = "requires D3D12: the card runs the estimate"]
+    fn a_rooms_air_is_not_lit_by_the_sky() {
+        let _one = alone();
+        // A room whose surfaces send out 0.2, the doorway onto a street of 15.
+        room_beside_a_street(15.0, true);
+        let wanted = 0.2 * 3.14159265 / 0.886227;
+        let air = air_lit_by_the_sky(0);
+        for (x, y) in [(0.1, 0.1), (0.5, 0.5), (0.9, 0.9), (0.65, 0.55)] {
+            for z in [0.3, 1.0, 2.0, 3.0] {
+                let got = air(x, y, z);
+                println!("larp: the room's air at {x} {y}, {z} m: {got} for {wanted}");
+                assert!((got / wanted - 1.0).abs() < 0.1, "at {x} {y}, {z} m: {got} for {wanted}");
+            }
+        }
+        let beyond = air(0.6, 0.55, 18.0);
+        println!("larp: the street's air through the doorway: {beyond}");
+        assert!(beyond > 50.0, "the street's air: {beyond}");
+        assert_eq!(air_lit_by_the_sky(5)(0.5, 0.5, 2.0), 100.0, "a cell without light");
+        room_beside_a_street(15.0, false);
+        let air = air_lit_by_the_sky(0);
+        for z in [0.3, 2.0, 18.0] {
+            assert_eq!(air(0.5, 0.5, z), 100.0, "the open's air at {z} m");
+        }
     }
 }

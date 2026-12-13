@@ -4617,7 +4617,7 @@ impl State {
                 }
                 return true;
             }
-            Role::Radiance | Role::Sky => return false,
+            Role::Radiance | Role::Sky | Role::Haze => return false,
             Role::Air => {
                 if let Some(Work::PutBack { image, before, .. }) = self.put_back_work(p)
                     && crate::norays::record(list, &Work::Save { image, before })
@@ -4653,7 +4653,8 @@ impl State {
 
     /// With ray tracing off, after the program that keeps the frame's light:
     /// the estimate takes it. After the one that gives see-through surfaces
-    /// the sky's: the estimate is written over that.
+    /// the sky's: the estimate is written over that; and over the light of the
+    /// air of rooms, after the one that lights the air.
     fn kept_light(&mut self, list: &HostList, p: &HostPipeline, role: Option<crate::norays::Role>) {
         use crate::norays::{EXPOSURE, RADIANCE, Role, Work};
         if role == Some(Role::Sky) {
@@ -4666,6 +4667,12 @@ impl State {
         }
         if role == Some(Role::Air) {
             if self.put_back_work(p).is_some_and(|work| crate::norays::record(list, &work)) {
+                self.set_again(list);
+            }
+            return;
+        }
+        if role == Some(Role::Haze) {
+            if self.haze(p).is_some_and(|haze| crate::norays::record_haze(list, &haze)) {
                 self.set_again(list);
             }
             return;
@@ -4888,6 +4895,33 @@ impl State {
                 && u64::from(d.Height).abs_diff(u64::from(size.Height) * 2) <= 1
         };
         depth_places().find_map(|at| self.table_image((0, at)).filter(|(_, d)| fits(d))).map(|(depth, _)| depth)
+    }
+
+    /// The volume of light in the air that `p` has just filled.
+    fn haze(&self, p: &HostPipeline) -> Option<crate::norays::Haze> {
+        use crate::norays::{FRAME_BYTES, HAZE_GRID, HAZE_GRID_BYTES, HAZE_LIGHT, HAZE_TOWARD, Haze, Seen};
+        let t = p.stages.first()?.translated();
+        let view = |of: &dyn Fn(&&UsedResource) -> bool| {
+            let used = t.used.iter().filter(|u| u.root == RootType::Table).find(of)?;
+            let Some(&Root::Table(table)) = self.compute.get(usize::from(used.slot)) else {
+                return None;
+            };
+            crate::descriptor::view(table + u64::from(used.table_offset_dwords) * 4)
+        };
+        let volume = |register| view(&|u| u.kind == ResourceType::Uav && u.lower_bound == register);
+        let grid = view(&|u| u.kind == ResourceType::Srv && u.slot == 0 && u64::from(u.stride) == FRAME_BYTES)
+            .and_then(|view| crate::descriptor::host::buffer_range(&view))
+            .filter(|(_, len)| *len >= FRAME_BYTES)
+            .and_then(|(at, _)| {
+                let at = at + HAZE_GRID;
+                let gpu = crate::shadow::find(at, HAZE_GRID_BYTES)?.gpu(at);
+                (gpu % 4 == 0).then_some(gpu)
+            });
+        let (Some(light), Some(toward), Some(grid)) = (volume(HAZE_LIGHT), volume(HAZE_TOWARD), grid) else {
+            once!(program = %p.name, "ray tracing off: what the air is lit in is not where it was, rooms keep the sky's light in it");
+            return None;
+        };
+        Some(Haze { volumes: [light, toward].map(Seen::Title), grid })
     }
 
     /// What the estimate writes over the sky's light on see-through surfaces.
