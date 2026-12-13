@@ -27,6 +27,7 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
+pub(crate) mod ahead;
 pub(crate) mod sendprep;
 
 /// Resource states without the console's own bits (compression hints from
@@ -76,6 +77,10 @@ pub(crate) struct Host {
     /// across the title submission thread and the frame-generation pacer thread
     /// (`dlssfg::Presenting::show`). Never held across CPU preparation.
     graphics_queue_lock: Mutex<()>,
+    /// Closed lists of the layer's own whose place on the graphics queue is
+    /// behind all that was sent to it, for the next call there ([`ahead`]).
+    /// Taken and put under `graphics_queue_lock` only.
+    ahead: Mutex<Vec<Option<ID3D12CommandList>>>,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
@@ -4432,6 +4437,7 @@ fn create() -> windows::core::Result<Host> {
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             graphics_queue_lock: Mutex::new(()),
+            ahead: Mutex::default(),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -9789,18 +9795,13 @@ impl Host {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
-                    Ok(())
-                })?;
+                crate::submitzones::host(|| self.send_ahead(&list))?;
                 Ok(())
             })()
         };
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_bytes: usize = 0;
@@ -9876,18 +9877,13 @@ impl Host {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
-                    Ok(())
-                })?;
+                crate::submitzones::host(|| self.send_ahead(&list))?;
                 Ok(())
             })()
         };
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         for send in owned {
             // Until this submission has finished (it is counted started);
@@ -10038,20 +10034,12 @@ impl Host {
                 }
                 list7.Barrier(&[after_group]);
                 crate::cardzones::layer_close(&list);
-                list.Close()?;
-                let cmd: ID3D12CommandList = list.cast()?;
-                // Under the graphics queue's lock, as every submission there
-                // (the pacer thread presents on it).
-                self.with_queue(crate::queues::GRAPHICS, |q| {
-                    q.ExecuteCommandLists(&[Some(cmd)])
-                });
-                Ok(())
+                self.send_ahead(&list)
             })
         };
         if let Err(e) = sent {
             fail(format_args!("inline UMA copies could not be sent on the graphics queue ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
         keep_small(number, (lease, list), Vec::new());
         record_copy_stats(local, 0);
         true
@@ -10346,11 +10334,7 @@ impl Host {
                         list.ResourceBarrier(&to_read);
                     }
                     crate::cardzones::layer_close(&list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
-                        Ok(())
-                    })?;
+                    crate::submitzones::host(|| self.send_ahead(&list))?;
                     Ok(())
                 })()
             };
@@ -10361,7 +10345,6 @@ impl Host {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(
@@ -10491,11 +10474,7 @@ impl Host {
                     list.ResourceBarrier(&barriers);
                 }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
-                    Ok(())
-                })?;
+                crate::submitzones::host(|| self.send_ahead(&list))?;
                 Ok(())
             })()
         };
@@ -10516,7 +10495,6 @@ impl Host {
             crate::mips::sent(*handle);
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
         drop(seen);
@@ -10581,11 +10559,7 @@ impl Host {
                 }
                 crate::barriers::record_textures(&list, &back);
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
-                    Ok(())
-                })?;
+                crate::submitzones::host(|| self.send_ahead(&list))?;
                 Ok(())
             })()
         };
@@ -10593,7 +10567,6 @@ impl Host {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         for u in uploads {
             retire(u.buffer);
@@ -10951,18 +10924,13 @@ impl Host {
                         }
                     }
                     crate::cardzones::layer_close(list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
-                        Ok(())
-                    })?;
+                    crate::submitzones::host(|| self.send_ahead(list))?;
                     Ok(())
                 })()
             };
             if let Err(e) = recorded {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
-            self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
         }
         // Behind the send-up, in a list of their own (every buffer starts
@@ -10989,18 +10957,13 @@ impl Host {
                         list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                     }
                     crate::cardzones::layer_close(list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
-                        Ok(())
-                    })?;
+                    crate::submitzones::host(|| self.send_ahead(list))?;
                     Ok(())
                 })()
             };
             if let Err(e) = recorded {
                 fail(format_args!("copies between host copies on the card could not be sent ({e})"));
             }
-            self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
         }
         // The copies' buffers live until the flight lands.
@@ -12021,12 +11984,34 @@ impl Host {
         Ok(value)
     }
 
-    /// Sends closed lists in execution scopes, without a signal between cuts.
+    /// Sends closed lists in execution scopes, without a signal between cuts:
+    /// the first behind the lists held for the graphics queue, in one call
+    /// with them ([`ahead`]).
     fn execute_scoped(&self, queue: usize, lists: &[Option<ID3D12CommandList>], scopes: &scopes::Scopes, base: usize) {
+        let graphics = queue == crate::queues::GRAPHICS;
+        let mut calls = 0;
         scopes.execute(lists, base, |call| {
-            // SAFETY: closed lists and our queue.
-            self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(call) });
+            calls += 1;
+            with_graphics_lock_for(&self.graphics_queue_lock, queue, || {
+                let mut held = match graphics {
+                    true => std::mem::take(&mut *self.ahead.lock().unwrap_or_else(|e| e.into_inner())),
+                    false => Vec::new(),
+                };
+                let call = if held.is_empty() {
+                    call
+                } else {
+                    ahead::count(ahead::Count::Joined, held.len());
+                    held.extend_from_slice(call);
+                    &held
+                };
+                // SAFETY: closed lists and our queue.
+                unsafe { self.queues[queue].ExecuteCommandLists(call) };
+            });
         });
+        if graphics {
+            ahead::count(ahead::Count::Calls, calls);
+            ahead::count(ahead::Count::Cuts, calls.saturating_sub(1));
+        }
     }
 
     /// Sends a submission's `lists` to host queue `queue` and signals its
@@ -12086,6 +12071,14 @@ impl Host {
             crate::queues::marked(queue);
             Ok(mark)
         })
+    }
+
+    /// Whether host queue `of` has at least two signals' worth of work the
+    /// card has not done: it will not run dry while one submission is
+    /// prepared in one piece.
+    fn behind_by_two(&self, of: usize) -> bool {
+        // SAFETY: a plain query.
+        self.signalled[of].load(Ordering::Acquire) >= unsafe { self.fences[of].GetCompletedValue() }.saturating_add(2)
     }
 
     /// Whether host queue `of` still has work signalled above `floor` that
@@ -12155,9 +12148,16 @@ impl Host {
     /// the graphics queue's fence is signalled behind them, and the value is
     /// what every compute queue submission from here on goes behind
     /// ([`Host::compute_lists`]), whatever ran on the graphics queue after
-    /// it.
-    fn sends_signal(&self, submitted: &mut [u64; 2], late: bool) {
+    /// it. `queue`: where the submission's lists go.
+    fn sends_signal(&self, submitted: &mut [u64; 2], late: bool, queue: usize) {
         if !self.sends_made.swap(false, Ordering::Relaxed) || !late {
+            return;
+        }
+        // With no work on the compute queue, the next signal there is does:
+        // that of this submission's first group. A signal of its own here
+        // would send the lists held for that group's call alone ([`ahead`]).
+        if queue == crate::queues::GRAPHICS && ahead::holds() && !crate::queues::compute_lately() {
+            self.sends_at.store(submitted[crate::queues::GRAPHICS] + 1, Ordering::Release);
             return;
         }
         match self.signal(submitted, crate::queues::GRAPHICS) {
@@ -12494,8 +12494,49 @@ impl Host {
     /// `Present` / `run_own` calls on the pacer thread cannot race against
     /// graphics queue submissions or signals inside the display driver.
     #[inline]
+    ///
+    /// What [`Host::send_ahead`] holds goes there first, in a call of its own.
     fn with_queue<R>(&self, queue: usize, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
-        with_graphics_lock_for(&self.graphics_queue_lock, queue, || f(&self.queues[queue]))
+        with_graphics_lock_for(&self.graphics_queue_lock, queue, || {
+            if queue == crate::queues::GRAPHICS {
+                self.send_held();
+            }
+            f(&self.queues[queue])
+        })
+    }
+
+    /// The lists held for the graphics queue go there now, in a call of
+    /// their own. Under `graphics_queue_lock`.
+    fn send_held(&self) {
+        let held = std::mem::take(&mut *self.ahead.lock().unwrap_or_else(|e| e.into_inner()));
+        if !held.is_empty() {
+            ahead::count(ahead::Count::Alone, 1);
+            // SAFETY: closed lists and our queue.
+            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&held) };
+        }
+    }
+
+    /// Closes `list`, an open list of the layer's own that goes to the
+    /// graphics queue ahead of what is sent there next, and sends it: with
+    /// the next call there where that can be ([`ahead`]), else at once. It
+    /// is kept, as every list sent, until the submission it goes ahead of
+    /// has finished.
+    fn send_ahead(&self, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+        if ahead::holds() {
+            let list = ahead::close(list)?;
+            with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+                self.ahead.lock().unwrap_or_else(|e| e.into_inner()).push(Some(list));
+            });
+            return Ok(());
+        }
+        // SAFETY: an open list of ours and our queue.
+        unsafe {
+            list.Close()?;
+            let cmd: ID3D12CommandList = list.cast()?;
+            self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
+        }
+        self.card_sent(crate::queues::GRAPHICS);
+        Ok(())
     }
 
     /// Presents `swap_chain` while holding `graphics_queue_lock` so the
@@ -12503,6 +12544,7 @@ impl Host {
     /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
         with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+            self.send_held();
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
             unsafe { swap_chain.Present(0, present_flags()) }
         })
@@ -12873,6 +12915,9 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let timed = !late && timing_on();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        // On one queue the order of the calls is all a value wait needs: a
+        // signal behind the write is for the other queue ([`late_met`]).
+        let marks = crate::queues::compute_lately();
         for (i, list) in runs.iter().enumerate() {
             #[cfg(feature = "diagnostics")]
             if timed {
@@ -12957,8 +13002,12 @@ impl Host {
             // the write counts from there, not from the end of the flight.
             groups_of.push(ends.len());
             if late && list.ends_at_write() {
-                ends.push(lists.len());
-                scopes.end();
+                if marks {
+                    ends.push(lists.len());
+                    scopes.end();
+                } else {
+                    ahead::count(ahead::Count::Unmarked, 1);
+                }
             }
         }
         // Copies of the textures the title reads by raw address
@@ -13068,7 +13117,7 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        self.sends_signal(&mut submitted, late);
+        self.sends_signal(&mut submitted, late, queue);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's

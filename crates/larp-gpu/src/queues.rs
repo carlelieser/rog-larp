@@ -221,12 +221,32 @@ fn count(queue: usize, at: usize) {
     COUNTS[queue][at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A submission is prepared for host queue `queue` (diagnostics).
+/// Graphics queue submissions since the last one to the compute queue; from
+/// the start on, as if there had been none for long.
+static SINCE_COMPUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX / 2);
+
+/// Submissions after which the compute queue counts as not in use: several
+/// frames' worth, so that a title that uses it every frame is never taken
+/// for one that does not.
+const COMPUTE_GONE: u64 = 128;
+
+/// Whether the title uses its compute queues now. Where it does not, marks
+/// for that queue are left out of what the graphics queue is sent; its next
+/// submission waits for the end of a flight instead of a place inside it.
+pub(crate) fn compute_lately() -> bool {
+    SINCE_COMPUTE.load(std::sync::atomic::Ordering::Relaxed) < COMPUTE_GONE
+}
+
+/// A submission is prepared for host queue `queue` (under the submission
+/// lock).
 pub(crate) fn submitted(queue: usize) {
+    if queue == COMPUTE {
+        SINCE_COMPUTE.store(0, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        SINCE_COMPUTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     count(queue, 0);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = queue;
 }
 
 /// A submission's lists went to host queue `queue`; `beside`: the other

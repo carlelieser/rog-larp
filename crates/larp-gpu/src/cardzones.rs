@@ -451,7 +451,10 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
         if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
             close_on(list, &layer.zones);
             // (A send ahead goes to its queue right after its close.)
+            // Held for the call of its submission's lists
+            // (`crate::host::ahead`), it is sent as they are.
             if layer.ahead
+                && !crate::host::ahead::holds()
                 && times()
                 && let Some(host) = crate::host::host()
             {
@@ -693,7 +696,7 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
     let n = layers.iter().take_while(|l| l.at.unwrap_or(0) <= run).count();
     let done: Vec<Layer> = layers.drain(..n).collect();
     for layer in &done {
-        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
+        landed_on(layer.queue, &layer.zones, if layer.sent.submission != 0 { layer.sent } else { sent });
     }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
 }
@@ -1113,6 +1116,7 @@ pub(crate) fn report() {
         );
     }
     crate::framewaits::report(frames);
+    crate::host::ahead::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {

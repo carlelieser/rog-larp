@@ -7,6 +7,8 @@
 //! no other submission path (`drain_held`, `execute_own`, `watch_values`, or the
 //! other queue) can interleave between groups or invalidate the `LINE` snapshot.
 //!
+//! Only while the card may run dry meanwhile (`Host::behind_by_two`).
+//!
 //! A cut between `lists[..j]` and `lists[j..]` is taken only when the suffix
 //! cannot invalidate or depend on the prefix's preparation:
 //! - No `Step::Run` (arbitrary title memory write) in the suffix;
@@ -299,6 +301,13 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
 fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], queue: usize) -> usize {
     let n = lists.len();
     if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
+        let (taken, order) = crate::list::detach(lists);
+        return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+    }
+    // The card has work of ours until this submission is prepared: a split
+    // would only give it more and smaller jobs.
+    if host.behind_by_two(queue) {
+        super::ahead::count(super::ahead::Count::Whole, 1);
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }
