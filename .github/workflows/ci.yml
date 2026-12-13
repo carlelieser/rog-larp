@@ -26,21 +26,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Every tracked file under linux/ (tests included) and docs/linux.md.
+      # Every tracked file under linux/ and ally/ (tests included) and docs/linux.md.
       - name: Check Linux files (pure LF) and shell scripts (bash -n)
         run: |
           status=0
           while IFS= read -r f; do
             if LC_ALL=C grep -q $'\r' "$f"; then
-              echo "::error file=$f::CRLF line endings found; linux/ files and docs/linux.md must be pure LF."
+              echo "::error file=$f::CRLF line endings found; linux/ and ally/ files and docs/linux.md must be pure LF."
               status=1
             fi
             case "$f" in
               *.sh) bash -n "$f" || status=1 ;;
             esac
-          done < <(git ls-files -- linux docs/linux.md)
+          done < <(git ls-files -- linux ally docs/linux.md)
           if [ "$status" -eq 0 ]; then
-            echo "All linux/ files and docs/linux.md passed LF and bash -n checks."
+            echo "All linux/ and ally/ files and docs/linux.md passed LF and bash -n checks."
           fi
           exit "$status"
 
@@ -155,13 +155,13 @@ jobs:
         if: hashFiles('linux/**') != ''
         run: |
           shellcheck --version
-          shellcheck -s bash linux/*.sh linux/tests/*.sh
+          shellcheck -s bash linux/*.sh linux/tests/*.sh ally/*.sh ally/tests/*.sh
 
       - name: Run linux/tests
         if: hashFiles('linux/**') != ''
         run: |
           status=0
-          for t in linux/tests/*.sh; do
+          for t in linux/tests/*.sh ally/tests/*.sh; do
             echo "::group::$t"
             code=0
             bash "$t" || code=$?

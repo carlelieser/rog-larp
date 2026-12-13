@@ -1,0 +1,57 @@
+# larp on the ROG Ally
+
+For the ASUS ROG Ally RC71L (Z1 Extreme, 16 GB) with Bazzite. These scripts
+are the ones of [`linux/`](../linux) with what this device needs on top; they
+call those, and `linux/` itself stays as upstream has it.
+
+| Script | On top of `linux/` |
+| --- | --- |
+| `setup.sh` | 8 GB of swap on disk, on again after every restart. `--check` says what is in place. |
+| `run.sh` | The settings below, `--console series-s`, the package's `options.ini`, and every run saved. |
+| `build.sh` | Builds in a distrobox, as Bazzite has no compiler. `--make-box` makes it, once. |
+| `save-run.sh`, `memwatch.sh` | The log, the memory over time and a summary of each run, in `~/.local/share/larp/runs`. |
+
+## Once
+
+1. In the BIOS (volume down while switching on), set the UMA frame buffer to
+   **4G**. With 6 or 8 GB the rest is too little for the game.
+2. Run `ally/setup.sh`. It asks for your password for the swap.
+
+## In Lutris
+
+- Executable: `<package>/ally/run.sh`
+- Arguments: `"/path/to/game_scarlett_master.exe"`
+- Disable the Lutris runtime. No environment variables are needed.
+
+Use the folder of the package that has `bin/larp.exe`, `linux/` and `ally/`
+side by side.
+
+## Settings
+
+`run.sh` sets these where you have not; why each is there is in
+[`common.sh`](common.sh). Your own go in `~/.config/larp/linux.env`
+([`config.example.env`](config.example.env)).
+
+| Variable | Value |
+| --- | --- |
+| `LARP_UMA` | `1` |
+| `LARP_PACK_COPIES` | `1` |
+| `LARP_TITLE_MEMORY` | `title` |
+| `LARP_DSTORAGE_WORKERS` | `4` |
+| `LARP_DSTORAGE_STAGING_MB` | `32` |
+| `LARP_RESOLUTION` | `1080p` |
+| `LARP_UPSCALER_SCALE` | `performance` |
+| `LARP_FSR_MODEL` | `lite` |
+| `LARP_MEMORY_LINE` | `1` |
+| `LARP_CARD_TIMES` | `0` |
+
+Leave `stream_budget = default` in `options.ini`: the budget then follows the
+free memory, from 2400 MB up. A number holds it where it is.
+
+## Blurry textures, pop-in, flicker
+
+Look for `SAFE MODE` at the top of the run's `summary.txt`, or run
+`ally/setup.sh --check`. larp starts in its safe mode after a run that did not
+end by itself, and holds the streaming budget at 2000 MB there, too little for
+the world. Stopping the game from Steam or Lutris kills it, which larp cannot
+tell from a crash; closing its window (Alt+F4) ends it in order.

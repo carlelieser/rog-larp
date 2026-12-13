@@ -1,10 +1,26 @@
 #!/usr/bin/env bash
-# Save the last larp run under a label and print its memory timeline.
-# Usage: save-run.sh <label>    e.g. save-run.sh B-dstorage4
+# Saves a run: play.log, the memory over time (ally/memwatch.sh), the kernel's
+# kills for memory, and summary.txt of them.
+# Usage: save-run.sh --watch <pid>    watch the run of that ally/run.sh, then save it
+#        save-run.sh [memwatch.tsv]   save the last run
 set -u
-label="${1:?usage: save-run.sh <label>}"
-log="${LARP_LINUX_LOG:-$HOME/.local/share/larp/play.log}"
-out="$HOME/src/larp-testing/runs/$(date +%Y%m%d-%H%M)-$label"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+data="${LARP_LINUX_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/larp}"
+log="${LARP_LINUX_LOG:-$data/play.log}"
+runs="${ALLY_RUNS_DIR:-$data/runs}"
+mw="${1:-}"
+if [[ "$mw" == --watch ]]; then
+  run="${2:?usage: save-run.sh --watch <pid>}"
+  mkdir -p "$runs"
+  mw="$runs/.memwatch-$run.tsv"
+  "$HERE/memwatch.sh" "$mw" 2>/dev/null &
+  watcher=$!
+  while kill -0 "$run" 2>/dev/null; do sleep 2; done
+  # (It ends by itself once larp.exe is gone.)
+  for _ in $(seq 20); do kill -0 "$watcher" 2>/dev/null || break; sleep 1; done
+  kill "$watcher" 2>/dev/null
+fi
+out="$runs/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$out"
 cp "$log" "$out/play.log"
 strip() { sed 's/\x1b\[[0-9;]*m//g' "$1"; }
@@ -18,7 +34,9 @@ if [[ -n "$start" ]]; then
 fi
 
 {
-  echo "== $label   ($start .. $end)"
+  echo "== $start .. $end"
+  strip "$log" | grep -E '^(larp|exe) '
+  strip "$log" | grep -qE '^SAFE MODE' && echo "SAFE MODE: streaming held at 2000 MB; not comparable with a normal run"
   strip "$log" | grep -E '^launch' | cut -c1-400
   strip "$log" | grep -oE 'memory architecture uma=[a-z]+.*source="[^"]+"' | head -1
   strip "$log" | grep -oE 'dstorage: workers.*|host copy: single-copy UMA mode active' | sort -u
@@ -37,8 +55,7 @@ fi
   strip "$log" | grep -E 'unhandled exception|larp exited' | sort -u | sed 's/^/   /'
   [[ -s "$out/oom.txt" ]] && sed 's/^/   /' "$out/oom.txt"
   [[ -s "$out/oom.txt" ]] || strip "$log" | grep -qE 'larp exited|unhandled' || echo "   log ends with no exit line (killed? check journalctl -k)"
-  mw="$(ls -t "$HOME"/src/larp-testing/memwatch-*.tsv 2>/dev/null | head -1)"
-  if [[ -n "$mw" ]]; then
+  if [[ -s "$mw" ]]; then
     mv "$mw" "$out/memwatch.tsv"
     echo "-- memwatch (MB; first, then every 4th sample, then last):"
     awk 'NR==1 || NR==2 || (NR-2)%4==0 {print; last=NR; next} {l=$0} END{if (l) print l}' "$out/memwatch.tsv" | column -t | sed 's/^/   /'
