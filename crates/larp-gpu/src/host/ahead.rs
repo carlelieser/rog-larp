@@ -30,6 +30,14 @@ pub(crate) fn holds() -> bool {
     super::on_wine()
 }
 
+/// Whether a list put behind `lists`, what a submission has so far, runs right
+/// behind the barrier at the end of a call or of a list held for this one: a
+/// wait for all earlier work on the queue is done there already, and a list of
+/// that wait alone would be a job of nothing.
+pub(super) fn behind_a_call<T>(lists: &[T]) -> bool {
+    holds() && lists.is_empty()
+}
+
 /// Ends and closes `list`, to be held: behind everything in it stands what
 /// vkd3d-proton puts at the end of a call.
 pub(super) fn close(list: &ID3D12GraphicsCommandList) -> windows::core::Result<ID3D12CommandList> {
@@ -149,6 +157,46 @@ mod tests {
                 std::slice::from_raw_parts(mapped.cast::<u32>(), 1 << 18)
             };
             assert!(read.iter().enumerate().all(|(i, &w)| w == words(i)), "round {round}: a list ran out of its place");
+        }
+    }
+
+    /// A title list of waits alone, submitted again with no reset, adds no
+    /// list at a submission's start, and what is sent behind it still runs
+    /// behind what was sent before it.
+    #[test]
+    fn a_repeated_wait_at_the_start_of_a_call_is_the_call_before() {
+        let Some(host) = host() else { return };
+        assert_eq!(super::behind_a_call::<()>(&[]), super::holds());
+        assert!(!super::behind_a_call(&[()]), "a wait behind lists of its own call was left out");
+        let copies = host.uav_buffer(Pool::Copies, 1 << 20).expect("a buffer");
+        let (up, at) = host.upload_buffer(Pool::Upload, 1 << 20).expect("upload memory");
+        for round in 0..8u32 {
+            let words = |i: usize| round.wrapping_mul(0x9e37_79b9) ^ i as u32;
+            // SAFETY: the upload buffer's mapped memory, which no list reads now.
+            let mapped = unsafe { std::slice::from_raw_parts_mut(at.cast::<u32>(), 1 << 18) };
+            mapped.iter_mut().enumerate().for_each(|(i, w)| *w = words(i));
+            let back = host.read_back_buffer(Pool::Copies, 1 << 20).expect("read-back memory");
+            let copy = |to: &ID3D12Resource, from: &ID3D12Resource| {
+                let list = host.new_list().expect("a list");
+                // SAFETY: an open list; live buffers.
+                unsafe { list.list.CopyBufferRegion(to, 0, from, 0, 1 << 20) };
+                list.close();
+                list
+            };
+            let (first, last) = (copy(&copies, &up), copy(&back, &copies));
+            let waits = host.new_closed_list().expect("a list");
+            waits.mark(Repeat { syncs: true, again: true, worked: false });
+            assert!(waits.released());
+            host.execute(&[&first]);
+            host.execute(&[&waits]);
+            host.execute(&[&last]);
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: a read-back buffer of this size; its copy has run.
+            let read = unsafe {
+                back.Map(0, None, Some(&mut mapped)).unwrap();
+                std::slice::from_raw_parts(mapped.cast::<u32>(), 1 << 18)
+            };
+            assert!(read.iter().enumerate().all(|(i, &w)| w == words(i)), "round {round}: work passed the wait");
         }
     }
 

@@ -9599,7 +9599,8 @@ impl Host {
     /// again with no reset since ([`Repeat`]): one of the small lists, kept
     /// until submission `number` has finished, so that no list is sent
     /// again while it may be on the card. `None` where no list could be
-    /// had, the wait not be recorded or the list not be closed.
+    /// had, the wait not be recorded or the list not be closed. Not asked for
+    /// where the end of the call before is that wait ([`ahead::behind_a_call`]).
     fn sync_list(&self, number: u64) -> Option<ID3D12CommandList> {
         let (lease, list) = self.small_list()?;
         crate::cardzones::layer(&list, false, "layer: title's waits for earlier work, recorded again");
@@ -12956,6 +12957,7 @@ impl Host {
             let repeat = list.repeat();
             if repeat.again
                 && repeat.syncs
+                && !ahead::behind_a_call(&lists)
                 && let Some(sync) = self.sync_list(this_submission)
             {
                 lists.push(Some(sync));
