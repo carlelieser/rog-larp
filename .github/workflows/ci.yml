@@ -155,7 +155,7 @@ jobs:
         if: hashFiles('linux/**') != ''
         run: |
           shellcheck --version
-          shellcheck -s bash linux/*.sh linux/tests/*.sh ally/*.sh ally/tests/*.sh
+          shellcheck -s bash linux/*.sh linux/tests/*.sh ally/*.sh ally/tests/*.sh ally/tools/*.sh
 
       - name: Run linux/tests
         if: hashFiles('linux/**') != ''

@@ -2,7 +2,7 @@
 # Where the memory goes while larp runs: larp.exe's mappings by kind
 # (/proc/<pid>/smaps), the card's own and shared memory (amdgpu), the
 # system's memory and swap. One line every INTERVAL seconds until larp.exe
-# exits. ally/save-run.sh runs it beside each run.
+# exits. ally/tools/save-run.sh runs it beside each run.
 # Usage: memwatch.sh <output.tsv> [interval_s]
 set -u
 out="${1:?usage: memwatch.sh <output.tsv> [interval_s]}"

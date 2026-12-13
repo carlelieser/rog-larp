@@ -38,6 +38,9 @@ sed -n 's/^".*larp\.exe" /larp arguments: /p' "${path//\\//}"
 EOF
 cat > "$WORK/bin/systemd-run" <<'EOF'
 #!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ "$arg" == */save-run.sh && ! -x "$arg" ]]; then echo "no such recorder: $arg"; exit 1; fi
+done
 echo "systemd-run $*"
 EOF
 chmod +x "$WORK/bin"/*
@@ -63,7 +66,7 @@ if grep -q 'no swap on disk' <<<"$out"; then
   FAILED=1
 fi
 
-check "the run is recorded, outside the game's scope" '^systemd-run --user .*save-run.sh --watch [0-9]+$' "$out"
+check "the run is recorded, outside the game's scope" '^systemd-run --user .*ally/tools/save-run.sh --watch [0-9]+$' "$out"
 if launch "$RUN" --no-tail --no-record "$GAME" | grep -q '^systemd-run'; then
   printf 'FAIL: recorded with --no-record\n' >&2
   FAILED=1

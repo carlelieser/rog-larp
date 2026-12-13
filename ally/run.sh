@@ -11,7 +11,7 @@ Usage: ally/run.sh [options] [game_exe_or_dir] [-- extra larp args...]
 
 linux/run.sh with what a ROG Ally needs: the settings of ally/common.sh, the
 Series S console, frame_rate and stream_budget of the package's options.ini,
-and every run saved with its memory over time (ally/save-run.sh).
+and every run saved with its memory over time (ally/tools/save-run.sh).
 
 Options:
   --no-record              Do not watch the memory nor save the run
@@ -75,7 +75,7 @@ if [[ "$RECORD" -eq 1 ]]; then
   mkdir -p "$runs"
   systemd-run --user --quiet --collect --unit "larp-record-$$" \
     --setenv=ALLY_RUNS_DIR="$runs" --setenv=LARP_LINUX_LOG="$LARP_LINUX_LOG" \
-    "$SCRIPT_DIR/save-run.sh" --watch "$$" ||
+    "$SCRIPT_DIR/tools/save-run.sh" --watch "$$" ||
     printf 'warning: no systemd user session: this run is not saved.\n' >&2
 fi
 

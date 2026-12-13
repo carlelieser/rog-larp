@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Saves a run: play.log, the memory over time (ally/memwatch.sh), the kernel's
+# Saves a run: play.log, the memory over time (ally/tools/memwatch.sh), the kernel's
 # kills for memory, and summary.txt of them.
 # Usage: save-run.sh --watch <pid>    watch the run of that ally/run.sh, then save it
 #        save-run.sh [memwatch.tsv]   save the last run

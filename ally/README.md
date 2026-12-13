@@ -9,7 +9,7 @@ call those, and `linux/` itself stays as upstream has it.
 | `setup.sh` | 8 GB of swap on disk, on again after every restart. `--check` says what is in place. |
 | `run.sh` | The settings below, `--console series-s`, the package's `options.ini`, and every run saved. |
 | `build.sh` | Builds in a distrobox, as Bazzite has no compiler. `--make-box` makes it, once. |
-| `save-run.sh`, `memwatch.sh` | The log, the memory over time and a summary of each run, in `~/.local/share/larp/runs`. |
+| `tools/save-run.sh`, `tools/memwatch.sh` | The log, the memory over time and a summary of each run, in `~/.local/share/larp/runs`. |
 
 ## Once
 
