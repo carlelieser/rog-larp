@@ -55,11 +55,15 @@ args_line() { sed -n 's/ > "Z:.*//; /^larp arguments:/p' <<<"$1"; }
 RUN="$PKG/ally/run.sh"
 
 out="$(launch "$RUN" --no-tail "$GAME")"
-for want in LARP_UMA:1 LARP_PACK_COPIES:1 LARP_TITLE_MEMORY:title LARP_DSTORAGE_WORKERS:4 \
-  LARP_DSTORAGE_STAGING_MB:32 LARP_RESOLUTION:1080p LARP_UPSCALER_SCALE:ultra-performance LARP_FSR_MODEL:lite \
+for want in "LARP_UPSCALER_SCALE:ultra performance" LARP_UMA:1 LARP_PACK_COPIES:1 LARP_TITLE_MEMORY:title LARP_DSTORAGE_WORKERS:4 \
+  LARP_DSTORAGE_STAGING_MB:32 LARP_RESOLUTION:1080p LARP_FSR_MODEL:lite \
   LARP_MEMORY_LINE:1 LARP_CARD_TIMES:0 LARP_FRAME_RATE:60; do
   check "${want%%:*} by default" "^${want%%:*}=${want#*:}\$" "$out"
 done
+# larp ignores a name it does not know and says so only in its log.
+scale="$(sed -n 's/^LARP_UPSCALER_SCALE=//p' <<<"$out")"
+check "larp knows the upscaler scale '$scale'" "^ +c\\(\"$scale\", " \
+  "$(sed -n '/key: "upscaler_mode"/,/env:/p' "$REPO/crates/larp-game/src/settings.rs")"
 check "the Series S by default, a path with spaces whole" 'my game\\game_scarlett_master.exe" --execute --console series-s$' "$(args_line "$out")"
 if grep -q 'no swap on disk' <<<"$out"; then
   printf 'FAIL: warned about a swap that is on\n' >&2

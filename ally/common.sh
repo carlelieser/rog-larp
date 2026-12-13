@@ -65,7 +65,7 @@ ally_defaults() {
   export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-32}"
   # The screen's 1080p out of 640x368, by the lighter model of FSR 4.
   export LARP_RESOLUTION="${LARP_RESOLUTION:-1080p}"
-  export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-ultra-performance}"
+  export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-ultra performance}"
   export LARP_FSR_MODEL="${LARP_FSR_MODEL:-lite}"
   # The memory of each pool in the log. The card's times stay off: taking
   # them costs the card time of its own.
