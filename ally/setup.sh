@@ -13,11 +13,16 @@ Prepares a ROG Ally (RC71L) for larp: 8 GB of swap on disk, kept across
 restarts (asks for your password once), then what linux/setup.sh does, but for
 the native d3dcompiler_47.dll: it switches on larp's own ray tracing passes,
 which the Ally runs without. --force-d3dcompiler installs it.
+Where you have Lossless Scaling, its Lossless.dll is copied beside larp.exe for
+the frame generator LSFG.
 Safe to run again: what is in place already stays as it is.
 
 Options:
   --check                  Say what is in place, change nothing
   --skip-swap              Leave the swap alone
+  --lossless-scaling PATH  Your Lossless Scaling, for the frame generator LSFG:
+                           its folder, its zip or its Lossless.dll. Without
+                           this, Steam's own copy where it is installed
   --any-device             Go on where the hardware is not an RC71L
   -h, --help               Show this help message
 All others are linux/setup.sh's (linux/setup.sh --help).
@@ -27,11 +32,17 @@ EOF
 CHECK=0
 SKIP_SWAP=0
 ANY_DEVICE=0
+LOSSLESS=""
 ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check) CHECK=1; ARGS+=("$1") ;;
     --skip-swap) SKIP_SWAP=1 ;;
+    --lossless-scaling)
+      if [[ -z "${2:-}" ]]; then printf 'error: --lossless-scaling needs a path.\n' >&2; exit 1; fi
+      LOSSLESS="$2"
+      shift
+      ;;
     --any-device) ANY_DEVICE=1 ;;
     -h|--help) usage; exit 0 ;;
     *) ARGS+=("$1") ;;
@@ -61,6 +72,7 @@ if [[ "$CHECK" -eq 1 ]]; then
   else
     printf '  next start:  normal\n'
   fi
+  printf '  LSFG:        %s\n' "$([[ -f "$(ally_lsfg_dll)" ]] && echo 'Lossless.dll in place' || echo 'no Lossless.dll (see --lossless-scaling)')"
   exec "$LINUX_DIR/setup.sh" "${ARGS[@]}"
 fi
 
@@ -122,6 +134,14 @@ if [[ "$SKIP_SWAP" -eq 0 ]]; then
     ally_swap_active || { printf 'error: %s is not on after its setup; see: systemctl status %s\n' "$ALLY_SWAPFILE" "$unit" >&2; exit 1; }
     printf 'Swap on disk: on.\n'
   fi
+fi
+
+if [[ -z "$LOSSLESS" && ! -f "$(ally_lsfg_dll)" ]]; then
+  LOSSLESS="$(ally_steam_lossless)"
+fi
+if [[ -n "$LOSSLESS" ]]; then
+  ally_copy_lossless "$LOSSLESS"
+  printf 'LSFG: %s in place.\n' "$(ally_lsfg_dll)"
 fi
 
 if ! ally_args_have --force-d3dcompiler "${ARGS[@]}"; then

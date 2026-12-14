@@ -123,3 +123,52 @@ ally_args_have() {
   done
   return 1
 }
+
+# Where larp looks for the user's own Lossless.dll (the frame generator LSFG).
+ally_lsfg_dll() {
+  printf '%s/bin/lsfg/Lossless.dll\n' "$(larp_repo_root)"
+}
+
+# Steam's folder of Lossless Scaling in any of its libraries; "" without one.
+ally_steam_lossless() {
+  local vdf library
+  for vdf in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"; do
+    vdf="$vdf/steamapps/libraryfolders.vdf"
+    [[ -f "$vdf" ]] || continue
+    while IFS= read -r library; do
+      if [[ -f "$library/steamapps/common/Lossless Scaling/Lossless.dll" ]]; then
+        printf '%s\n' "$library/steamapps/common/Lossless Scaling"
+        return 0
+      fi
+    done < <(sed -n 's/^[[:space:]]*"path"[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$vdf")
+  done
+}
+
+# Copies Lossless.dll out of `from` (the folder, the zip or the file itself) to
+# where larp looks for it. Nothing of it is run.
+ally_copy_lossless() {
+  local from="$1" to entry
+  to="$(ally_lsfg_dll)"
+  if [[ ! -f "${to%/lsfg/*}/larp.exe" ]]; then
+    printf 'error: no larp.exe in %s to put Lossless.dll beside.\n' "${to%/lsfg/*}" >&2
+    return 1
+  fi
+  [[ -d "$from" ]] && from="$from/Lossless.dll"
+  if [[ ! -f "$from" ]]; then
+    printf 'error: no such file: %s\n' "$from" >&2
+    return 1
+  fi
+  mkdir -p "${to%/*}"
+  case "${from,,}" in
+    *.zip)
+      entry="$(unzip -Z1 "$from" | grep -m1 -E '(^|/)Lossless\.dll$' || true)"
+      if [[ -z "$entry" ]]; then
+        printf 'error: no Lossless.dll in %s\n' "$from" >&2
+        return 1
+      fi
+      unzip -p "$from" "$entry" > "$to.part"
+      ;;
+    *) cp "$from" "$to.part" ;;
+  esac
+  mv "$to.part" "$to"
+}

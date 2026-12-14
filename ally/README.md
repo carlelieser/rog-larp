@@ -6,7 +6,7 @@ call those, and `linux/` itself stays as upstream has it.
 
 | Script | On top of `linux/` |
 | --- | --- |
-| `setup.sh` | 8 GB of swap on disk, on again after every restart. `--check` says what is in place. |
+| `setup.sh` | 8 GB of swap on disk, on again after every restart; your `Lossless.dll` beside `larp.exe`. `--check` says what is in place. |
 | `run.sh` | The settings below, `--console series-s`, the package's `options.ini`, and every run saved. |
 | `build.sh` | Builds in a distrobox, as Bazzite has no compiler. `--make-box` makes it, once. |
 | `tools/how-ended.sh` | Tells a crash from a stop, so that only a crash makes the next start a safe mode. |
@@ -48,6 +48,21 @@ side by side.
 
 Leave `stream_budget = default` in `options.ini`: the budget then follows the
 free memory, from 2400 MB up. A number holds it where it is.
+
+## Frame generation
+
+F10 has it: **Frame generation** 2x and **Frame generator** `lsfg`. LSFG runs on
+your own copy of Lossless Scaling, which larp does not carry: `ally/setup.sh`
+copies its `Lossless.dll` to `bin/lsfg/`, from Steam's folder or from where you
+say (`ally/setup.sh --skip-swap --lossless-scaling "~/Downloads/Lossless Scaling.zip"`,
+or its folder). Measured on the Ally at 1080p, the card's milliseconds for each
+of the game's frames at 2x:
+
+| Flow scale | Performance | Quality |
+| --- | --- | --- |
+| 100% | 3.0 | 4.3 |
+| 75% (the default) | 1.6 | 2.9 |
+| 50% | 1.2 | 1.8 |
 
 ## Blurry textures, pop-in, flicker
 
