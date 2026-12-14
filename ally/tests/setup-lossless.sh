@@ -41,7 +41,7 @@ with zipfile.ZipFile("empty.zip", "w") as z:
     z.writestr("readme.txt", "none")')
 
 setup() {
-  out="$(env -i PATH="$PATH" HOME="$WORK/home" LARP_LINUX_CONFIG=/dev/null "$PKG/ally/setup.sh" --any-device --skip-swap "$@" 2>&1)"
+  out="$(env -i PATH="$PATH" HOME="$WORK/home" LARP_LINUX_CONFIG=/dev/null "$PKG/ally/setup.sh" --any-device --skip-swap --skip-build --skip-proton "$@" 2>&1)"
 }
 
 setup

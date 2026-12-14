@@ -9,17 +9,24 @@ usage() {
   cat <<'EOF'
 Usage: ally/setup.sh [options]
 
-Prepares a ROG Ally (RC71L) for larp: 8 GB of swap on disk, kept across
-restarts (asks for your password once), then what linux/setup.sh does, but for
-the native d3dcompiler_47.dll: it switches on larp's own ray tracing passes,
-which the Ally runs without. --force-d3dcompiler installs it.
-Where you have Lossless Scaling, its Lossless.dll is copied beside larp.exe for
-the frame generator LSFG.
+Prepares a ROG Ally (RC71L) for larp, start to end:
+  - 8 GB of swap on disk, kept across restarts (asks for your password once)
+  - larp.exe, built here where there is none (ally/build.sh)
+  - a Proton that runs the game, fetched where there is none (600 MB)
+  - the settings the Ally is played with (ally/settings.ini), where larp has
+    none yet
+  - where you have Lossless Scaling, its Lossless.dll beside larp.exe, for the
+    frame generator LSFG
+  - what linux/setup.sh does, but for the native d3dcompiler_47.dll: it
+    switches on larp's own ray tracing passes, which the Ally runs without.
+    --force-d3dcompiler installs it.
 Safe to run again: what is in place already stays as it is.
 
 Options:
   --check                  Say what is in place, change nothing
   --skip-swap              Leave the swap alone
+  --skip-build             Do not build larp.exe
+  --skip-proton            Do not fetch a Proton
   --lossless-scaling PATH  Your Lossless Scaling, for the frame generator LSFG:
                            its folder, its zip or its Lossless.dll. Without
                            this, Steam's own copy where it is installed
@@ -31,6 +38,8 @@ EOF
 
 CHECK=0
 SKIP_SWAP=0
+SKIP_BUILD=0
+SKIP_PROTON=0
 ANY_DEVICE=0
 LOSSLESS=""
 ARGS=()
@@ -38,6 +47,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --check) CHECK=1; ARGS+=("$1") ;;
     --skip-swap) SKIP_SWAP=1 ;;
+    --skip-build) SKIP_BUILD=1 ;;
+    --skip-proton) SKIP_PROTON=1 ;;
     --lossless-scaling)
       if [[ -z "${2:-}" ]]; then printf 'error: --lossless-scaling needs a path.\n' >&2; exit 1; fi
       LOSSLESS="$2"
@@ -50,6 +61,7 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+larp_load_config "$(larp_repo_root)"
 unit="$(systemd-escape --path --suffix=swap "$ALLY_SWAPFILE")"
 unit_file="${ALLY_UNIT_DIR:-/etc/systemd/system}/$unit"
 vram="$(ally_vram_mb)"
@@ -65,7 +77,10 @@ if [[ "$CHECK" -eq 1 ]]; then
   printf '  disk swap:   %s, %s\n' \
     "$(ally_swap_active && echo "on ($ALLY_SWAPFILE)" || echo 'OFF')" \
     "$(swap_kept && echo 'comes back after a restart' || echo 'GONE after a restart')"
-  larp_load_config "$(larp_repo_root)"
+  exe="$(ally_larp_exe)"
+  printf '  larp.exe:    %s\n' "$([[ -f "$exe" ]] && echo "$exe" || echo 'MISSING (setup builds it)')"
+  printf '  Proton:      %s\n' "$(ally_proton || echo "NONE THAT FITS (setup fetches $ALLY_PROTON)")"
+  printf '  settings:    %s\n' "$([[ -f "$(ally_settings_file)" ]] && echo 'your own (F10)' || echo "NONE YET (setup puts the Ally's)")"
   marker="$LARP_LINUX_CACHE/safe-mode.marker"
   if [[ -f "$marker" ]] && ! grep -qx 'ended=stopped' "$marker"; then
     printf '  next start:  SAFE MODE (the last run crashed): streaming held at 2000 MB\n'
@@ -136,7 +151,29 @@ if [[ "$SKIP_SWAP" -eq 0 ]]; then
   fi
 fi
 
-if [[ -z "$LOSSLESS" && ! -f "$(ally_lsfg_dll)" ]]; then
+if [[ ! -f "$(ally_larp_exe)" ]]; then
+  if [[ "$SKIP_BUILD" -eq 1 ]]; then
+    printf 'warning: no larp.exe; build it with %s/build.sh, then run this again.\n' "$SCRIPT_DIR" >&2
+  else
+    printf 'larp.exe: building it, with the tools for it first.\n'
+    "$SCRIPT_DIR/build.sh" --make-box --check-deps
+    "$SCRIPT_DIR/build.sh"
+  fi
+fi
+
+if [[ "$SKIP_PROTON" -eq 0 ]] && ! ally_proton > /dev/null; then
+  printf 'Proton: fetching %s...\n' "$ALLY_PROTON"
+  ally_fetch_proton
+fi
+
+settings="$(ally_settings_file)"
+if [[ ! -e "$settings" ]]; then
+  mkdir -p "${settings%/*}"
+  cp "$SCRIPT_DIR/settings.ini" "$settings"
+  printf "Settings: the Ally's, in %s.\\n" "$settings"
+fi
+
+if [[ -z "$LOSSLESS" && -f "$(ally_larp_exe)" && ! -f "$(ally_lsfg_dll)" ]]; then
   LOSSLESS="$(ally_steam_lossless)"
 fi
 if [[ -n "$LOSSLESS" ]]; then

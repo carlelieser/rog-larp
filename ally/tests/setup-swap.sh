@@ -24,10 +24,11 @@ ok() {
 # shellcheck disable=SC2329 # (called through ok)
 no() { ! "$@"; }
 
-mkdir -p "$WORK/pkg/linux" "$WORK/bin" "$WORK/units" "$WORK/dmi" "$WORK/drm/card1/device" "$WORK/home"
+mkdir -p "$WORK/pkg/linux" "$WORK/pkg/bin" "$WORK/bin" "$WORK/units" "$WORK/dmi" "$WORK/drm/card1/device" "$WORK/home"
 cp -r "$REPO/ally" "$WORK/pkg/"
 cp "$REPO/linux/common.sh" "$WORK/pkg/linux/"
 printf '#!/bin/sh\necho "linux setup: $*"\n' > "$WORK/pkg/linux/setup.sh"
+touch "$WORK/pkg/bin/larp.exe"
 echo 'ROG Ally RC71L' > "$WORK/dmi/product_name"
 echo 4294967296 > "$WORK/drm/card1/device/mem_info_vram_total"
 SWAP="$WORK/swap/swapfile"
@@ -57,7 +58,7 @@ setup() {
   : > "$WORK/calls"
   out="$(env -i PATH="$WORK/bin:$PATH" HOME="$WORK/home" LARP_LINUX_CONFIG=/dev/null ALLY_SWAPFILE="$SWAP" \
     ALLY_UNIT_DIR="$WORK/units" ALLY_DMI="$WORK/dmi" ALLY_DRM="$WORK/drm" ALLY_PROC_SWAPS="$WORK/swaps" \
-    "$WORK/pkg/ally/setup.sh" "$@" 2>&1)"
+    "$WORK/pkg/ally/setup.sh" --skip-build --skip-proton "$@" 2>&1)"
 }
 
 zram

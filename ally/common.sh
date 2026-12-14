@@ -25,6 +25,11 @@ ALLY_SWAP_PRIORITY=10
 # or 8 GB the rest is too little for the game.
 ALLY_VRAM_MB=4096
 
+# The Proton the Ally is played with, fetched where there is none that fits.
+ALLY_PROTON='GE-Proton11-17-x86_64'
+ALLY_PROTON_URL="https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-17/$ALLY_PROTON.tar.gz"
+ALLY_PROTON_SHA256='2ea856b78585da26858095001c2f41daae4b418c024d26aa752e7b260fe94c78'
+
 # What each run is saved under: its log, its memory by the quarter minute.
 ally_runs_dir() {
   printf '%s\n' "${ALLY_RUNS_DIR:-$LARP_LINUX_DATA/runs}"
@@ -124,9 +129,55 @@ ally_args_have() {
   return 1
 }
 
+# The larp.exe linux/run.sh starts: the checkout's own build, else the package's.
+# Where there is neither, the one a build makes.
+ally_larp_exe() {
+  local root built
+  root="$(larp_repo_root)"
+  built="$root/target/x86_64-pc-windows-msvc/release/larp.exe"
+  if [[ ! -f "$built" && -f "$root/bin/larp.exe" ]]; then
+    built="$root/bin/larp.exe"
+  fi
+  printf '%s\n' "$built"
+}
+
 # Where larp looks for the user's own Lossless.dll (the frame generator LSFG).
 ally_lsfg_dll() {
-  printf '%s/bin/lsfg/Lossless.dll\n' "$(larp_repo_root)"
+  local exe
+  exe="$(ally_larp_exe)"
+  printf '%s/lsfg/Lossless.dll\n' "${exe%/*}"
+}
+
+# The game's settings, which F10 changes.
+ally_settings_file() {
+  printf '%s/data/7952987A/settings.ini\n' "$LARP_LINUX_DATA"
+}
+
+# The Proton linux/run.sh takes, where it is one for the Ally: with FSR 4, and
+# with the shader translation the game needs. Fails, with nothing, on another.
+ally_proton() {
+  local dir
+  dir="$(larp_find_proton 2>/dev/null)" || return 1
+  if [[ -z "${PROTONPATH:-}" ]] && ! larp_proton_has_fsr4 "$dir"; then
+    return 1
+  fi
+  printf '%s\n' "$dir"
+}
+
+ally_fetch_proton() {
+  local tools="$HOME/.local/share/Steam/compatibilitytools.d" tmp
+  mkdir -p "$tools"
+  tmp="$(mktemp -d "$tools/.larp-XXXXXX")"
+  if curl -fL --retry 3 --progress-bar "$ALLY_PROTON_URL" -o "$tmp/proton.tar.gz" &&
+    printf '%s  %s\n' "$ALLY_PROTON_SHA256" "$tmp/proton.tar.gz" | sha256sum -c --quiet - &&
+    tar -xzf "$tmp/proton.tar.gz" -C "$tmp" &&
+    mv -T "$tmp/$ALLY_PROTON" "$tools/$ALLY_PROTON"; then
+    rm -rf "$tmp"
+    return 0
+  fi
+  rm -rf "$tmp"
+  printf 'error: could not fetch %s.\n' "$ALLY_PROTON" >&2
+  return 1
 }
 
 # Steam's folder of Lossless Scaling in any of its libraries; "" without one.
