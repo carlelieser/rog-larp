@@ -672,8 +672,9 @@ void mean() {
     // no room has been seen.
     float3 sum = 0, rooms = 0;
     float count = 0;
-    // Sixteen at a time: one by one, the card waits for each.
-    for (uint i = 0; i < CELLS; i += 16) {
+    // Sixteen at a time: one by one, the card waits for each. (Without
+    // `loop` the compiler unrolls all of it: 150 times the code.)
+    [loop] for (uint i = 0; i < CELLS; i += 16) {
         [unroll] for (uint k = 0; k < 16; k++) {
             float3 c = cells[i + k].rgb;
             float of_room = cells[CELLS + 1 + i + k].w >= 0.0 ? 1.0 : 0.0;
@@ -757,7 +758,7 @@ void lend() {
 void lend_far() {
     Probe p = far_at(0.0);
     uint count = 0;
-    for (uint i = 0; i < CELLS; i += 16) {
+    [loop] for (uint i = 0; i < CELLS; i += 16) {
         [unroll] for (uint k = 0; k < 16; k++) count += cells[CELLS + 1 + i + k].w >= 0.0 ? 1 : 0;
     }
     float inside = saturate(4.0 * float(count) / float(CELLS) - 1.0);
@@ -1338,13 +1339,24 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     })
 }
 
+/// The passes, made when first asked for: by a drawing thread of the title's,
+/// whose stack of 1 MB is not for a compiler's and a driver's recursion. Wine
+/// ends a thread that runs out of stack without a word, and the others would
+/// wait for the passes for good: so they are made on a thread with room.
 fn pass() -> Option<&'static Pass> {
+    const STACK: usize = 16 << 20;
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes))
-            .inspect_err(|e| tracing::error!(error = %e, "ray tracing off: the estimate's passes could not be made"))
-            .ok()
+        let all = || {
+            make(&host.device, |bytes| host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes))
+                .inspect_err(|e| tracing::error!(error = %e, "ray tracing off: the estimate's passes could not be made"))
+                .ok()
+        };
+        std::thread::scope(|scope| {
+            let maker = std::thread::Builder::new().name("larp-estimate".into()).stack_size(STACK).spawn_scoped(scope, all);
+            maker.map_or_else(|_| all(), |maker| maker.join().ok().flatten())
+        })
     })
     .as_ref()
 }
@@ -1861,7 +1873,10 @@ mod tests {
             ("#define REFLECT\n#define SKY\n", s!("reflect_light")),
             ("#define REFLECT\n#define SKY\n#define FLOATS\n", s!("reflect_light")),
         ] {
-            crate::host::compile(&format!("{parts}{SOURCE}"), entry, s!("cs_5_1")).expect(parts);
+            let code = crate::host::compile(&format!("{parts}{SOURCE}"), entry, s!("cs_5_1")).expect(parts);
+            // (The largest has 52 KB. A loop the compiler unrolled had 648: seconds to
+            // compile, and more stack than a thread of the title's has.)
+            assert!(code.len() < 100_000, "{parts}: {} bytes of code", code.len());
         }
         let Some(host) = host() else {
             return;
