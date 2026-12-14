@@ -470,6 +470,9 @@ pub(crate) struct Frame<'a> {
     /// it was.
     pub picture: &'a ID3D12Resource,
     pub bare: Option<&'a ID3D12Resource>,
+    /// Nothing writes `bare` until the generation after this one has been sent to the card, and it rests in this
+    /// state between the two: the next generation reads it once more as the frame before's, and no copy is taken.
+    pub bare_stays: Option<D3D12_RESOURCE_STATES>,
     pub outputs: &'a [ID3D12Resource],
     /// Where each of the generated ones lies between the frame before (0) and this one (1).
     pub times: &'a [f32],
@@ -478,7 +481,6 @@ pub(crate) struct Frame<'a> {
 }
 
 /// What was generated from last.
-#[derive(Clone, Copy)]
 struct History {
     /// The frames given so far: [`Context::phase`] goes by it.
     frames: u64,
@@ -486,6 +488,9 @@ struct History {
     valid: bool,
     /// That frame's picture was the one without the interface.
     bare: bool,
+    /// By frame, the pictures that stayed ([`Frame::bare_stays`]) and their states of rest; none for a frame whose
+    /// picture was copied to [`Context::previous`]. Held for as many frames as may be on their way through the card.
+    stayed: [Option<(ID3D12Resource, D3D12_RESOURCE_STATES)>; FRAMES as usize],
 }
 
 /// A frame generation context: for pictures of one size and format.
@@ -502,7 +507,9 @@ pub(crate) struct Context {
     slots: Vec<Held>,
     /// By [`Context::feature`].
     features: Vec<Held>,
-    previous: ID3D12Resource,
+    /// A copy of the frame before's picture, made with the first that did not stay.
+    previous: OnceLock<ID3D12Resource>,
+    device: ID3D12Device,
     tables: Tables,
     history: Mutex<History>,
     /// The card memory it took, in bytes.
@@ -535,10 +542,7 @@ impl Context {
         for size in graph.features {
             descs.extend(std::iter::repeat_n(texture_desc(size, pixel_format(Pixel::Features), writable), graph.parts * KEPT));
         }
-        let picture = texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE);
-        descs.push(picture);
-        let (mut textures, memory) = placed(device, &descs)?;
-        let previous = textures.pop().ok_or("its textures")?;
+        let (textures, memory) = placed(device, &descs)?;
         let mut held = textures.into_iter().zip(&descs).map(|(texture, desc)| Held { texture, format: desc.Format });
         let slots: Vec<Held> = held.by_ref().take(graph.slots.len()).collect();
         let features: Vec<Held> = held.collect();
@@ -553,9 +557,10 @@ impl Context {
             luma,
             slots,
             features,
-            previous,
+            previous: OnceLock::new(),
+            device: device.clone(),
             tables: Tables::new(device, passes * KEPT as u32 + FRAMES * FRAME_TABLES)?,
-            history: Mutex::new(History { frames: 0, valid: false, bare: false }),
+            history: Mutex::new(History { frames: 0, valid: false, bare: false, stayed: [const { None }; FRAMES as usize] }),
             memory,
             graph,
         };
@@ -676,6 +681,23 @@ impl Context {
         }
     }
 
+    /// The texture the pictures that do not stay are copied to, in the state of rest.
+    fn own_previous(&self) -> Result<&ID3D12Resource, String> {
+        if let Some(previous) = self.previous.get() {
+            return Ok(previous);
+        }
+        let (mut made, _) = placed(&self.device, &[texture_desc(self.size, self.format, D3D12_RESOURCE_FLAG_NONE)])?;
+        let made = made.pop().ok_or("its textures")?;
+        Ok(self.previous.get_or_init(|| made))
+    }
+
+    /// A frame with (`bare`) or without a picture free of the interface goes on from the one before: its
+    /// [`Frame::picture`] is only read by shaders, and not copied as for a frame with none before it.
+    pub(crate) fn goes_on(&self, bare: bool) -> bool {
+        let history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        history.valid && history.bare == bare
+    }
+
     /// Records on `list` the generation of `f.outputs` at `f.times` between the frame before and `f`'s (of none:
     /// `f`'s frame is only taken in, for the next); Err: what failed, with nothing recorded.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
@@ -691,15 +713,21 @@ impl Context {
             }
         }
         let outputs = &f.outputs[..f.outputs.len().min(f.times.len()).min(MOST as usize)];
-        let History { frames, valid, bare } = *self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let History { frames, valid, bare, .. } = *history;
+        let place = |frame: u64| (frame % u64::from(FRAMES)) as usize;
         let phase = (frames % KEPT as u64) as usize;
-        let pictures = [source, &self.previous];
+        // (Between a picture with the interface and one without, the interface would come out half there.)
+        let start = !valid || f.reset || bare != f.bare.is_some();
+        let stays = f.bare.zip(f.bare_stays);
+        let own = if stays.is_none() { Some(self.own_previous()?) } else { self.previous.get() };
+        let before = if start { None } else { history.stayed[place(frames.wrapping_sub(1))].clone() };
+        // (Of a start the one before is not read.)
+        let pictures = [source, before.as_ref().map(|(t, _)| t).or(own).unwrap_or(source)];
         let pass_of = |shader: Shader| self.graph.passes.iter().position(|p| p.shader == shader);
         let (Some(luma), Some(picture)) = (pass_of(Shader::Luma), pass_of(Shader::Picture)) else {
             return Err("no passes".to_owned());
         };
-        // (Between a picture with the interface and one without, the interface would come out half there.)
-        let start = !valid || f.reset || bare != f.bare.is_some();
         let shared_table = self.frame_table(frames, 0);
         self.write_table(shared_table, luma, phase, &pictures, None);
         if !start {
@@ -709,6 +737,10 @@ impl Context {
         }
         // SAFETY: an open list and our heap, which lives until the list has run.
         unsafe { list.SetDescriptorHeaps(&[Some(self.tables.heap.clone())]) };
+        if let Some((before, rest)) = &before {
+            // SAFETY: an open list; a live texture in the state it rests in.
+            unsafe { list.ResourceBarrier(&[transition(before, *rest, REST)]) };
+        }
         self.record(list, &self.graph.shared, phase, shared_table, 0.0);
         if start {
             self.record_start(list, phase, f.picture, outputs);
@@ -726,9 +758,16 @@ impl Context {
                 }
             }
         }
+        if let Some((before, rest)) = &before {
+            // SAFETY: as above, put back.
+            unsafe { list.ResourceBarrier(&[transition(before, REST, *rest)]) };
+        }
         // This frame's picture becomes the one before.
-        copies(list, &[(source, REST, &self.previous, REST)]);
-        *self.history.lock().unwrap_or_else(|e| e.into_inner()) = History { frames: frames + 1, valid: true, bare: f.bare.is_some() };
+        if let (None, Some(own)) = (stays, own) {
+            copies(list, &[(source, REST, own, REST)]);
+        }
+        history.stayed[place(frames)] = stays.map(|(bare, rest)| (bare.clone(), rest));
+        (history.frames, history.valid, history.bare) = (frames + 1, true, f.bare.is_some());
         Ok(())
     }
 

@@ -92,13 +92,15 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+    D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RANGE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATES,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
-    ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator, ID3D12Device,
+    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
@@ -1575,6 +1577,69 @@ struct OwnList {
     list: ID3D12GraphicsCommandList,
     sent: u64,
     zones: crate::cardzones::OwnerLanded,
+    /// Around all it records, where the device makes them.
+    stamps: Option<Stamps>,
+}
+
+/// Two timestamps of the card's around an [`OwnList`]'s commands.
+struct Stamps {
+    heap: ID3D12QueryHeap,
+    out: ID3D12Resource,
+    /// What the list is for ([`CARD_KEPT`], [`CARD_SHOWN`]), from when it is sent until its time is taken.
+    of: Option<&'static str>,
+}
+
+impl Stamps {
+    fn new(device: &ID3D12Device) -> Option<Stamps> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 16,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let query = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 };
+        let (mut stamps, mut out) = (None, None);
+        // SAFETY: plain creation of a query heap and a buffer.
+        unsafe {
+            device.CreateQueryHeap(&query, &mut stamps).ok()?;
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut out)
+                .ok()?;
+        }
+        Some(Stamps { heap: stamps?, out: out?, of: None })
+    }
+
+    fn begin(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: an open list; our heap, kept as long as the list.
+        unsafe { list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
+    }
+
+    fn end(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: as above, and our buffer of two timestamps.
+        unsafe {
+            list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.out, 0);
+        }
+    }
+
+    /// What the list was for and the card's ticks in it, once, when it has run.
+    fn taken(&mut self) -> Option<(&'static str, u64)> {
+        let of = self.of.take()?;
+        let mut at = std::ptr::null_mut();
+        // SAFETY: our buffer, written by a list that has run.
+        let [from, to] = unsafe {
+            self.out.Map(0, None, Some(&mut at)).ok()?;
+            let stamps = at.cast::<[u64; 2]>().read_unaligned();
+            self.out.Unmap(0, Some(&D3D12_RANGE::default()));
+            stamps
+        };
+        Some((of, to.saturating_sub(from)))
+    }
 }
 
 /// What the card's time goes under (`crate::cardzones`) in the list that
@@ -2175,7 +2240,10 @@ impl Presenting {
             anchor: None,
             mid: Midframe::new(),
             adaptive: None,
-            meter: ShownMeter::new(),
+            meter: ShownMeter {
+                frequency: host.queue_clock(crate::queues::GRAPHICS).map_or(0, |(_, frequency)| frequency),
+                ..ShownMeter::new()
+            },
         })
     }
 
@@ -2209,6 +2277,11 @@ impl Presenting {
         self.retiring.retain(|(value, _)| *value > finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
+        for list in self.lists.iter_mut().filter(|l| l.sent <= finished) {
+            if let Some((of, ticks)) = list.stamps.as_mut().and_then(Stamps::taken) {
+                self.meter.ran(of, ticks);
+            }
+        }
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -2224,6 +2297,7 @@ impl Presenting {
                             list,
                             sent: 0,
                             zones: Default::default(),
+                            stamps: Stamps::new(&host.device),
                         })
                     })()
                 };
@@ -2246,9 +2320,15 @@ impl Presenting {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
+                if let Some(stamps) = &own.stamps {
+                    stamps.begin(&own.list);
+                }
                 own.zones.begin(&own.list, name);
                 record(&own.list, &own.zones);
                 own.zones.close(host, &own.list);
+                if let Some(stamps) = &own.stamps {
+                    stamps.end(&own.list);
+                }
                 own.list.Close()?;
                 host.run_own(&own.list, &self.fence, self.sent + 1)
             })()
@@ -2257,6 +2337,9 @@ impl Presenting {
             Ok(()) => {
                 self.sent += 1;
                 own.sent = self.sent;
+                if let Some(stamps) = &mut own.stamps {
+                    stamps.of = Some(name);
+                }
                 true
             }
             Err(e) => {
@@ -3463,6 +3546,15 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() && !use_proxy { hudless } else { None };
+    // LSFG that goes on from the frame before, with none of the title's own pictures to show, reads the title's
+    // picture once, where its interface is put back: from the title's texture, which is not copied then.
+    let in_place = !reset
+        && over.is_empty()
+        && moments.as_ref().is_some_and(|moments| moments.iter().all(|m| !m.own))
+        && matches!(feature.as_deref(), Some(Feature { of: Of::Lsfg(context), .. }) if context.goes_on(true))
+        && hudless.as_ref().is_some_and(|h| fits(h, size, format))
+        && crate::mvfg::interface_ready()
+        && read_by_shaders(&shown.texture, size, format);
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if !use_proxy && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -3473,6 +3565,14 @@ pub(crate) fn present(
         // one does (`crate::barriers::bracket`); our pictures and copies in
         // their states of rest, which they are left in.
         unsafe {
+            if let (true, Some(Of::Lsfg(context)), Some(bare)) = (in_place, feature.as_ref().map(|f| &f.of), &hudless) {
+                zones.mark(list, Generator::Lsfg.card_name());
+                let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
+                crate::barriers::record_textures(list, &read);
+                failure = generate_lsfg(list, context, &shown.texture, Some(bare), &pictures.generated, &times, false).err();
+                crate::barriers::record_textures(list, &unread);
+                return;
+            }
             let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
             for plane in over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
@@ -3506,7 +3606,11 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
-            if let Some(feature) = &feature {
+            if let Some(Of::Lsfg(context)) = feature.as_ref().map(|f| &f.of) {
+                zones.mark(list, Generator::Lsfg.card_name());
+                let bare = hudless.as_ref().filter(|h| crate::mvfg::interface_ready() && fits(h, size, format));
+                failure = generate_lsfg(list, context, &pictures.kept, bare, &pictures.generated, &times, reset).err();
+            } else if let Some(feature) = &feature {
                 let to_write: Vec<_> = pictures
                     .generated
                     .iter()
@@ -3527,12 +3631,7 @@ pub(crate) fn present(
                 // interface and leaves the interface to us, which is put
                 // back over its frames unmoved ([`crate::mvfg::interface`]).
                 let bare = || {
-                    hudless.as_ref().filter(|h| {
-                        crate::mvfg::interface_ready() && {
-                            let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
-                            (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-                        }
-                    })
+                    hudless.as_ref().filter(|h| crate::mvfg::interface_ready() && fits(h, size, format))
                 };
                 match (&feature.of, &scene) {
                     (Of::Ngx(ngx), Some(Scene { inputs, view })) => {
@@ -3595,16 +3694,7 @@ pub(crate) fn present(
                             }
                         }
                     }
-                    (Of::Lsfg(context), _) => {
-                        let frame = crate::lsfg::Frame {
-                            picture: &pictures.kept,
-                            bare: bare(),
-                            outputs: &pictures.generated[..times.len()],
-                            times: &times,
-                            reset,
-                        };
-                        failure = context.generate(list, &frame).err();
-                    }
+                    (Of::Lsfg(_), _) => {}
                     (_, None) => failure = Some("no inputs".to_owned()),
                     (Of::Mvfg(context), Some(Scene { inputs, .. })) => {
                         let frame = crate::mvfg::Frame {
@@ -3700,6 +3790,10 @@ pub(crate) fn present(
         p.anew = true;
         p.earlier = None;
         p.drop_ticks();
+        if in_place {
+            // There is no copy of it: the caller shows it.
+            return false;
+        }
         p.show(host, Shown::Kept);
         return true;
     }
@@ -3783,6 +3877,55 @@ pub(crate) fn present(
     drop(presenting);
     wake_pacer();
     true
+}
+
+/// `texture` is of this size and format.
+fn fits(texture: &ID3D12Resource, size: [u32; 2], format: DXGI_FORMAT) -> bool {
+    // SAFETY: a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    (desc.Width, desc.Height, desc.Format) == (u64::from(size[0]), size[1], format)
+}
+
+/// A shader can read the title's `texture` as a picture of this size and format.
+fn read_by_shaders(texture: &ID3D12Resource, size: [u32; 2], format: DXGI_FORMAT) -> bool {
+    // SAFETY: a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    (desc.Width, desc.Height) == (u64::from(size[0]), size[1])
+        && (desc.MipLevels, desc.DepthOrArraySize, desc.SampleDesc.Count) == (1, 1, 1)
+        && crate::mvfg::read_format(desc.Format) == crate::mvfg::read_format(format)
+        && (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE).0 == 0
+}
+
+/// Records LSFG's generation for the title's `picture`, in the state of a shader's read outside the pixel stage, into
+/// the first of `generated`, one for each of `times`. `bare` is the picture without the interface, a copy of
+/// [`crate::hudless`]'s, a copy's destination at rest, which is not written until the next present's generation is
+/// sent. Err: what failed.
+fn generate_lsfg(
+    list: &ID3D12GraphicsCommandList,
+    context: &crate::lsfg::Context,
+    picture: &ID3D12Resource,
+    bare: Option<&ID3D12Resource>,
+    generated: &[ID3D12Resource],
+    times: &[f32],
+    reset: bool,
+) -> Result<(), String> {
+    let outputs = &generated[..times.len()];
+    let (read, written) = (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let mut barriers: Vec<_> = outputs.iter().map(|g| transition(g, PICTURE_REST, written)).collect();
+    barriers.extend(bare.map(|b| transition(b, D3D12_RESOURCE_STATE_COPY_DEST, read)));
+    if !barriers.is_empty() {
+        // SAFETY: an open list of ours, and textures of ours in their states of rest.
+        unsafe { list.ResourceBarrier(&barriers) };
+    }
+    let bare_stays = bare.map(|_| D3D12_RESOURCE_STATE_COPY_DEST);
+    let made = context.generate(list, &crate::lsfg::Frame { picture, bare, bare_stays, outputs, times, reset });
+    let mut barriers: Vec<_> = outputs.iter().map(|g| transition(g, written, PICTURE_REST)).collect();
+    barriers.extend(bare.map(|b| transition(b, read, D3D12_RESOURCE_STATE_COPY_DEST)));
+    if !barriers.is_empty() {
+        // SAFETY: as above, put back.
+        unsafe { list.ResourceBarrier(&barriers) };
+    }
+    made
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours
@@ -3928,6 +4071,10 @@ struct ShownMeter {
     /// picture ([`pacer`]'s anchor), and how many waits for it ended at the cap instead.
     made_after: Vec<u32>,
     capped: u32,
+    /// The card's ticks a second (0: not known), and how many of its own lists ran and their ticks: those that
+    /// generate, and those that show a picture.
+    frequency: u64,
+    ran: [(u32, u64); 2],
 }
 
 impl ShownMeter {
@@ -3942,7 +4089,30 @@ impl ShownMeter {
             skipped: 0,
             made_after: Vec::new(),
             capped: 0,
+            frequency: 0,
+            ran: [(0, 0); 2],
         }
+    }
+
+    /// A list of ours for `of` ([`CARD_KEPT`], [`CARD_SHOWN`]) took the card `ticks`.
+    fn ran(&mut self, of: &'static str, ticks: u64) {
+        let (count, sum) = &mut self.ran[usize::from(of == CARD_SHOWN)];
+        (*count, *sum) = (*count + 1, *sum + ticks);
+    }
+
+    /// The card's time in lists of ours, for the line; nothing where it is not known.
+    fn card(&self) -> String {
+        let [(made, making), (shown, showing)] = self.ran;
+        if self.frequency == 0 || made == 0 {
+            return String::new();
+        }
+        let ms = |ticks: u64, over: u32| ticks as f64 * 1e3 / self.frequency as f64 / f64::from(over.max(1));
+        format!(
+            "; the card: {:.2} ms to generate for a frame of the title's, {:.2} ms to show a picture ({:.2} ms a frame)",
+            ms(making, made),
+            ms(showing, shown),
+            ms(making + showing, made)
+        )
     }
 
     /// [`pacer`]'s wait for the first generated picture, from the title's present at `since`,
@@ -3981,6 +4151,7 @@ impl ShownMeter {
             self.skipped = 0;
             self.made_after.clear();
             self.capped = 0;
+            self.ran = [(0, 0); 2];
         }
     }
 
@@ -4010,8 +4181,9 @@ impl ShownMeter {
         Some(format!(
             "frame generation shown: {shown:.1} pictures/s ({g} generated, {k} the title's, {} late and left out); \
              between shown pictures median {median:.1} ms, 95th percentile {p95:.1}, 99th {p99:.1}, longest {longest:.1}; \
-             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}",
-            self.skipped
+             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}{}",
+            self.skipped,
+            self.card()
         ))
     }
 }
@@ -4024,6 +4196,20 @@ fn percentile(v: &mut [u32], share: f64) -> f64 {
     }
     let at = ((v.len() - 1) as f64 * share.clamp(0.0, 1.0)).round() as usize;
     f64::from(*v.select_nth_unstable(at).1) / 1e3
+}
+
+#[cfg(test)]
+#[test]
+fn the_line_says_what_a_frame_of_the_titles_costs_the_card() {
+    let mut meter = ShownMeter::new();
+    assert_eq!(meter.card(), "", "no clock");
+    meter.frequency = 1_000_000;
+    assert_eq!(meter.card(), "", "nothing ran");
+    for (of, ticks) in [(CARD_KEPT, 2000), (CARD_SHOWN, 500), (CARD_KEPT, 4000), (CARD_SHOWN, 300), (CARD_SHOWN, 700)] {
+        meter.ran(of, ticks);
+    }
+    let line = meter.card();
+    assert!(line.contains("3.00 ms to generate") && line.contains("0.50 ms to show") && line.contains("(3.75 ms a frame)"), "{line}");
 }
 
 #[cfg(test)]

@@ -82,8 +82,16 @@ static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    textures: [ID3D12Resource; TEXTURES],
 }
+
+/// Two for the last two presents ([`HUD_TAKEN`]), four for the frames recorded meanwhile.
+const TEXTURES: usize = 6;
+
+/// The textures (their addresses) of the copies the last two presents took, the newest first. They are not written
+/// over: the generation behind a present reads its frame's and, with LSFG, the frame before's
+/// (`crate::lsfg::Frame::bare_stays`).
+static HUD_TAKEN: Mutex<[usize; 2]> = Mutex::new([0; 2]);
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 
@@ -207,11 +215,11 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     }
 }
 
-/// One of the four textures the colour without the interface is copied to
+/// One of the [`TEXTURES`] the colour without the interface is copied to
 /// (the first of them, from `id` on, that no pending or submitted copy
-/// still names), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown, or all four
-/// are in use.
+/// still names and neither of the last two presents took), made like
+/// `target` in the swap chain's format; `None` if `target` is no plain 2D
+/// texture of a format that is shown, or all are in use.
 fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
@@ -240,29 +248,47 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let textures = (0..4)
+        let textures = (0..TEXTURES)
             .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
             .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
+        let textures: [ID3D12Resource; TEXTURES] = textures.try_into().ok()?;
         *slot = Some(HudlessTextures { size, format: format.0, textures });
     }
     let textures = &slot.as_ref()?.textures;
     // A texture a copy still to be presented names is not written over.
     let pending = lock(&HUD_PENDING);
     let submitted = lock(&HUD_SUBMITTED);
-    let busy = |t: &ID3D12Resource| {
-        let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
-    };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
-        if !busy(&textures[pick]) {
-            return Some(textures[pick].clone());
-        }
+    let taken = *lock(&HUD_TAKEN);
+    let in_use = pending.iter().chain(submitted.iter()).map(|c| c.texture.as_raw() as usize).chain(taken);
+    if let Some(pick) = free_from(textures.each_ref().map(|t| t.as_raw() as usize), id, in_use) {
+        return Some(textures[pick].clone());
     }
     drop((pending, submitted));
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
     None
+}
+
+/// The first of `textures` (their addresses), from the place of `id` on, that is none of those `in_use`.
+fn free_from(textures: [usize; TEXTURES], id: u64, in_use: impl Iterator<Item = usize> + Clone) -> Option<usize> {
+    (0..TEXTURES).map(|i| (id as usize + i) % TEXTURES).find(|&pick| in_use.clone().all(|at| at != textures[pick]))
+}
+
+/// Whatever is recorded or waits to be presented, no copy goes to a texture one of the last two presents took, and
+/// there is one to go to with four frames on their way.
+#[cfg(test)]
+#[test]
+fn the_pictures_of_the_last_two_presents_are_not_written_over() {
+    let textures: [usize; TEXTURES] = std::array::from_fn(|n| 100 + n);
+    for id in 0..12 {
+        for (newest, before) in [(100, 105), (103, 102), (0, 0)] {
+            for waiting in [vec![], vec![101], vec![101, 104]] {
+                let in_use = waiting.iter().copied().chain([newest, before]);
+                let pick = textures[free_from(textures, id, in_use.clone()).expect("a free texture")];
+                assert!(in_use.clone().all(|at| at != pick), "{pick} of {newest}, {before}, {waiting:?}");
+            }
+        }
+    }
+    assert_eq!(free_from(textures, 3, textures.into_iter()), None);
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
@@ -271,12 +297,10 @@ pub(crate) fn submitted(id: u64) {
     if id == 0 {
         return;
     }
-    let copied = {
-        let mut pending = lock(&HUD_PENDING);
-        let at = pending.iter().position(|c| c.id == id);
-        at.map(|i| pending.swap_remove(i))
-    };
-    if let Some(copied) = copied {
+    // (Both held: a copy is in one or the other whenever [`hudless_texture`] looks.)
+    let mut pending = lock(&HUD_PENDING);
+    let at = pending.iter().position(|c| c.id == id);
+    if let Some(copied) = at.map(|i| pending.swap_remove(i)) {
         let mut submitted = lock(&HUD_SUBMITTED);
         if submitted.len() >= 8 {
             submitted.remove(0);
@@ -298,7 +322,11 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     let mut submitted = lock(&HUD_SUBMITTED);
     let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
     submitted.retain(|c| c.target != shown_addr);
-    if first.is_some() {
+    if let Some(first) = &first {
+        // (Before the copies submitted are let go of: it is never in neither.)
+        let mut taken = lock(&HUD_TAKEN);
+        *taken = [first.texture.as_raw() as usize, taken[0]];
+        drop(taken);
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
         HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
