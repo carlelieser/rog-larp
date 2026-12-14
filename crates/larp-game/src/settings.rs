@@ -65,6 +65,8 @@ pub enum Target {
     /// The size LSFG finds motion at (`larp_gpu::lsfg`), in percent of the
     /// picture's.
     LsfgFlow,
+    /// The pictures a second LSFG's adaptive generation makes up to.
+    LsfgTarget,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -121,10 +123,11 @@ impl Target {
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
-            Target::FrameGeneration => Some("off"),
-            Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FrameGeneration => Some("adaptive with LSFG, else off"),
+            Target::FrameGenerator => Some("LSFG where its Lossless.dll is, else DLSS, else FSR"),
             Target::LsfgModel => Some("performance"),
             Target::LsfgFlow => Some("75%"),
+            Target::LsfgTarget => Some("30"),
             Target::TextureDetail | Target::IndirectLightUpdates => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::RayTracing => Some("on"),
@@ -156,6 +159,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::LsfgModel
             | Target::LsfgFlow
+            | Target::LsfgTarget
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
@@ -582,9 +586,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling; LSFG needs none.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one), or with LSFG adaptive: as many as reach the LSFG target rate. Needs DLSS, FSR or DittoSR upscaling; LSFG needs none.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0), c("adaptive", 6.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -597,6 +601,24 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("lsfg", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "lsfg_target",
+        page: Page::Picture,
+        label: "LSFG target rate",
+        about: "The pictures a second adaptive frame generation makes up to, evenly spaced, from whatever rate the title reaches. Where the title is as fast by itself, nothing is generated.",
+        target: Target::LsfgTarget,
+        choices: &[
+            c("30", 30.0),
+            c("40", 40.0),
+            c("48", 48.0),
+            c("60", 60.0),
+            c("72", 72.0),
+            c("90", 90.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "lsfg_model",

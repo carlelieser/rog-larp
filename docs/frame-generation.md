@@ -14,7 +14,7 @@ larp ships none of these third-party files, and their licences do not let us: NV
 | RTX 40 | DLSS | 2x; 3x–6x with F10 → Frames → **MFG Unlocker** on (under *Compatibility mods*) (built in, no extra file; needs DLSS-G 310.1 or newer) |
 | RTX 20/30, GTX | FSR, or MVFG | FSR 2x; MVFG up to 6x |
 | AMD, Intel | FSR, or MVFG | FSR 2x; MVFG up to 6x |
-| Any, with your own Lossless Scaling | LSFG (section 5) | up to 6x |
+| Any, with your own Lossless Scaling | LSFG (section 5) | adaptive, or up to 6x |
 
 DLSS frame generation does not start on RTX 20/30 cards: NVIDIA's DLSS-G needs an RTX 40 or newer. With no generator named, larp uses FSR there.
 
@@ -96,15 +96,16 @@ Delete from `Larp\bin\`: `dxgi.dll`, `winmm.dll`, `OptiScaler.ini`, `libxess_fg.
 
 FSR frame generation (2x) and MVFG (up to 6x) are built in and need nothing added. FSR's multi-frame mode is not in the FidelityFX runtime larp loads. The OptiScaler route above starts from DLSS frame generation's inputs, which larp offers on NVIDIA cards only; it is untested on AMD and Intel.
 
-## 5. LSFG, with your own Lossless Scaling (any card, 2x–6x)
+## 5. LSFG, with your own Lossless Scaling (any card, adaptive or 2x–6x)
 
 LSFG is the frame generation of [Lossless Scaling](https://store.steampowered.com/app/993090/Lossless_Scaling/). larp runs its model (LSFG 3.1) itself, inside the game's own presents: Lossless Scaling does not have to run, and nothing is captured from the screen. larp does not carry the model: it reads the shaders out of the `Lossless.dll` of the copy you own, and never runs that file. Do not share the file; it is not free software.
 
 1. Where Lossless Scaling is installed in Steam's default folder on Windows, there is nothing to copy. Else put its `Lossless.dll` into `lsfg\` beside `larp.exe`, or name its place in `LARP_LSFG_PATH`.
-2. F10 → Frames: **Frame generator** `lsfg`, **Frame generation** 2x or more.
+2. Nothing more: where the file is found, LSFG is the default generator, and **Frame generation** is by default `adaptive`. Both are in F10 → Frames.
 
 `play.log` says at start whether it is there, and why not: the file was not found, or it is of a version whose shaders larp does not know (tested with 3.2.1).
 
+- **Frame generation** `adaptive`: as many pictures as reach the **LSFG target rate** (default 30 a second), evenly spaced, from whatever rate the title reaches: at 20 frames a second two of three pictures are generated, at 25 nearly every one. Where the title is as fast by itself, nothing is generated and it costs nothing. The title's own frame rate is not capped by it. `2x` to `6x` generate a fixed number to each frame instead.
 - **LSFG model**: `performance` (the default) or `quality`, which follows fine and fast motion more closely.
 - **LSFG flow scale**: the size the motion is looked for at, 100% to 25% of the picture's (default 75%). The picture itself keeps its size. Both change while the game runs.
 

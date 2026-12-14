@@ -113,9 +113,9 @@ impl Opt {
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = larp_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
-                    Target::Upscaler | Target::FrameGenerator => {
-                        larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
-                    }
+                    Target::Upscaler => larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned(),
+                    Target::FrameGenerator => larp_core::i18n::text("menu.default.lsfg_or_others").to_owned(),
+                    Target::FrameGeneration => larp_core::i18n::text("menu.default.adaptive_or_off").to_owned(),
                     _ => display_choice(self.def.target, ours),
                 };
                 format!("{default_word} ({ours_label})")
@@ -358,7 +358,7 @@ fn env_with(
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::LsfgModel | Target::LsfgFlow | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::LsfgModel | Target::LsfgFlow | Target::LsfgTarget | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // Also the switch's old numbers, which the documented variable
         // takes: 0 off, 1 on.
         Target::AntiLag2 => match text.trim() {
@@ -467,6 +467,7 @@ fn env_values(s: &Setting) -> String {
         | Target::IndirectLightUpdates
         | Target::LsfgModel
         | Target::LsfgFlow
+        | Target::LsfgTarget
         | Target::Fov(_) => names(),
         Target::AntiLag2 => format!("{}, or 0 or 1", names()),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
@@ -511,9 +512,7 @@ fn ours(target: Target, value: Option<f64>) {
             _ => Mode::On,
         }),
         Target::AntiLag2 => larp_gpu::antilag::set(value == Some(1.0)),
-        Target::FrameGeneration => {
-            larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
-        }
+        Target::FrameGeneration => larp_gpu::dlssfg::ask(value.map(|v| v as u32)),
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
@@ -526,6 +525,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::LsfgModel => larp_gpu::lsfg::ask_quality(value.map(|v| v >= 0.5)),
         Target::LsfgFlow => larp_gpu::lsfg::ask_flow(value.map(|v| v as u32)),
+        Target::LsfgTarget => larp_gpu::lsfg::ask_target(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::RayTracing => larp_gpu::norays::ask(value.is_none_or(|v| v >= 0.5)),
@@ -575,6 +575,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "adaptive" => Some("menu.choice.adaptive"),
         "centered" => Some("menu.choice.centered"),
         "screen edges" => Some("menu.choice.screen_edges"),
         _ => None,
@@ -605,6 +606,7 @@ fn ours_status(target: Target) -> String {
         | Target::IndirectLightUpdates
         | Target::LsfgModel
         | Target::LsfgFlow
+        | Target::LsfgTarget
         | Target::RayTracing
         | Target::HdrOutput
         | Target::HdrPaperWhite
@@ -1193,6 +1195,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::LsfgModel
             | Target::LsfgFlow
+            | Target::LsfgTarget
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
@@ -1252,6 +1255,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::LsfgModel
             | Target::LsfgFlow
+            | Target::LsfgTarget
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
@@ -2011,6 +2015,11 @@ mod tests {
         assert_eq!(
             own_env(by_key("frame_generation"), "6"),
             Some(("6".to_owned(), 5.0))
+        );
+        // Adaptive has no number: 6 is 6x.
+        assert_eq!(
+            own_env(by_key("frame_generation"), "Adaptive").map(|(_, v)| v),
+            Some(f64::from(larp_gpu::dlssfg::ADAPTIVE))
         );
         assert_eq!(
             own_env(by_key("texture_detail"), "2"),

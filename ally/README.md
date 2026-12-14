@@ -51,9 +51,10 @@ free memory, from 2400 MB up. A number holds it where it is.
 
 ## Frame generation
 
-F10 has it: **Frame generation** 2x and **Frame generator** `lsfg`. LSFG runs on
-your own copy of Lossless Scaling, which larp does not carry: `ally/setup.sh`
-copies its `Lossless.dll` to `bin/lsfg/`, from Steam's folder or from where you
+With your own copy of Lossless Scaling, its LSFG fills the game up to 30
+pictures a second, evenly spaced. This is on by default once its file is there;
+the rate (**LSFG target rate**) and the rest are in F10. larp does not carry the
+file: `ally/setup.sh` copies its `Lossless.dll` to `bin/lsfg/`, from Steam's folder or from where you
 say (`ally/setup.sh --skip-swap --lossless-scaling "~/Downloads/Lossless Scaling.zip"`,
 or its folder). Measured on the Ally at 1080p, the card's milliseconds for each
 of the game's frames at 2x:

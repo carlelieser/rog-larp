@@ -37,6 +37,7 @@ macro_rules! eprintln {
 
 mod submitzones;
 pub mod framewaits;
+mod adaptive;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;

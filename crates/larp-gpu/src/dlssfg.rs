@@ -5,15 +5,17 @@
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
 //! generator offers ([`offered`]: DLSS up to five, FSR one); off until
-//! asked. Unless one is named, DLSS generates where NGX offers frame
-//! generation, else FSR where AMD's runtime does. Either generator works
+//! asked. Unless one is named, LSFG generates where the user's file of it
+//! is, else DLSS where NGX offers frame generation, else FSR where AMD's
+//! runtime does. Either generator works
 //! with either of the layer's upscalers: both answer the title's upscaler
 //! dispatch, which gives frame generation its inputs.
 //!
 //! LSFG ([`Generator::Lsfg`], [`crate::lsfg`]) needs the pictures alone: it
 //! runs without an upscaler of the layer's, its inputs are not copied, and
-//! of a dispatch only the title's word for a cut is kept. It is named, never
-//! the default.
+//! of a dispatch only the title's word for a cut is kept. It also generates
+//! adaptively ([`Adaptive`]): not a number of frames to each of the title's,
+//! but as many as reach a rate.
 //!
 //! DittoSR's generator ([`Generator::Ditto`]) is the FSR path
 //! ([`crate::fsrfg`]) on DittoSR's runtime ([`crate::ffx::Library::Ditto`]),
@@ -211,8 +213,14 @@ impl Generator {
     }
 }
 
-/// The count last given to [`ask`].
+/// The count last given to [`ask`], [`ADAPTIVE`] or [`BY_DEFAULT`].
 static ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// For [`ask`]: as many frames as reach LSFG's target rate
+/// (`crate::lsfg::ask_target`); one to each with another generator.
+pub const ADAPTIVE: u32 = MOST_GENERATED + 1;
+/// Nothing was chosen: [`ADAPTIVE`] where LSFG is the generator, else none.
+const BY_DEFAULT: u32 = ADAPTIVE + 1;
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
 /// 4 DittoSR, 5 LSFG, 0 the default.
@@ -283,18 +291,64 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     })
 }
 
-/// The generator [`ask_generator`] named; unless it named one, DLSS where it
-/// can generate, else FSR where it can.
+/// The generator [`ask_generator`] named; unless it named one, LSFG where its
+/// file is, else DLSS where it can generate, else FSR where it can.
 fn chosen() -> Generator {
-    match ASKED_GENERATOR.load(Relaxed) {
+    chosen_of(ASKED_GENERATOR.load(Relaxed), |generator| {
+        if generator == Generator::Lsfg {
+            // (It can be asked before [`prepare`], and without an upscaler.)
+            let _ = OFFERED[generator.index()].get_or_init(crate::lsfg::available);
+        }
+        can(generator)
+    })
+}
+
+/// [`chosen`] on its parts: the number asked for, and which can generate.
+fn chosen_of(asked: u32, can: impl Fn(Generator) -> bool) -> Generator {
+    match asked {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
         5 => Generator::Lsfg,
+        _ if can(Generator::Lsfg) => Generator::Lsfg,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
+}
+
+/// What was asked for, as frames generated to each of the title's and
+/// whether adaptively (then the count is 1): `asked` as in [`ASKED`], for
+/// `generator`, with Streamline's frame generation in the place of ours or
+/// not.
+fn count_of(asked: u32, generator: Generator, streamline: bool) -> (u32, bool) {
+    let lsfg = generator == Generator::Lsfg && !streamline;
+    match asked {
+        BY_DEFAULT => (u32::from(lsfg), lsfg),
+        ADAPTIVE => (1, lsfg),
+        n => (n, false),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lsfg_is_the_default_where_its_file_is_and_then_adaptive() {
+    use Generator::{Dlss, Fsr, Lsfg};
+    let of = |there: &[Generator], asked| chosen_of(asked, |g| there.contains(&g));
+    assert_eq!(of(&[Dlss, Fsr, Lsfg], 0), Lsfg);
+    assert_eq!(of(&[Dlss, Fsr], 0), Dlss);
+    assert_eq!(of(&[Fsr], 0), Fsr);
+    assert_eq!(of(&[], 0), Dlss);
+    assert_eq!(of(&[Fsr, Lsfg], 2), Fsr);
+    // Nothing chosen: adaptive with LSFG, off with the others.
+    assert_eq!(count_of(BY_DEFAULT, Lsfg, false), (1, true));
+    assert_eq!(count_of(BY_DEFAULT, Fsr, false), (0, false));
+    assert_eq!(count_of(BY_DEFAULT, Lsfg, true), (0, false));
+    // Chosen: adaptive is LSFG's alone, off is off.
+    assert_eq!(count_of(ADAPTIVE, Lsfg, false), (1, true));
+    assert_eq!(count_of(ADAPTIVE, Fsr, false), (1, false));
+    assert_eq!(count_of(0, Lsfg, false), (0, false));
+    assert_eq!(count_of(3, Lsfg, false), (3, false));
 }
 
 /// The generator that generates when frames are asked for, and the most
@@ -314,17 +368,17 @@ pub fn offered() -> Result<(Generator, u32), String> {
     })
 }
 
-/// Asks for `count` frames generated to each of the title's (0: off), from
-/// any thread at any time; taken at the title's next present. What will be
-/// generated: `count` within what [`offered`] says, 0 where it offers none.
-pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
-    wanted().1
+/// Asks for `count` frames generated to each of the title's (0: off), or
+/// [`ADAPTIVE`] (`None`: the default, adaptive where LSFG generates, else
+/// off), from any thread at any time; taken at the title's next present, within
+/// what [`offered`] says.
+pub fn ask(count: Option<u32>) {
+    ASKED.store(count.map_or(BY_DEFAULT, |count| count.min(ADAPTIVE)), Relaxed);
 }
 
 /// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 LSFG; `None`: the
-/// default, DLSS where it can generate, else FSR), from any thread at any
-/// time; taken at the title's next present.
+/// default, LSFG where its file is, else DLSS where it can generate, else
+/// FSR), from any thread at any time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
@@ -366,6 +420,10 @@ pub fn status() -> String {
             Generator::Lsfg => {
                 let options = crate::lsfg::Options::asked();
                 let model = larp_core::i18n::text(if options.quality { "menu.choice.quality" } else { "menu.choice.performance" });
+                if adaptive() {
+                    let target = crate::lsfg::target();
+                    return larp_core::i18n::format("status.fg_lsfg_adaptive", &[&target, &model, &options.flow_percent]);
+                }
                 larp_core::i18n::format("status.fg_lsfg_active", &[&count, &(count + 1), &model, &options.flow_percent])
             }
         }
@@ -392,9 +450,14 @@ fn fsr_version() -> String {
     })
 }
 
-/// What was asked for.
+/// The frames to each of the title's that were asked for ([`count_of`]).
 fn asked() -> u32 {
-    ASKED.load(Relaxed)
+    count_of(ASKED.load(Relaxed), chosen(), crate::slfg::live()).0
+}
+
+/// Adaptive generation is asked for, and the generator does it.
+fn adaptive() -> bool {
+    count_of(ASKED.load(Relaxed), chosen(), crate::slfg::live()).1
 }
 
 /// The generator asked for, and the count asked for within what it offers.
@@ -482,6 +545,7 @@ pub fn prepare() -> Vec<String> {
         "frame generation {}; changed in the layer's menu, made at the first present it is on for",
         match start {
             0 => "off at the start".to_owned(),
+            _ if adaptive() => format!("by {name} at the start, adaptive: up to {} pictures a second", crate::lsfg::target()),
             n if n < asked => format!("by {name} at the start, {n} generated to each frame ({}x; asked {}x)", n + 1, asked + 1),
             n => format!("by {name} at the start, {n} generated to each frame ({}x)", n + 1),
         },
@@ -1776,6 +1840,9 @@ struct Presenting {
     anchor: Option<(u64, Instant)>,
     /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`).
     mid: Midframe,
+    /// Adaptive generation's side, while it is on: [`Self::waiting`] and
+    /// [`Self::anchor`] are then not used.
+    adaptive: Option<Adaptive>,
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
     meter: ShownMeter,
@@ -1942,6 +2009,13 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
         MIDFRAME_TARGET.store(0, Release);
         return;
     };
+    if p.adaptive.is_some() {
+        // (Counted anew: the title may have presented meanwhile.)
+        p.show_reached(host, MIDFRAME_LISTS.load(Relaxed));
+        drop(presenting);
+        wake_pacer();
+        return;
+    }
     let target = MIDFRAME_TARGET.load(Acquire);
     if target == 0 || total < target {
         return;
@@ -2100,6 +2174,7 @@ impl Presenting {
             failures: 0,
             anchor: None,
             mid: Midframe::new(),
+            adaptive: None,
             meter: ShownMeter::new(),
         })
     }
@@ -2202,6 +2277,11 @@ impl Presenting {
     /// when `Present()` ran.
     fn show(&mut self, host: &Host, shown: Shown) -> bool {
         let Some(pictures) = self.pictures.clone() else { return false };
+        self.show_of(host, &pictures, shown)
+    }
+
+    /// [`Self::show`] with one of these `pictures`.
+    fn show_of(&mut self, host: &Host, pictures: &Arc<Pictures>, shown: Shown) -> bool {
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -2259,8 +2339,9 @@ impl Presenting {
         if ran {
             self.present(host);
             // The first generated picture is counted when the card has made it
-            // (`ShownMeter::anchored`), where the pacer waits for that.
-            if !(shown == Shown::Generated(0) && pace_from_made()) {
+            // (`ShownMeter::anchored`), where the pacer waits for that;
+            // adaptive generation counts each when the card has shown it.
+            if self.adaptive.is_none() && !(shown == Shown::Generated(0) && pace_from_made()) {
                 self.meter.shown(shown, 0, Instant::now());
             }
         }
@@ -2418,6 +2499,7 @@ impl Presenting {
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
         MIDFRAME_TARGET.store(0, Release);
+        self.settle_ticks(host);
         self.let_go_of_anchor();
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
@@ -2872,7 +2954,8 @@ fn give_up(
 ) {
     let why = why.to_string();
     if GAVE_UP[generator.index()].set(why.clone()).is_ok() {
-        let named = ASKED_GENERATOR.load(Relaxed) != 0;
+        // (By default frames are only generated with LSFG.)
+        let named = ASKED_GENERATOR.load(Relaxed) != 0 || ASKED.load(Relaxed) == BY_DEFAULT;
         tracing::error!(
             "{}",
             give_up_line(generator, &why, named, to_try().as_deref())
@@ -3072,7 +3155,9 @@ fn switch(
     (generator, wanted): (Generator, u32),
 ) -> u32 {
     let current = generated_each();
-    if wanted == current && (wanted == 0 || running() == Some(generator)) {
+    let adaptive = wanted != 0 && generator == Generator::Lsfg && adaptive();
+    let was_adaptive = presenting.as_ref().is_some_and(|p| p.adaptive.is_some());
+    if wanted == current && (wanted == 0 || running() == Some(generator) && adaptive == was_adaptive) {
         return current;
     }
     if wanted == 0 {
@@ -3091,6 +3176,7 @@ fn switch(
     }
     match presenting {
         Some(p) => {
+            p.catch_up(host);
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
@@ -3112,8 +3198,20 @@ fn switch(
             });
         }
     }
+    if let Some(p) = presenting {
+        p.mid.observe.clear();
+        p.adaptive = adaptive.then(Adaptive::new);
+    }
     GENERATED_EACH.store(wanted, Relaxed);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
+    if adaptive {
+        tracing::info!(
+            "{} frame generation: on, adaptive: up to {} pictures a second",
+            generator.name(),
+            crate::lsfg::target()
+        );
+        return wanted;
+    }
     tracing::info!(
         generated_each = wanted,
         "{} frame generation: on, {wanted} generated to each frame of the title ({}x)",
@@ -3178,6 +3276,9 @@ pub(crate) fn present(
     }
     // (A frame that steps aside below records no list of ours.)
     p.land();
+    if let Some(a) = &mut p.adaptive {
+        a.frame_had(MIDFRAME_LISTS.swap(0, Relaxed));
+    }
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
     p.window = (window, format);
@@ -3197,10 +3298,21 @@ pub(crate) fn present(
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
+        p.drop_ticks();
         false
     };
     if plain {
         return aside(p, &STEPPED_ASIDE);
+    }
+    // Adaptive: the time between the pictures, in seconds.
+    let period = 1.0 / f64::from(crate::lsfg::target());
+    if let Some(a) = &mut p.adaptive
+        && !a.cadence.generates(p.interval.as_secs_f64(), period)
+    {
+        // The title is as fast by itself.
+        p.drop_ticks();
+        p.anew = true;
+        return false;
     }
     let scene = if generator.needs_inputs() {
         let Some(inputs) = answered.and_then(|a| a.inputs) else { return aside(p, &NO_INPUTS) };
@@ -3278,7 +3390,31 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let generated_count = if use_proxy { 0 } else { each as usize };
+    // (After a stop as long as a loading screen's, adaptive generation starts
+    // anew as after a cut.)
+    let stopped = p.adaptive.is_some() && p.step > Duration::from_millis(250);
+    let reset = p.anew || cut || stopped || (generator.needs_inputs() && p.earlier.is_none());
+    // Adaptive: the pictures up to this frame of the title's, and the times
+    // of the generated ones among them.
+    let (step, interval) = (p.step.as_secs_f64(), p.interval.as_secs_f64());
+    let moments = p.adaptive.as_mut().map(|a| {
+        if reset {
+            a.cadence.restart(interval, period);
+            Vec::new()
+        } else {
+            a.cadence.frame(step, interval, period)
+        }
+    });
+    let times: Vec<f32> = match &moments {
+        Some(moments) => moments.iter().filter(|m| !m.own).map(|m| m.share).collect(),
+        None => (1..=each).map(|k| k as f32 / (each + 1) as f32).collect(),
+    };
+    let generated_count = match &moments {
+        _ if use_proxy => 0,
+        None => each as usize,
+        // As many as were ever needed, and not made anew from frame to frame.
+        Some(_) => p.free_pictures().max(times.len()).max(2),
+    };
     let Some(pictures) = p.pictures_for(size, format, generated_count, over) else {
         give_up(
             generator,
@@ -3287,7 +3423,6 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     };
-    let reset = p.anew || cut || (generator.needs_inputs() && p.earlier.is_none());
     let earlier = p.earlier;
     let mut feature = if use_proxy { None } else { p.feature.clone().filter(|f| f.made_for == wanted) };
     let mut made = None;
@@ -3464,7 +3599,8 @@ pub(crate) fn present(
                         let frame = crate::lsfg::Frame {
                             picture: &pictures.kept,
                             bare: bare(),
-                            outputs: &pictures.generated,
+                            outputs: &pictures.generated[..times.len()],
+                            times: &times,
                             reset,
                         };
                         failure = context.generate(list, &frame).err();
@@ -3563,6 +3699,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
+        p.drop_ticks();
         p.show(host, Shown::Kept);
         return true;
     }
@@ -3609,8 +3746,14 @@ pub(crate) fn present(
     p.anew = false;
     p.earlier = view;
     RESETS.fetch_add(u64::from(reset), Relaxed);
-    GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    GENERATED[generator.index()].fetch_add(times.len() as u64, Relaxed);
     crate::host::frames_generated();
+    if let Some(moments) = moments {
+        p.schedule(host, now, &pictures, &moments, reset);
+        drop(presenting);
+        wake_pacer();
+        return true;
+    }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let before = p.sent;
@@ -3649,6 +3792,10 @@ pub(crate) fn before_resize() {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     p.mid.observe.clear();
+    if p.adaptive.is_some() {
+        p.drop_ticks();
+        p.adaptive = Some(Adaptive::new());
+    }
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.let_go_of_anchor();
@@ -3990,6 +4137,10 @@ fn pacer() {
     let wake_event = pacer_wake_event();
     let mut presenting = held(&PRESENTING);
     loop {
+        if presenting.as_ref().is_some_and(|p| p.adaptive.is_some()) {
+            presenting = pace_adaptive(host, presenting, fence_event.zip(wake_event));
+            continue;
+        }
         if let Some(p) = presenting.as_mut() {
             p.land();
             if midframe_on(host) {
@@ -4134,6 +4285,462 @@ fn pacer() {
                 }
             }
         };
+    }
+}
+
+/// Adaptive generation's part of [`Presenting`]: pictures at the target's
+/// steady rate ([`crate::adaptive`]), each shown at the first of two moments.
+/// Its time: so long after the card made the title's frame and what is
+/// generated to it, as the picture lies after the frame before it. Its
+/// turn: where the card works through a queue that is a good part of a frame
+/// deep and has only one, that part of the title's next lists after which as
+/// much of the frame's card time is gone ([`graphics_submitted`]); a picture
+/// presented by the clock would there come behind all that is queued.
+struct Adaptive {
+    cadence: crate::adaptive::Cadence,
+    curve: crate::adaptive::Curve,
+    /// The lists in a frame of the title's, smoothed.
+    lists: f64,
+    /// The pictures to show, in their order.
+    ticks: VecDeque<Tick>,
+    /// Lists of ours on their way through the card, by our fence's values.
+    ran: VecDeque<(u64, Ran)>,
+    /// When the card had made the last frame, if its queue was deep then, and
+    /// the pictures it showed since that were put between the title's lists:
+    /// behind which part of them, and when.
+    deep_since: Option<Instant>,
+    seen: Vec<(f64, Instant)>,
+    /// A second set of pictures, for where some of the last frame's still wait
+    /// when the next is made.
+    spare: Option<Arc<Pictures>>,
+}
+
+/// A picture that waits to be shown.
+struct Tick {
+    shown: Shown,
+    of: Arc<Pictures>,
+    share: f64,
+    /// The value of our fence behind its frame's generation, and once that has
+    /// run the picture's time.
+    made: u64,
+    at: Option<Instant>,
+    /// Its turn, by the title's lists since its present; 0: only its time.
+    lists: usize,
+}
+
+enum Ran {
+    /// The generation to a frame the title presented at `since`.
+    Made { since: Instant, interval: Duration },
+    /// A picture shown; put behind this part of the title's lists, if it was.
+    Shown(Shown, Option<f64>),
+}
+
+impl Adaptive {
+    fn new() -> Adaptive {
+        Adaptive {
+            cadence: crate::adaptive::Cadence::new(),
+            curve: crate::adaptive::Curve::new(),
+            lists: 0.0,
+            ticks: VecDeque::new(),
+            ran: VecDeque::new(),
+            deep_since: None,
+            seen: Vec::new(),
+            spare: None,
+        }
+    }
+
+    /// The title's frame had `lists` lists.
+    fn frame_had(&mut self, lists: usize) {
+        if lists > 0 {
+            self.lists = if self.lists == 0.0 { lists as f64 } else { self.lists * 0.85 + lists as f64 * 0.15 };
+        }
+    }
+
+    /// The turn of a picture `share` of the way through a frame.
+    fn turn(&self, share: f64) -> usize {
+        if self.lists < 4.0 { 0 } else { (self.curve.lists_at(share) * self.lists).round().max(1.0) as usize }
+    }
+
+    /// Lists of ours up to our fence's value `done` have run by `now`.
+    fn land(&mut self, done: u64, now: Instant, meter: &mut ShownMeter) {
+        while let Some((value, ran)) = self.ran.pop_front_if(|(value, _)| *value <= done) {
+            match ran {
+                Ran::Shown(shown, behind) => {
+                    meter.shown(shown, 0, now);
+                    self.seen.extend(behind.map(|lists| (lists, now)));
+                }
+                Ran::Made { since, interval } => {
+                    let seen = std::mem::take(&mut self.seen);
+                    if let Some(from) = self.deep_since {
+                        let took = now.duration_since(from);
+                        if took == clamp_step(took) {
+                            for (lists, at) in seen {
+                                let time = at.saturating_duration_since(from).as_secs_f64() / took.as_secs_f64();
+                                self.curve.learn(lists, time);
+                            }
+                        }
+                    }
+                    let deep = now.duration_since(since) * 2 >= interval;
+                    self.deep_since = deep.then_some(now);
+                    for tick in self.ticks.iter_mut().filter(|tick| tick.made == value) {
+                        tick.at = Some(now + interval.mul_f64(tick.share));
+                        if !deep {
+                            tick.lists = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// How many of the pictures, from the first, are to be gone through now
+    /// that the title has had `lists` lists: up to the last whose turn it is.
+    fn reached(&self, lists: usize) -> usize {
+        self.ticks.iter().rposition(|t| t.lists != 0 && t.lists <= lists).map_or(0, |n| n + 1)
+    }
+
+    /// The same by the clock.
+    fn due(&self, now: Instant) -> usize {
+        self.ticks.iter().rposition(|t| t.at.is_some_and(|at| at <= now)).map_or(0, |n| n + 1)
+    }
+}
+
+impl Presenting {
+    /// Shows the last of the first `count` pictures that wait, which is put
+    /// behind the part `behind` of the title's lists if it is; those before it
+    /// are late.
+    fn show_ticks(&mut self, host: &Host, count: usize, behind: Option<f64>) {
+        let Some(a) = &mut self.adaptive else { return };
+        let last = a.ticks.drain(..count.min(a.ticks.len())).next_back();
+        if let Some(tick) = last {
+            DROPPED.fetch_add(count as u64 - 1, Relaxed);
+            self.meter.skipped += count as u64 - 1;
+            let before = self.sent;
+            self.show_of(host, &tick.of, tick.shown);
+            let sent = self.sent;
+            if let Some(a) = self.adaptive.as_mut().filter(|_| sent > before) {
+                a.ran.push_back((sent, Ran::Shown(tick.shown, behind)));
+            }
+        }
+        self.next_turn();
+    }
+
+    /// Has [`graphics_submitted`] look for the next picture's turn.
+    fn next_turn(&self) {
+        let lists = self.adaptive.as_ref().and_then(|a| a.ticks.iter().map(|t| t.lists).find(|&lists| lists != 0));
+        MIDFRAME_TARGET.store(lists.unwrap_or(0), Release);
+    }
+
+    /// The title has had `lists` lists since its present.
+    fn show_reached(&mut self, host: &Host, lists: usize) {
+        let Some(a) = &self.adaptive else { return };
+        let (count, behind) = (a.reached(lists), lists as f64 / a.lists.max(1.0));
+        self.show_ticks(host, count, Some(behind));
+    }
+
+    /// The title's next frame is here, and its lists are all queued: pictures
+    /// whose turn has not come come now. Those that go by the clock wait on.
+    fn settle_ticks(&mut self, host: &Host) {
+        let count = self.adaptive.as_ref().map_or(0, |a| a.reached(usize::MAX));
+        if count != 0 {
+            self.show_ticks(host, count, None);
+        }
+    }
+
+    /// The pictures that wait are let go: what is shown next is newer.
+    fn drop_ticks(&mut self) {
+        if let Some(a) = &mut self.adaptive {
+            DROPPED.fetch_add(a.ticks.len() as u64, Relaxed);
+            a.ticks.clear();
+            MIDFRAME_TARGET.store(0, Release);
+        }
+    }
+
+    /// Puts pictures none of which still waits in [`Self::pictures`]; how many
+    /// generated ones they have room for.
+    fn free_pictures(&mut self) -> usize {
+        if let Some(a) = &mut self.adaptive {
+            let waits = |set: &Option<Arc<Pictures>>, ticks: &VecDeque<Tick>| {
+                set.as_ref().is_some_and(|set| ticks.iter().any(|t| Arc::ptr_eq(&t.of, set)))
+            };
+            if waits(&self.pictures, &a.ticks) {
+                std::mem::swap(&mut self.pictures, &mut a.spare);
+            }
+            if waits(&self.pictures, &a.ticks) {
+                // Two frames behind.
+                let before = a.ticks.len();
+                let set = self.pictures.as_ref();
+                a.ticks.retain(|t| set.is_none_or(|set| !Arc::ptr_eq(&t.of, set)));
+                DROPPED.fetch_add((before - a.ticks.len()) as u64, Relaxed);
+            }
+        }
+        self.pictures.as_ref().map_or(0, |p| p.generated.len())
+    }
+
+    /// The generation to the frame the title presented at `now` is sent: its
+    /// `pictures` are to be shown at their `moments`; after a `reset` the
+    /// title's own at once.
+    fn schedule(&mut self, host: &Host, now: Instant, pictures: &Arc<Pictures>, moments: &[crate::adaptive::Moment], reset: bool) {
+        let (made, interval, turns) = (self.sent, self.interval, midframe_on(host));
+        let Some(a) = &mut self.adaptive else { return };
+        a.ran.push_back((made, Ran::Made { since: now, interval }));
+        if reset {
+            a.ticks.clear();
+            a.ticks.push_back(Tick { shown: Shown::Kept, of: pictures.clone(), share: 0.0, made, at: None, lists: 0 });
+            self.show_ticks(host, 1, None);
+            return;
+        }
+        let mut generated = 0..;
+        for moment in moments {
+            let share = f64::from(moment.share);
+            let shown = if moment.own { Shown::Kept } else { Shown::Generated(generated.next().unwrap_or(0)) };
+            let lists = if turns { a.turn(share) } else { 0 };
+            a.ticks.push_back(Tick { shown, of: pictures.clone(), share, made, at: None, lists });
+        }
+        self.next_turn();
+    }
+}
+
+/// One round of [`pacer`] while adaptive generation is on: what the card has
+/// done is taken note of, and a picture whose time has come is shown, or the
+/// next thing waited for on the `events` (the fence's and the wake event).
+fn pace_adaptive(
+    host: &Host,
+    mut presenting: MutexGuard<'static, Option<Presenting>>,
+    events: Option<(HANDLE, HANDLE)>,
+) -> MutexGuard<'static, Option<Presenting>> {
+    let Some(p) = presenting.as_mut() else { return presenting };
+    p.land();
+    // SAFETY: our fence.
+    let done = unsafe { p.fence.GetCompletedValue() };
+    let now = Instant::now();
+    let Some(a) = p.adaptive.as_mut() else { return presenting };
+    a.land(done, now, &mut p.meter);
+    // (A wait ends at a whole millisecond: half of one early is nearer than half of one late.)
+    let due = a.due(now + Duration::from_micros(500));
+    let running = a.ran.front().map(|(value, _)| *value);
+    let next = a.ticks.iter().find_map(|t| t.at);
+    if due != 0 {
+        let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+        p.show_ticks(host, due, None);
+        return presenting;
+    }
+    p.next_turn();
+    if running.is_none() && next.is_none() {
+        return WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
+    }
+    let most = next.map_or(Duration::from_millis(250), |at| at.saturating_duration_since(now));
+    let ms = (most.as_millis() as u32).clamp(1, 250);
+    // SAFETY: our fence, and live events.
+    let armed = events.filter(|&(fence, _)| {
+        running.is_none_or(|value| unsafe {
+            let _ = ResetEvent(fence);
+            p.fence.SetEventOnCompletion(value, fence).is_ok()
+        })
+    });
+    match armed {
+        Some((fence, wake)) => {
+            drop(presenting);
+            // SAFETY: live events, and a wait that ends.
+            unsafe { WaitForMultipleObjects(&[fence, wake], false, ms) };
+            held(&PRESENTING)
+        }
+        None => WAITING
+            .wait_timeout(presenting, most.min(Duration::from_micros(500)))
+            .unwrap_or_else(|e| e.into_inner())
+            .0,
+    }
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::*;
+
+    fn pictures() -> Option<Arc<Pictures>> {
+        let host = crate::host::host()?;
+        let _ = host;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let kept = texture(&desc, PICTURE_REST)?;
+        Some(Arc::new(Pictures { kept, generated: Vec::new(), over: Vec::new(), made_for: (64, 64, 28), over_for: Vec::new() }))
+    }
+
+    fn tick(of: &Arc<Pictures>, made: u64, share: f64, lists: usize) -> Tick {
+        Tick { shown: Shown::Kept, of: of.clone(), share, made, at: None, lists }
+    }
+
+    /// A deep queue: each picture has a turn among the title's lists and a
+    /// time from when the card made the frame; a shallow one: the time alone.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn a_picture_waits_for_its_turn_or_its_time() {
+        let of = pictures().expect("a host device");
+        let (ms, t) = (Duration::from_millis, Instant::now());
+        for (took, deep) in [(40, true), (5, false)] {
+            let (mut a, mut meter) = (Adaptive::new(), ShownMeter::new());
+            for _ in 0..5 {
+                a.frame_had(100);
+            }
+            assert_eq!((a.turn(0.25), a.turn(1.0)), (25, 100));
+            a.ran.push_back((7, Ran::Made { since: t, interval: ms(50) }));
+            a.ticks.extend([tick(&of, 7, 0.3, a.turn(0.3)), tick(&of, 7, 0.9, a.turn(0.9))]);
+            // Not run yet: only turns count.
+            a.land(6, t + ms(1), &mut meter);
+            assert_eq!((a.due(t + ms(500)), a.reached(29), a.reached(30), a.reached(95)), (0, 0, 1, 2));
+            a.land(7, t + ms(took), &mut meter);
+            assert_eq!(a.reached(95), if deep { 2 } else { 0 });
+            assert_eq!(a.due(t + ms(took + 14)), 0);
+            assert_eq!(a.due(t + ms(took + 16)), 1);
+            assert_eq!(a.due(t + ms(took + 46)), 2);
+            assert_eq!(a.deep_since.is_some(), deep);
+        }
+    }
+
+    /// The steps (ms) between the pictures a card with one queue shows, from a
+    /// title that makes 60 lists a frame in `cpu` ms and takes the card
+    /// `card(frame)` ms, most of it in its last lists, at most one frame ahead
+    /// of the card. In quarters of a millisecond, the first two seconds left out.
+    fn simulated(cpu: f64, card: impl Fn(usize) -> f64) -> Vec<f64> {
+        enum Work {
+            List,
+            Ours(u64),
+            End(usize),
+        }
+        const LISTS: usize = 60;
+        let of = pictures().expect("a host device");
+        let (t0, period) = (Instant::now(), 1.0 / 30.0);
+        let at = |ms: f64| t0 + Duration::from_secs_f64(ms / 1e3);
+        let (mut a, mut meter) = (Adaptive::new(), ShownMeter::new());
+        let mut queue: VecDeque<(Work, f64)> = VecDeque::new();
+        let (mut sent, mut done, mut left) = (0_u64, 0_u64, 0.0);
+        let (mut frame, mut ended, mut lists, mut began, mut presented) = (0_usize, 0_usize, 0, 0.0, 0.0);
+        let mut interval = 33.3_f64;
+        let mut pictures_sent = VecDeque::new();
+        let mut shown = Vec::new();
+        for tick_ in 0..80_000 {
+            let now = f64::from(tick_) * 0.25;
+            // The card.
+            let mut time = 0.25;
+            while let Some((work, length)) = queue.front() {
+                if left == 0.0 {
+                    left = *length;
+                }
+                if left > time {
+                    left -= time;
+                    break;
+                }
+                time -= left;
+                left = 0.0;
+                match work {
+                    Work::List => {}
+                    Work::End(n) => ended = *n,
+                    Work::Ours(value) => {
+                        done = *value;
+                        if pictures_sent.front() == Some(&done) {
+                            pictures_sent.pop_front();
+                            shown.push(now);
+                        }
+                    }
+                }
+                queue.pop_front();
+            }
+            let show = |a: &mut Adaptive, queue: &mut VecDeque<_>, sent: &mut u64, sends: &mut VecDeque<u64>, count: usize, behind| {
+                if let Some(t) = a.ticks.drain(..count).next_back() {
+                    *sent += 1;
+                    queue.push_back((Work::Ours(*sent), 0.2));
+                    sends.push_back(*sent);
+                    a.ran.push_back((*sent, Ran::Shown(t.shown, behind)));
+                }
+            };
+            // The pacer.
+            a.land(done, at(now), &mut meter);
+            let due = a.due(at(now));
+            show(&mut a, &mut queue, &mut sent, &mut pictures_sent, due, None);
+            // The title: it waits for the frame before the last one to end.
+            if frame > ended + 1 {
+                began = now;
+                continue;
+            }
+            if lists < LISTS && now - began >= cpu * lists as f64 / LISTS as f64 {
+                let share = if lists < LISTS / 2 { 0.2 } else { 1.8 };
+                queue.push_back((Work::List, card(frame) * share / LISTS as f64));
+                lists += 1;
+                let (count, behind) = (a.reached(lists), lists as f64 / a.lists.max(1.0));
+                show(&mut a, &mut queue, &mut sent, &mut pictures_sent, count, Some(behind));
+            }
+            if lists == LISTS && now - began >= cpu {
+                a.frame_had(lists);
+                let count = a.reached(usize::MAX);
+                show(&mut a, &mut queue, &mut sent, &mut pictures_sent, count, None);
+                let step = now - presented;
+                interval = (interval + step) / 2.0;
+                frame += 1;
+                queue.push_back((Work::End(frame), 0.0));
+                sent += 1;
+                queue.push_back((Work::Ours(sent), 2.0));
+                a.ran.push_back((sent, Ran::Made { since: at(now), interval: Duration::from_secs_f64(interval / 1e3) }));
+                for m in a.cadence.frame(step / 1e3, interval / 1e3, period) {
+                    let share = f64::from(m.share);
+                    let lists = a.turn(share);
+                    a.ticks.push_back(Tick { shown: Shown::Kept, of: of.clone(), share, made: sent, at: None, lists });
+                }
+                (lists, began, presented) = (0, now, now);
+            }
+        }
+        shown.windows(2).filter(|w| w[0] > 2000.0).map(|w| w[1] - w[0]).collect()
+    }
+
+    /// The pictures come at the target's rate and evenly, whether the card or
+    /// the processor holds the title back, and from uneven frames.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn a_card_with_one_queue_shows_the_pictures_evenly() {
+        let uneven = |n: usize| 46.0 + [0.0, 4.0, -3.0, 2.0, -4.0][n % 5];
+        let mut bad = Vec::new();
+        for (what, steps) in [
+            ("by the card at 20", simulated(12.0, |_| 48.0)),
+            ("by the card at 22, uneven", simulated(12.0, uneven)),
+            ("by the card at 27", simulated(12.0, |_| 35.0)),
+            ("by the processor at 20", simulated(50.0, |_| 20.0)),
+        ] {
+            let mean = steps.iter().sum::<f64>() / steps.len() as f64;
+            let mut off: Vec<f64> = steps.iter().map(|s| (s - 1000.0 / 30.0).abs()).collect();
+            off.sort_by(f64::total_cmp);
+            let (median, most) = (off[off.len() / 2], off[off.len() * 95 / 100]);
+            println!("result: {what}: {:.2} a second, off by {median:.1} ms (median), {most:.1} ms (95 of 100)", 1000.0 / mean);
+            if (1000.0 / mean - 30.0).abs() >= 0.5 || most >= 8.0 {
+                bad.push(what);
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// What the card shows later than its turn promised moves the next turns.
+    #[test]
+    fn turns_follow_when_the_card_showed_the_pictures() {
+        let (mut a, mut meter) = (Adaptive::new(), ShownMeter::new());
+        a.frame_had(100);
+        let (ms, mut t) = (Duration::from_millis, Instant::now());
+        let (mut value, before) = (0, a.turn(0.5));
+        for _ in 0..60 {
+            value += 2;
+            a.ran.push_back((value, Ran::Made { since: t, interval: ms(50) }));
+            a.land(value, t + ms(40), &mut meter);
+            // Behind half of the lists, shown after 40 of the 50 ms.
+            a.ran.push_back((value + 1, Ran::Shown(Shown::Kept, Some(0.5))));
+            a.land(value + 1, t + ms(80), &mut meter);
+            t += ms(50);
+        }
+        assert_eq!(before, 50);
+        assert!((25..50).contains(&a.turn(0.5)), "{}", a.turn(0.5));
     }
 }
 

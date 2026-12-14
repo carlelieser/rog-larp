@@ -39,11 +39,15 @@ pub(crate) const MOST: u32 = 5;
 /// The larger model, and the flow's size in percent of the picture's, unless asked otherwise.
 const DEFAULT_QUALITY: bool = false;
 const DEFAULT_FLOW: u32 = 75;
+/// The pictures a second adaptive generation makes up to, unless asked otherwise; and the rates taken.
+const DEFAULT_TARGET: u32 = 30;
+const TARGETS: std::ops::RangeInclusive<u32> = 20..=240;
 /// The flow's sizes taken, in percent.
 const FLOWS: std::ops::RangeInclusive<u32> = 25..=100;
 
 static QUALITY: AtomicBool = AtomicBool::new(DEFAULT_QUALITY);
 static FLOW: AtomicU32 = AtomicU32::new(DEFAULT_FLOW);
+static TARGET: AtomicU32 = AtomicU32::new(DEFAULT_TARGET);
 
 /// Asks for the larger model or the faster one (`None`: the default), from any thread at any time; taken at the
 /// title's next present, as [`ask_flow`]'s.
@@ -54,6 +58,16 @@ pub fn ask_quality(quality: Option<bool>) {
 /// Asks for the size the motion is found at, in percent of the picture's (`None`: the default).
 pub fn ask_flow(percent: Option<u32>) {
     FLOW.store(percent.map_or(DEFAULT_FLOW, |p| p.clamp(*FLOWS.start(), *FLOWS.end())), Relaxed);
+}
+
+/// Asks for the pictures a second adaptive generation makes up to (`None`: the default), as [`ask_flow`].
+pub fn ask_target(rate: Option<u32>) {
+    TARGET.store(rate.map_or(DEFAULT_TARGET, |r| r.clamp(*TARGETS.start(), *TARGETS.end())), Relaxed);
+}
+
+/// The pictures a second asked for with [`ask_target`].
+pub(crate) fn target() -> u32 {
+    TARGET.load(Relaxed)
 }
 
 /// What a context is made for, besides its pictures.
@@ -457,6 +471,8 @@ pub(crate) struct Frame<'a> {
     pub picture: &'a ID3D12Resource,
     pub bare: Option<&'a ID3D12Resource>,
     pub outputs: &'a [ID3D12Resource],
+    /// Where each of the generated ones lies between the frame before (0) and this one (1).
+    pub times: &'a [f32],
     /// There is nothing to generate from before this frame.
     pub reset: bool,
 }
@@ -660,8 +676,8 @@ impl Context {
         }
     }
 
-    /// Records on `list` the generation of `f.outputs.len()` frames between the frame before and `f`'s, at even
-    /// steps; Err: what failed, with nothing recorded.
+    /// Records on `list` the generation of `f.outputs` at `f.times` between the frame before and `f`'s (of none:
+    /// `f`'s frame is only taken in, for the next); Err: what failed, with nothing recorded.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let source = f.bare.unwrap_or(f.picture);
         for texture in [f.picture, source].into_iter().chain(f.outputs) {
@@ -674,7 +690,7 @@ impl Context {
                 ));
             }
         }
-        let outputs = &f.outputs[..f.outputs.len().min(MOST as usize)];
+        let outputs = &f.outputs[..f.outputs.len().min(f.times.len()).min(MOST as usize)];
         let History { frames, valid, bare } = *self.history.lock().unwrap_or_else(|e| e.into_inner());
         let phase = (frames % KEPT as u64) as usize;
         let pictures = [source, &self.previous];
@@ -697,11 +713,11 @@ impl Context {
         if start {
             self.record_start(list, phase, f.picture, outputs);
         } else {
-            for k in 0..outputs.len() {
-                let time = (k + 1) as f32 / (outputs.len() + 1) as f32;
+            for (k, &time) in f.times.iter().enumerate().take(outputs.len()) {
                 self.record(list, &self.graph.generated, phase, self.frame_table(frames, 1 + k as u32), time);
             }
             if let Some(bare) = f.bare
+                && !outputs.is_empty()
                 && let Err(why) = crate::mvfg::interface(list, f.picture, bare, outputs, self.size, self.format)
             {
                 static SAID: AtomicBool = AtomicBool::new(false);

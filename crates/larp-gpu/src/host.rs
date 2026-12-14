@@ -24134,11 +24134,11 @@ mod swap_buffer_tests {
     fn frame_generation_counts_as_the_settings_ask_for_it() {
         assert_eq!(crate::dlssfg::generated_each(), 0);
         let before = crate::dlssfg::asked_count();
-        crate::dlssfg::ask(1);
+        crate::dlssfg::ask(Some(1));
         let asked = frame_generation_wanted();
-        crate::dlssfg::ask(0);
+        crate::dlssfg::ask(Some(0));
         let not_asked = frame_generation_wanted();
-        crate::dlssfg::ask(before);
+        crate::dlssfg::ask(Some(before));
         assert!(asked);
         assert!(!not_asked);
     }

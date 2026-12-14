@@ -268,6 +268,39 @@ fn difference(a: &[u32], b: &[u32], bits: u32) -> f64 {
     sum as f64 / (0..a.len()).filter(inside).count() as f64 / f64::from(most)
 }
 
+/// The times of `count` pictures at even steps.
+fn even(count: usize) -> Vec<f32> {
+    (1..=count).map(|k| k as f32 / (count + 1) as f32).collect()
+}
+
+/// A picture at any moment between two frames, as adaptive generation asks for, is the scene at that moment; also
+/// after a frame nothing was generated for.
+#[test]
+#[ignore = "requires Lossless.dll (LARP_LSFG_PATH) and a hardware D3D12 adapter"]
+fn a_picture_is_the_scene_at_the_moment_asked_for_on_hardware() {
+    let host = crate::host::host().expect("a host device");
+    let mut bench = Bench::new(&host.device);
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let options = Options { quality: false, flow_percent: 75 };
+    let context = Context::on(&host.device, SIZE, format, false, options).expect("a context");
+    let outputs: Vec<ID3D12Resource> = (0..2).map(|_| picture(&host.device, format, WRITTEN)).collect();
+    let plan: [&[f32]; 5] = [&[], &[0.5], &[], &[0.2, 0.85], &[0.667]];
+    for (t, times) in plan.into_iter().enumerate() {
+        let shown = bench.upload(&scene(t as f32, false, rgba8), format);
+        bench.run(|list| {
+            let frame = Frame { picture: &shown, bare: None, outputs: &outputs[..times.len()], times, reset: t == 0 };
+            context.generate(list, &frame).expect("a generation");
+        });
+        for (output, time) in outputs.iter().zip(times) {
+            let made = bench.download(output, format);
+            let off = |at: f32| difference(&made, &scene(at, false, rgba8), 8);
+            let moment = t as f32 - 1.0 + time;
+            println!("result: frame {t} at {time}: off {:.4}, from the frame {:.4}", off(moment), off(t as f32));
+            assert!(off(moment) < 0.01 && off(moment) < off(moment - 0.15) && off(moment) < off(moment + 0.15));
+        }
+    }
+}
+
 /// Both models at each flow scale: what they generate from a scene that moves lies between its frames, the third
 /// picture on; and what it costs the card. About 200 MB of the card's memory, and ten seconds.
 #[test]
@@ -297,7 +330,7 @@ fn generated_pictures_show_the_scene_between_its_frames_on_hardware() {
             let made_ms = started.elapsed().as_millis();
             let generate = |bench: &mut Bench, t: usize, count: usize, reset: bool| {
                 bench.run(|list| {
-                    let frame = Frame { picture: &frames[t], bare: None, outputs: &outputs[..count], reset };
+                    let frame = Frame { picture: &frames[t], bare: None, outputs: &outputs[..count], times: &even(count), reset };
                     context.generate(list, &frame).expect("a generation");
                 })
             };
@@ -316,7 +349,7 @@ fn generated_pictures_show_the_scene_between_its_frames_on_hardware() {
                         bench.run(|list| {
                             for t in 0..EACH {
                                 let frame =
-                                    Frame { picture: &frames[t % 4], bare: None, outputs: &outputs[..count], reset: false };
+                                    Frame { picture: &frames[t % 4], bare: None, outputs: &outputs[..count], times: &even(count), reset: false };
                                 context.generate(list, &frame).expect("a generation");
                             }
                         }) / EACH as f64
@@ -355,7 +388,7 @@ fn the_interface_does_not_move_with_the_scene_on_hardware() {
         let shown = bench.upload(&scene(t as f32, true, rgba8), format);
         let bare = bench.upload(&scene(t as f32, false, rgba8), format);
         bench.run(|list| {
-            let frame = Frame { picture: &shown, bare: Some(&bare), outputs: &output, reset: false };
+            let frame = Frame { picture: &shown, bare: Some(&bare), outputs: &output, times: &[0.5], reset: false };
             context.generate(list, &frame).expect("a generation");
         });
     }
@@ -380,7 +413,7 @@ fn the_interface_does_not_move_with_the_scene_on_hardware() {
     // A frame whose picture without the interface is missing: the title's own, not the interface half there.
     let shown = bench.upload(&scene(4.0, true, rgba8), format);
     bench.run(|list| {
-        context.generate(list, &Frame { picture: &shown, bare: None, outputs: &output, reset: false }).expect("a generation");
+        context.generate(list, &Frame { picture: &shown, bare: None, outputs: &output, times: &[0.5], reset: false }).expect("a generation");
     });
     assert!(bench.download(&output[0], format) == scene(4.0, true, rgba8));
 }
@@ -403,7 +436,7 @@ fn hdr_pictures_are_generated_on_hardware() {
     for t in 0..4 {
         let shown = bench.upload(&scene(t as f32, false, pq), format);
         bench.run(|list| {
-            let frame = Frame { picture: &shown, bare: None, outputs: &output, reset: false };
+            let frame = Frame { picture: &shown, bare: None, outputs: &output, times: &[0.5], reset: false };
             context.generate(list, &frame).expect("a generation");
         });
     }
