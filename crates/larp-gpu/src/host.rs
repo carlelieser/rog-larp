@@ -4964,8 +4964,11 @@ const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000 | 0x2_0000 |
 
 /// The pass that draws the twin of a depth plane into the plane: one
 /// triangle over each mip of each slice, its pixel shader writing the
-/// twin's texel as the depth, with the depth test "always" and no stencil
-/// (the stencil plane is copied through a buffer and not touched here).
+/// twin's texel as the depth, with the depth test "always". Where the card
+/// takes a pixel's stencil from the shader, the pass writes the stencil
+/// plane's twin ([`PLANE_STENCIL`] ahead of the source) into that plane as
+/// well; elsewhere that twin is copied through a buffer and the pass does
+/// not touch the stencil.
 ///
 /// A 16-bit twin holds whole steps of 1/65535, and the depth written is
 /// the step times the float nearest 1/65535 (0x37800080). That is how
@@ -4983,14 +4986,21 @@ float4 corner(uint i : SV_VertexID) : SV_Position {
 "#;
 pub(crate) const PLANE_STEPS: &str = r#"
 Texture2DArray<uint> twin : register(t0);
-float plane(float4 p : SV_Position) : SV_Depth {
-    return float(twin.Load(int4(int2(p.xy), 0, 0))) * asfloat(0x37800080);
-}
+float depth_at(int4 at) { return float(twin.Load(at)) * asfloat(0x37800080); }
 "#;
 pub(crate) const PLANE_FLOATS: &str = r#"
 Texture2DArray<float> twin : register(t0);
-float plane(float4 p : SV_Position) : SV_Depth {
-    return twin.Load(int4(int2(p.xy), 0, 0));
+float depth_at(int4 at) { return twin.Load(at); }
+"#;
+const PLANE_DEPTH: &str = r#"
+float plane(float4 p : SV_Position) : SV_Depth { return depth_at(int4(int2(p.xy), 0, 0)); }
+"#;
+const PLANE_STENCIL: &str = r#"
+Texture2DArray<uint> stencil_twin : register(t1);
+void plane(float4 p : SV_Position, out float depth : SV_Depth, out uint stencil : SV_StencilRef) {
+    int4 at = int4(int2(p.xy), 0, 0);
+    depth = depth_at(at);
+    stencil = stencil_twin.Load(at).r;
 }
 "#;
 
@@ -4999,17 +5009,20 @@ float plane(float4 p : SV_Position) : SV_Depth {
 /// each command that writes a twin of a depth plane (a handful a frame)
 /// the ring is far from coming round.
 const PLANE_VIEWS: u32 = 256;
+/// The views of one draw: the depth plane's twin's and the stencil plane's.
+const PLANE_TABLE: u32 = 2;
 
 /// What the pass draws with: the heap of its views of twins, and per kind
-/// of twin (16-bit steps or floats) and depth format the root signature
-/// and pipeline, made when first needed (`None`: the host refused).
+/// of twin (16-bit steps or floats), depth format and whether it writes the
+/// stencil too the root signature and pipeline, made when first needed
+/// (`None`: the host refused).
 struct PlanePass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
     step: u32,
     next: AtomicU32,
-    made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
+    made: Mutex<Vec<((bool, i32, bool), Option<PlanePipeline>)>>,
 }
 
 /// The pass's root signature and pipeline for one kind of twin and one
@@ -5100,14 +5113,20 @@ pub(crate) fn compile(
 
 impl PlanePass {
     /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
-    /// or of floats and the depth format `format`.
-    fn pipeline(&self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
+    /// or of floats and the depth format `format`, which writes the stencil
+    /// plane as well with `stencil`.
+    fn pipeline(&self, steps: bool, format: DXGI_FORMAT, stencil: bool) -> Option<PlanePipeline> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (steps, format.0)) {
+        let key = (steps, format.0, stencil);
+        if let Some((_, pipeline)) = made.iter().find(|m| m.0 == key) {
             return pipeline.clone();
         }
-        let pipeline = match Self::make(steps, format) {
+        let pipeline = match Self::make(steps, format, stencil) {
             Ok(pipeline) => Some(pipeline),
+            Err(e) if stencil => {
+                tracing::info!(error = %e, steps, format = format.0, "depth planes: stencil twins go through a buffer");
+                None
+            }
             Err(e) => {
                 tracing::warn!(
                     error = %e,
@@ -5118,16 +5137,23 @@ impl PlanePass {
                 None
             }
         };
-        made.push((steps, format.0, pipeline.clone()));
+        made.push((key, pipeline.clone()));
         pipeline
     }
 
-    fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
+    fn make(steps: bool, format: DXGI_FORMAT, stencil: bool) -> windows::core::Result<PlanePipeline> {
         use windows::core::s;
         let device = &host().ok_or_else(windows::core::Error::empty)?.device;
         let vs = compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1"))?;
-        let source = if steps { PLANE_STEPS } else { PLANE_FLOATS };
-        let ps = compile(source, s!("plane"), s!("ps_5_1"))?;
+        let source = [if steps { PLANE_STEPS } else { PLANE_FLOATS }, if stencil { PLANE_STENCIL } else { PLANE_DEPTH }];
+        let ps = compile(&source.concat(), s!("plane"), s!("ps_5_1"))?;
+        // Every texel takes the twin's value.
+        let replace = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_REPLACE,
+            StencilDepthFailOp: D3D12_STENCIL_OP_REPLACE,
+            StencilPassOp: D3D12_STENCIL_OP_REPLACE,
+            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
@@ -5137,7 +5163,7 @@ impl PlanePass {
         unsafe {
             let range = D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                NumDescriptors: 1,
+                NumDescriptors: 1 + u32::from(stencil),
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
                 OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -5164,12 +5190,16 @@ impl PlanePass {
                     DepthClipEnable: true.into(),
                     ..Default::default()
                 },
-                // Every texel is written; stencil stays off.
+                // Every texel is written.
                 DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
                     DepthEnable: true.into(),
                     DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
                     DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
-                    ..Default::default()
+                    StencilEnable: stencil.into(),
+                    StencilReadMask: 0xff,
+                    StencilWriteMask: 0xff,
+                    FrontFace: replace,
+                    BackFace: replace,
                 },
                 PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 DSVFormat: format,
@@ -5185,9 +5215,42 @@ impl PlanePass {
     }
 }
 
+/// The kind of a depth plane's twin (16-bit steps, not floats) and the
+/// depth-stencil format of the texture `depth` it is the twin of.
+fn plane_kind(depth: &ID3D12Resource, plane: &ID3D12Resource) -> (bool, DXGI_FORMAT) {
+    // SAFETY: live resources.
+    let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
+    // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
+    // typeless one floats, read as R32_FLOAT (41). The depth view names
+    // the depth-stencil format of the texture's family (44: 45, 19: 20).
+    let format = match of.Format.0 {
+        44 => 45,
+        19 => 20,
+        typed => typed,
+    };
+    (twin.Format.0 == 53, DXGI_FORMAT(format))
+}
+
+/// Whether the pass that draws `plane` into `depth` can write the stencil
+/// plane as well: the card takes a pixel's stencil from its shader.
+fn plane_pass_with_stencil(depth: &ID3D12Resource, plane: &ID3D12Resource) -> bool {
+    static TAKES: OnceLock<bool> = OnceLock::new();
+    let takes = *TAKES.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        let size = size_of_val(&options) as u32;
+        host().is_some_and(|host| {
+            // SAFETY: a plain query into a structure of its size.
+            unsafe { host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size) }.is_ok()
+        }) && options.PSSpecifiedStencilRefSupported.as_bool()
+    });
+    let (steps, format) = plane_kind(depth, plane);
+    takes && plane_pass().is_some_and(|pass| pass.pipeline(steps, format, true).is_some())
+}
+
 /// Records into `list` the pass that draws `plane`, the twin of the depth
-/// plane of `depth`, into that plane: `depth` in the depth-write state,
-/// `plane` readable by pixel shaders. The pass sets the list's descriptor
+/// plane of `depth`, into that plane, and `stencil`, the stencil plane's
+/// twin, into that one if given ([`plane_pass_with_stencil`]): `depth` in
+/// the depth-write state, the twins readable by pixel shaders. The pass sets the list's descriptor
 /// heap, graphics root signature, pipeline, depth target, viewport,
 /// scissor and topology and puts none of them back: the list records
 /// nothing of the title's after it, or has the title's state set again
@@ -5196,22 +5259,15 @@ fn record_plane_pass(
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
+    stencil: Option<&ID3D12Resource>,
 ) {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
         return;
     };
-    // SAFETY: live resources.
-    let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
-    // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
-    // typeless one floats, read as R32_FLOAT (41). The depth view names
-    // the depth-stencil format of the texture's family (44: 45, 19: 20).
-    let steps = twin.Format.0 == 53;
-    let format = DXGI_FORMAT(match of.Format.0 {
-        44 => 45,
-        19 => 20,
-        typed => typed,
-    });
-    let Some((root, pipeline)) = pass.pipeline(steps, format) else {
+    // SAFETY: a live resource.
+    let of = unsafe { depth.GetDesc() };
+    let (steps, format) = plane_kind(depth, plane);
+    let Some((root, pipeline)) = pass.pipeline(steps, format, stencil.is_some()) else {
         return;
     };
     let slices = u32::from(of.DepthOrArraySize);
@@ -5233,9 +5289,9 @@ fn record_plane_pass(
     }
     for slice in 0..slices {
         for mip in 0..mips {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
-            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
+            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % (PLANE_VIEWS / PLANE_TABLE) * PLANE_TABLE;
+            let view = |format: i32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT(format),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -5272,8 +5328,14 @@ fn record_plane_pass(
             // objects (the pass's own live as long as the process).
             unsafe {
                 host.device
-                    .CreateShaderResourceView(plane, Some(&view), cpu);
+                    .CreateShaderResourceView(plane, Some(&view(if steps { 57 } else { 41 })), cpu);
                 crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+                if let Some(stencil) = stencil {
+                    // (The twin is R8 typeless, read as R8_UINT, 62.)
+                    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + pass.step as usize };
+                    host.device.CreateShaderResourceView(stencil, Some(&view(62)), cpu);
+                    crate::shows::wrote(cpu, Some(stencil), "as a pass's view of a plane");
+                }
                 list.SetGraphicsRootDescriptorTable(0, gpu);
                 list.OMSetRenderTargets(0, None, false, Some(&target));
                 list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -14371,6 +14433,22 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
     }
 
+    /// What follows in the list takes depth texture `depth` to its twin
+    /// (`colour`) or the twin to the depth texture, which it then writes.
+    fn twin_used(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        colour: bool,
+    ) {
+        self.holds_twin(twin);
+        if !colour {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+        }
+        crate::cardzones::own(self, "layer: depth textures and their twins");
+    }
+
     /// Records the copy of the subresources `sub` of depth texture `depth`
     /// into its colour twin (`colour`) or of the twin's into the depth
     /// texture, the depth texture in the common layout
@@ -14400,12 +14478,7 @@ impl HostList {
             });
             return false;
         }
-        self.holds_twin(twin);
-        if !colour {
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
-        }
-        crate::cardzones::own(self, "layer: depth textures and their twins");
+        self.twin_used(depth, twin, colour);
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
@@ -14430,7 +14503,8 @@ impl HostList {
     /// Ahead of a barrier of the title's that takes the subresources `sub`
     /// of depth texture `depth` out of UNORDERED_ACCESS: the texture is
     /// given what the shaders wrote to its twin. A depth plane's twin is
-    /// drawn into the plane by a pass ([`record_plane_pass`]), outside the
+    /// drawn into the plane by a pass ([`record_plane_pass`]), with the
+    /// stencil plane's where the card can, outside the
     /// title's occlusion queries, the whole texture taken to
     /// DEPTH_STENCIL_WRITE for it and back; the pass leaves the list with
     /// its own state, which the next draw or dispatch replaces with the
@@ -14443,7 +14517,13 @@ impl HostList {
     ) {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        if !self.twin_copy(depth, twin, sub, false) {
+        let with_stencil = sub == crate::barriers::WHOLE
+            && twin.through.is_some()
+            && twin.plane.as_ref().is_some_and(|plane| plane_pass_with_stencil(&depth.texture, &plane.texture));
+        if with_stencil {
+            self.twin_used(depth, twin, false);
+            crate::resource::TWINS[2].fetch_add(1, Ordering::Relaxed);
+        } else if !self.twin_copy(depth, twin, sub, false) {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -14453,8 +14533,14 @@ impl HostList {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            if with_stencil {
+                self.own_use(&twin.colour, PIXEL_SHADER_RESOURCE);
+            }
+            record_plane_pass(&self.list, &depth.texture, &plane.texture, with_stencil.then_some(&twin.colour.texture));
             self.own_use(plane, UNORDERED_ACCESS);
+            if with_stencil {
+                self.own_use(&twin.colour, UNORDERED_ACCESS);
+            }
             crate::barriers::record_textures(&self.list, &[back]);
         });
         self.pass_state.store(true, Ordering::Relaxed);
@@ -23279,6 +23365,9 @@ mod lazy_touch_and_submit_tests {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+#[cfg(test)]
+mod plane_pass_test;
 
 #[cfg(test)]
 mod switch_tests {
