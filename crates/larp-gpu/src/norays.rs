@@ -553,8 +553,8 @@ RWStructuredBuffer<float4> cells : register(u1);
 #define MEAN_OPEN (2 * CELLS + 2)
 #define MEAN_HERE (2 * CELLS + 3)
 // Eight a point: red, green and blue, each a mean and a direction; then 1 for
-// a point in the open. Of a point in a room these are the room's light; then
-// come the open's red, green and blue as it sees them, and the share of what
+// a point in the open, and how far it is. Of a point in a room the three are
+// the room's light; then come the open's red, green and blue as it sees them, and the share of what
 // is around it that the open is, each a sum and a direction.
 #define POINT 8
 RWStructuredBuffer<float4> points : register(u2);
@@ -671,10 +671,16 @@ void mean() {
     // The rooms' cells, by where the frame before had them; all of them while
     // no room has been seen.
     float3 sum = 0, rooms = 0;
-    uint count = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        sum += cells[i].rgb;
-        if (cells[CELLS + 1 + i].w >= 0.0) { rooms += cells[i].rgb; count++; }
+    float count = 0;
+    // Sixteen at a time: one by one, the card waits for each.
+    for (uint i = 0; i < CELLS; i += 16) {
+        [unroll] for (uint k = 0; k < 16; k++) {
+            float3 c = cells[i + k].rgb;
+            float of_room = cells[CELLS + 1 + i + k].w >= 0.0 ? 1.0 : 0.0;
+            sum += c;
+            rooms += c * of_room;
+            count += of_room;
+        }
     }
     float4 was = cells[MEAN];
     bool room = follow < 1.0 && count >= CELLS / 50;
@@ -751,7 +757,9 @@ void lend() {
 void lend_far() {
     Probe p = far_at(0.0);
     uint count = 0;
-    for (uint i = 0; i < CELLS; i++) count += cells[CELLS + 1 + i].w >= 0.0 ? 1 : 0;
+    for (uint i = 0; i < CELLS; i += 16) {
+        [unroll] for (uint k = 0; k < 16; k++) count += cells[CELLS + 1 + i + k].w >= 0.0 ? 1 : 0;
+    }
     float inside = saturate(4.0 * float(count) / float(CELLS) - 1.0);
     float3 rooms = rooms_light();
     float3 open = max(p.c[0].rgb, 0.0) / COEFFICIENT;
@@ -785,8 +793,10 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
-[numthreads(8, 2, 1)]
+[numthreads(8, 8, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
+    // (A group fills one of the card's waves; the last groups reach past the points.)
+    if (at.y >= PY) return;
     float2 size = float2(width, height);
     int2 texel = int2((float2(at.xy) + 0.5) * size / float2(PX, PY));
     uint at0 = (at.y * PX + at.x) * POINT;
@@ -801,7 +811,7 @@ void gather(uint3 at : SV_DispatchThreadID) {
         points[at0] = float4(mul(axes, float3(o.c[0].w, o.c[1].r, o.c[2].r)) * to, mean.r);
         points[at0 + 1] = float4(mul(axes, float3(o.c[1].w, o.c[1].g, o.c[2].g)) * to, mean.g);
         points[at0 + 2] = float4(mul(axes, float3(o.c[2].w, o.c[1].b, o.c[2].b)) * to, mean.b);
-        points[at0 + 3] = 1.0;
+        points[at0 + 3] = float4(1.0, seen(texel, size).z, 0.0, 0.0);
         for (uint k = 4; k < POINT; k++) points[at0 + k] = 0.0;
         return;
     }
@@ -818,21 +828,20 @@ void gather(uint3 at : SV_DispatchThreadID) {
         float3 d = c.xyz - p;
         float dd = dot(d, d);
         float w = abs(c.w) / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        if (c.w < 0.0) {
-            float4 one = w * float4(dir, 1.0);
-            out_share += one;
-            out_red += one * L.r;
-            out_green += one * L.g;
-            out_blue += one * L.b;
-            continue;
+        float3 dir = d * (w * rsqrt(dd + 0.25 * r2));
+        [branch] if (c.w < 0.0) {
+            out_share += float4(dir, w);
+            out_red += float4(dir, w) * L.r;
+            out_green += float4(dir, w) * L.g;
+            out_blue += float4(dir, w) * L.b;
+        } else {
+            whole += w;
+            toward += dir;
+            light += w * L;
+            red += L.r * dir;
+            green += L.g * dir;
+            blue += L.b * dir;
         }
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
     }
     float all = whole + out_share.w;
     points[at0 + 4] = out_red / all;
@@ -841,7 +850,7 @@ void gather(uint3 at : SV_DispatchThreadID) {
     points[at0 + 7] = out_share / all;
     light /= whole;
     toward /= whole;
-    points[at0 + 3] = 0.0;
+    points[at0 + 3] = float4(0.0, p.z, 0.0, 0.0);
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
@@ -1098,19 +1107,23 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float sum = 0;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
         uint at0 = (q.y * PX + q.x) * POINT;
+        float4 of_point = points[at0 + 3];
+        float w = (b.x * b.y + 1e-3) / (0.02 + abs(of_point.y - c.z) / c.z);
         // In a room, next to a door: the room's points first.
-        w *= points[at0 + 3].x > 0.0 ? 0.02 : 1.0;
+        w *= of_point.x > 0.0 ? 0.02 : 1.0;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
         sb += w * points[at0 + 2];
-        open_r += w * points[at0 + 4];
-        open_g += w * points[at0 + 5];
-        open_b += w * points[at0 + 6];
-        open_s += w * points[at0 + 7];
+        float4 share = points[at0 + 7];
+        open_s += w * share;
+        // (Where none of the open is seen its light is none.)
+        [branch] if (share.w > 0.0) {
+            open_r += w * points[at0 + 4];
+            open_g += w * points[at0 + 5];
+            open_b += w * points[at0 + 6];
+        }
         sum += w;
     }
     sr /= sum; sg /= sum; sb /= sum;
@@ -1126,7 +1139,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
 #endif
     float3 front = with_open(along(sr, sg, sb, n), open_r, open_g, open_b, open_s, n) * level;
-    float3 behind = with_open(along(sr, sg, sb, -n), open_r, open_g, open_b, open_s, -n) * level;
+    float3 behind = 0;
+    [branch] if (thin) behind = with_open(along(sr, sg, sb, -n), open_r, open_g, open_b, open_s, -n) * level;
     light[p] = form(((broken(front) ? 0.0 : front) + room) * open);
     through[p] = form(thin && !broken(behind) ? behind : 0.0);
 }
@@ -1615,10 +1629,15 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
                 let picture = if far.is_some() { u64::from(size[0]) << 32 | u64::from(size[1]) } else { 0 };
                 PLACED.store(picture, Ordering::Relaxed);
                 run(&pass.place[open], 8, 9);
-                run(&pass.gather[open], 80 / 8, 45u32.div_ceil(2));
+                run(&pass.gather[open], 80 / 8, 45u32.div_ceil(8));
+                let lend = far.is_some() && LENT.load(Ordering::Relaxed);
+                if lend {
+                    // Beside the next: one wave that takes its time, and neither reads what the other writes.
+                    l.SetPipelineState(&pass.lend_far);
+                    l.Dispatch(1, 1, 1);
+                }
                 run(&pass.raise[open][usize::from(!packed(of.Format))], wide, high);
-                if far.is_some() && LENT.load(Ordering::Relaxed) {
-                    run(&pass.lend_far, 1, 1);
+                if lend {
                     l.ResourceBarrier(&[crate::host::transition(
                         &pass.probe,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
