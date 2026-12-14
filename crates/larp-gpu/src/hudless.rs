@@ -90,7 +90,7 @@ const TEXTURES: usize = 6;
 
 /// The textures (their addresses) of the copies the last two presents took, the newest first. They are not written
 /// over: the generation behind a present reads its frame's and, with LSFG, the frame before's
-/// (`crate::lsfg::Frame::bare_stays`).
+/// (`crate::lsfg::Frame::stays`).
 static HUD_TAKEN: Mutex<[usize; 2]> = Mutex::new([0; 2]);
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);

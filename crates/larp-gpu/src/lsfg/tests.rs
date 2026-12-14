@@ -288,7 +288,7 @@ fn a_picture_is_the_scene_at_the_moment_asked_for_on_hardware() {
     for (t, times) in plan.into_iter().enumerate() {
         let shown = bench.upload(&scene(t as f32, false, rgba8), format);
         bench.run(|list| {
-            let frame = Frame { picture: &shown, bare: None, bare_stays: None, outputs: &outputs[..times.len()], times, reset: t == 0 };
+            let frame = Frame { picture: &shown, bare: None, stays: None, outputs: &outputs[..times.len()], times, reset: t == 0 };
             context.generate(list, &frame).expect("a generation");
         });
         for (output, time) in outputs.iter().zip(times) {
@@ -330,7 +330,7 @@ fn generated_pictures_show_the_scene_between_its_frames_on_hardware() {
             let made_ms = started.elapsed().as_millis();
             let generate = |bench: &mut Bench, t: usize, count: usize, reset: bool| {
                 bench.run(|list| {
-                    let frame = Frame { picture: &frames[t], bare: None, bare_stays: None, outputs: &outputs[..count], times: &even(count), reset };
+                    let frame = Frame { picture: &frames[t], bare: None, stays: None, outputs: &outputs[..count], times: &even(count), reset };
                     context.generate(list, &frame).expect("a generation");
                 })
             };
@@ -349,7 +349,7 @@ fn generated_pictures_show_the_scene_between_its_frames_on_hardware() {
                         bench.run(|list| {
                             for t in 0..EACH {
                                 let frame =
-                                    Frame { picture: &frames[t % 4], bare: None, bare_stays: None, outputs: &outputs[..count], times: &even(count), reset: false };
+                                    Frame { picture: &frames[t % 4], bare: None, stays: None, outputs: &outputs[..count], times: &even(count), reset: false };
                                 context.generate(list, &frame).expect("a generation");
                             }
                         }) / EACH as f64
@@ -388,7 +388,7 @@ fn the_interface_does_not_move_with_the_scene_on_hardware() {
         let shown = bench.upload(&scene(t as f32, true, rgba8), format);
         let bare = bench.upload(&scene(t as f32, false, rgba8), format);
         bench.run(|list| {
-            let frame = Frame { picture: &shown, bare: Some(&bare), bare_stays: None, outputs: &output, times: &[0.5], reset: false };
+            let frame = Frame { picture: &shown, bare: Some(&bare), stays: None, outputs: &output, times: &[0.5], reset: false };
             context.generate(list, &frame).expect("a generation");
         });
     }
@@ -413,13 +413,14 @@ fn the_interface_does_not_move_with_the_scene_on_hardware() {
     // A frame whose picture without the interface is missing: the title's own, not the interface half there.
     let shown = bench.upload(&scene(4.0, true, rgba8), format);
     bench.run(|list| {
-        context.generate(list, &Frame { picture: &shown, bare: None, bare_stays: None, outputs: &output, times: &[0.5], reset: false }).expect("a generation");
+        context.generate(list, &Frame { picture: &shown, bare: None, stays: None, outputs: &output, times: &[0.5], reset: false }).expect("a generation");
     });
     assert!(bench.download(&output[0], format) == scene(4.0, true, rgba8));
 }
 
 /// Pictures that stay where they are for the next generation make the same ones as pictures that are copied for it:
-/// over frames on end, after a cut, and after a frame that has none without the interface.
+/// over frames on end, after a cut, and after a frame that has none without the interface (of which the title's
+/// picture stays), or where no frame has one.
 #[test]
 #[ignore = "requires Lossless.dll (LARP_LSFG_PATH) and a hardware D3D12 adapter"]
 fn a_picture_that_stays_is_as_good_as_its_copy_on_hardware() {
@@ -428,40 +429,49 @@ fn a_picture_that_stays_is_as_good_as_its_copy_on_hardware() {
     let format = DXGI_FORMAT_R8G8B8A8_UNORM;
     let options = Options { quality: false, flow_percent: 50 };
     let make = || Context::on(&host.device, SIZE, format, false, options).expect("a context");
-    let (copying, staying) = (make(), make());
     let output = [picture(&host.device, format, WRITTEN)];
     let rest = D3D12_RESOURCE_STATE_COPY_DEST;
-    let bares: Vec<ID3D12Resource> = (0..3).map(|_| picture(&host.device, format, rest)).collect();
-    for t in 0..8_usize {
-        let shown = bench.upload(&scene(t as f32, true, rgba8), format);
-        let bare = bench.upload(&scene(t as f32, false, rgba8), format);
-        // (Three in turn, as the last frame's is still read: an earlier one is written over.)
-        let stays = &bares[t % 3];
-        bench.run(|list| unsafe {
-            list.ResourceBarrier(&[transition(&bare, REST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            list.CopyResource(stays, &bare);
-            list.ResourceBarrier(&[transition(&bare, D3D12_RESOURCE_STATE_COPY_SOURCE, REST)]);
-        });
-        let (has_bare, reset) = (t != 5, t == 3);
-        let mut made = Vec::new();
-        for (context, bare, bare_stays) in [(&copying, &bare, None), (&staying, stays, Some(rest))] {
-            let goes_on = context.goes_on(has_bare);
-            assert_eq!(goes_on, !matches!(t, 0 | 5 | 6), "frame {t}");
-            let ms = bench.run(|list| unsafe {
-                let bare = has_bare.then_some(bare);
-                if let Some(bare) = bare.filter(|_| bare_stays.is_some()) {
-                    list.ResourceBarrier(&[transition(bare, rest, REST)]);
-                }
-                let frame = Frame { picture: &shown, bare, bare_stays, outputs: &output, times: &[0.4], reset };
-                context.generate(list, &frame).expect("a generation");
-                if let Some(bare) = bare.filter(|_| bare_stays.is_some()) {
-                    list.ResourceBarrier(&[transition(bare, REST, rest)]);
-                }
-            });
-            println!("result: frame {t}, stays {}: {ms:.2} ms", bare_stays.is_some());
-            made.push(bench.download(&output[0], format));
+    let kept = || -> Vec<ID3D12Resource> { (0..2).map(|_| picture(&host.device, format, rest)).collect() };
+    for bares in [true, false] {
+        let (copying, staying) = (make(), make());
+        // (Two of each in turn, as the last frame's is still read: the one before it is written over.)
+        let (shown_kept, bare_kept) = (kept(), kept());
+        for t in 0..8_usize {
+            let (has_bare, reset) = (bares && t != 5, t == 3);
+            let shown = bench.upload(&scene(t as f32, true, rgba8), format);
+            let bare = bench.upload(&scene(t as f32, false, rgba8), format);
+            let (shown_stays, bare_stays) = (&shown_kept[t % 2], &bare_kept[t % 2]);
+            for (from, to) in [(&shown, shown_stays), (&bare, bare_stays)] {
+                bench.run(|list| unsafe {
+                    list.ResourceBarrier(&[transition(from, REST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.CopyResource(to, from);
+                    list.ResourceBarrier(&[transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, REST)]);
+                });
+            }
+            let mut made = Vec::new();
+            for (context, shown, bare, stays) in
+                [(&copying, &shown, &bare, None), (&staying, shown_stays, bare_stays, Some(rest))]
+            {
+                assert_eq!(context.goes_on(has_bare), t != 0 && !(bares && matches!(t, 5 | 6)), "frame {t}");
+                let ms = bench.run(|list| unsafe {
+                    let ours = [transition(shown, rest, REST), transition(bare, rest, REST)];
+                    let back = [transition(shown, REST, rest), transition(bare, REST, rest)];
+                    if stays.is_some() {
+                        list.ResourceBarrier(&ours);
+                    }
+                    let bare = has_bare.then_some(bare);
+                    let frame = Frame { picture: shown, bare, stays, outputs: &output, times: &[0.4], reset };
+                    context.generate(list, &frame).expect("a generation");
+                    if stays.is_some() {
+                        list.ResourceBarrier(&back);
+                    }
+                });
+                println!("result: without the interface {bares}, frame {t}, stays {}: {ms:.2} ms", stays.is_some());
+                made.push(bench.download(&output[0], format));
+            }
+            assert!(made[0] == made[1], "frame {t} differs, without the interface {bares}");
         }
-        assert!(made[0] == made[1], "frame {t} differs");
+        assert!(staying.previous.get().is_none(), "a texture for copies was made");
     }
 }
 
@@ -483,7 +493,7 @@ fn hdr_pictures_are_generated_on_hardware() {
     for t in 0..4 {
         let shown = bench.upload(&scene(t as f32, false, pq), format);
         bench.run(|list| {
-            let frame = Frame { picture: &shown, bare: None, bare_stays: None, outputs: &output, times: &[0.5], reset: false };
+            let frame = Frame { picture: &shown, bare: None, stays: None, outputs: &output, times: &[0.5], reset: false };
             context.generate(list, &frame).expect("a generation");
         });
     }

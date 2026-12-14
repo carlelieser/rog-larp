@@ -470,9 +470,10 @@ pub(crate) struct Frame<'a> {
     /// it was.
     pub picture: &'a ID3D12Resource,
     pub bare: Option<&'a ID3D12Resource>,
-    /// Nothing writes `bare` until the generation after this one has been sent to the card, and it rests in this
-    /// state between the two: the next generation reads it once more as the frame before's, and no copy is taken.
-    pub bare_stays: Option<D3D12_RESOURCE_STATES>,
+    /// Nothing writes what is generated from (`bare`, or `picture` where there is none) until the generation after
+    /// this one has been sent to the card, and it rests in this state between the two: the next generation reads it
+    /// once more as the frame before's, and no copy is taken.
+    pub stays: Option<D3D12_RESOURCE_STATES>,
     pub outputs: &'a [ID3D12Resource],
     /// Where each of the generated ones lies between the frame before (0) and this one (1).
     pub times: &'a [f32],
@@ -488,7 +489,7 @@ struct History {
     valid: bool,
     /// That frame's picture was the one without the interface.
     bare: bool,
-    /// By frame, the pictures that stayed ([`Frame::bare_stays`]) and their states of rest; none for a frame whose
+    /// By frame, the pictures that stayed ([`Frame::stays`]) and their states of rest; none for a frame whose
     /// picture was copied to [`Context::previous`]. Held for as many frames as may be on their way through the card.
     stayed: [Option<(ID3D12Resource, D3D12_RESOURCE_STATES)>; FRAMES as usize],
 }
@@ -719,7 +720,7 @@ impl Context {
         let phase = (frames % KEPT as u64) as usize;
         // (Between a picture with the interface and one without, the interface would come out half there.)
         let start = !valid || f.reset || bare != f.bare.is_some();
-        let stays = f.bare.zip(f.bare_stays);
+        let stays = f.stays.map(|rest| (source, rest));
         let own = if stays.is_none() { Some(self.own_previous()?) } else { self.previous.get() };
         let before = if start { None } else { history.stayed[place(frames.wrapping_sub(1))].clone() };
         // (Of a start the one before is not read.)
@@ -738,6 +739,11 @@ impl Context {
         // SAFETY: an open list and our heap, which lives until the list has run.
         unsafe { list.SetDescriptorHeaps(&[Some(self.tables.heap.clone())]) };
         if let Some((before, rest)) = &before {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                let of = if bare { "picture without its interface" } else { "picture" };
+                tracing::info!("LSFG frame generation: the last frame's {of} is read where it was kept, not copied (said once)");
+            }
             // SAFETY: an open list; a live texture in the state it rests in.
             unsafe { list.ResourceBarrier(&[transition(before, *rest, REST)]) };
         }
@@ -766,7 +772,7 @@ impl Context {
         if let (None, Some(own)) = (stays, own) {
             copies(list, &[(source, REST, own, REST)]);
         }
-        history.stayed[place(frames)] = stays.map(|(bare, rest)| (bare.clone(), rest));
+        history.stayed[place(frames)] = stays.map(|(source, rest)| (source.clone(), rest));
         (history.frames, history.valid, history.bare) = (frames + 1, true, f.bare.is_some());
         Ok(())
     }

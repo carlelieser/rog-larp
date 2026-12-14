@@ -3569,7 +3569,7 @@ pub(crate) fn present(
                 zones.mark(list, Generator::Lsfg.card_name());
                 let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                 crate::barriers::record_textures(list, &read);
-                failure = generate_lsfg(list, context, &shown.texture, Some(bare), &pictures.generated, &times, false).err();
+                failure = generate_lsfg(list, context, &shown.texture, Some(bare), false, &pictures.generated, &times, false).err();
                 crate::barriers::record_textures(list, &unread);
                 return;
             }
@@ -3609,7 +3609,9 @@ pub(crate) fn present(
             if let Some(Of::Lsfg(context)) = feature.as_ref().map(|f| &f.of) {
                 zones.mark(list, Generator::Lsfg.card_name());
                 let bare = hudless.as_ref().filter(|h| crate::mvfg::interface_ready() && fits(h, size, format));
-                failure = generate_lsfg(list, context, &pictures.kept, bare, &pictures.generated, &times, reset).err();
+                // (Adaptive generation goes from one set of pictures to the other: `Presenting::free_pictures`.)
+                let stays = moments.is_some();
+                failure = generate_lsfg(list, context, &pictures.kept, bare, stays, &pictures.generated, &times, reset).err();
             } else if let Some(feature) = &feature {
                 let to_write: Vec<_> = pictures
                     .generated
@@ -3899,12 +3901,15 @@ fn read_by_shaders(texture: &ID3D12Resource, size: [u32; 2], format: DXGI_FORMAT
 /// Records LSFG's generation for the title's `picture`, in the state of a shader's read outside the pixel stage, into
 /// the first of `generated`, one for each of `times`. `bare` is the picture without the interface, a copy of
 /// [`crate::hudless`]'s, a copy's destination at rest, which is not written until the next present's generation is
-/// sent. Err: what failed.
+/// sent. `picture_stays`: `picture` is not written until then either, and is in [`PICTURE_REST`] between the two.
+/// Err: what failed.
+#[allow(clippy::too_many_arguments)]
 fn generate_lsfg(
     list: &ID3D12GraphicsCommandList,
     context: &crate::lsfg::Context,
     picture: &ID3D12Resource,
     bare: Option<&ID3D12Resource>,
+    picture_stays: bool,
     generated: &[ID3D12Resource],
     times: &[f32],
     reset: bool,
@@ -3917,8 +3922,8 @@ fn generate_lsfg(
         // SAFETY: an open list of ours, and textures of ours in their states of rest.
         unsafe { list.ResourceBarrier(&barriers) };
     }
-    let bare_stays = bare.map(|_| D3D12_RESOURCE_STATE_COPY_DEST);
-    let made = context.generate(list, &crate::lsfg::Frame { picture, bare, bare_stays, outputs, times, reset });
+    let stays = bare.map(|_| D3D12_RESOURCE_STATE_COPY_DEST).or(picture_stays.then_some(PICTURE_REST));
+    let made = context.generate(list, &crate::lsfg::Frame { picture, bare, stays, outputs, times, reset });
     let mut barriers: Vec<_> = outputs.iter().map(|g| transition(g, written, PICTURE_REST)).collect();
     barriers.extend(bare.map(|b| transition(b, read, D3D12_RESOURCE_STATE_COPY_DEST)));
     if !barriers.is_empty() {
@@ -4496,8 +4501,8 @@ struct Adaptive {
     /// behind which part of them, and when.
     deep_since: Option<Instant>,
     seen: Vec<(f64, Instant)>,
-    /// A second set of pictures, for where some of the last frame's still wait
-    /// when the next is made.
+    /// The last frame's set of pictures while the next is made: some of them may
+    /// still wait, and LSFG reads its [`Pictures::kept`] as the frame before's.
     spare: Option<Arc<Pictures>>,
 }
 
@@ -4545,6 +4550,17 @@ impl Adaptive {
     /// The turn of a picture `share` of the way through a frame.
     fn turn(&self, share: f64) -> usize {
         if self.lists < 4.0 { 0 } else { (self.curve.lists_at(share) * self.lists).round().max(1.0) as usize }
+    }
+
+    /// Swaps the last frame's set of `pictures` for the other one; how many of
+    /// that one's still waited, two frames behind, and are let go.
+    fn turn_over(&mut self, pictures: &mut Option<Arc<Pictures>>) -> u64 {
+        std::mem::swap(pictures, &mut self.spare);
+        let before = self.ticks.len();
+        if let Some(set) = pictures {
+            self.ticks.retain(|t| !Arc::ptr_eq(&t.of, set));
+        }
+        (before - self.ticks.len()) as u64
     }
 
     /// Lists of ours up to our fence's value `done` have run by `now`.
@@ -4642,23 +4658,12 @@ impl Presenting {
         }
     }
 
-    /// Puts pictures none of which still waits in [`Self::pictures`]; how many
-    /// generated ones they have room for.
+    /// Puts the set of pictures that is not the last frame's in
+    /// [`Self::pictures`], with none of them waiting any more; how many
+    /// generated ones it has room for.
     fn free_pictures(&mut self) -> usize {
         if let Some(a) = &mut self.adaptive {
-            let waits = |set: &Option<Arc<Pictures>>, ticks: &VecDeque<Tick>| {
-                set.as_ref().is_some_and(|set| ticks.iter().any(|t| Arc::ptr_eq(&t.of, set)))
-            };
-            if waits(&self.pictures, &a.ticks) {
-                std::mem::swap(&mut self.pictures, &mut a.spare);
-            }
-            if waits(&self.pictures, &a.ticks) {
-                // Two frames behind.
-                let before = a.ticks.len();
-                let set = self.pictures.as_ref();
-                a.ticks.retain(|t| set.is_none_or(|set| !Arc::ptr_eq(&t.of, set)));
-                DROPPED.fetch_add((before - a.ticks.len()) as u64, Relaxed);
-            }
+            DROPPED.fetch_add(a.turn_over(&mut self.pictures), Relaxed);
         }
         self.pictures.as_ref().map_or(0, |p| p.generated.len())
     }
@@ -4907,6 +4912,29 @@ mod adaptive_tests {
             }
         }
         assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// A frame never gets the set of pictures of the one before it, whose kept picture its generation reads, and
+    /// only pictures two frames behind are let go.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn two_frames_on_end_have_two_sets_of_pictures() {
+        let mut a = Adaptive::new();
+        let mut current: Option<Arc<Pictures>> = None;
+        let mut last: Option<Arc<Pictures>> = None;
+        for frame in 0..9_u64 {
+            let waiting = a.ticks.len() as u64;
+            let let_go = a.turn_over(&mut current);
+            // Frames 3 to 5 leave a picture waiting each: the first is let go two frames later.
+            assert_eq!(let_go, u64::from((5..=7).contains(&frame)), "frame {frame}, {waiting} waited");
+            let of = current.get_or_insert_with(|| pictures().expect("a host device")).clone();
+            assert!(last.as_ref().is_none_or(|last| !Arc::ptr_eq(last, &of)), "frame {frame}");
+            assert!(a.ticks.iter().all(|t| !Arc::ptr_eq(&t.of, &of)), "frame {frame}");
+            if (3..=5).contains(&frame) {
+                a.ticks.push_back(tick(&of, frame, 1.0, 0));
+            }
+            last = Some(of);
+        }
     }
 
     /// What the card shows later than its turn promised moves the next turns.
