@@ -15056,9 +15056,8 @@ impl<'a> Lower<'a> {
     /// [`Self::view_shift_bounded`] of `index`, the word of `src`: the `t253`
     /// (`SLOT_SHIFTS`) dword of the word's slot (`shift_at`), or on raw SRVs
     /// (`allow_in_heap == true`) `entry << 4` when bit 31 (`BYTES_IN_HEAP`)
-    /// is set. A tabled word is masked with `0xCFFF_FFFF` first: bits
-    /// `28..29` (the shift the layer packed into it) are cleared and bit 31
-    /// is kept for `in_heap` / `UMin`.
+    /// is set. A tabled word is masked to the table's slots first, which clears
+    /// bits `28..29` (the shift the layer packed into it) and bit 31.
     ///
     /// The packed bits are not read. They hold the slot's shift as it was
     /// when the layer built the table word, while the heap slot and its
@@ -15080,18 +15079,20 @@ impl<'a> Lower<'a> {
         // never a translation-time constant. A descriptor phi, select, or
         // per-lane pick is an instruction too. Every index takes the masked
         // path below.
-        let mask = self.s.m.i32(0xcfff_ffff);
-        let clean_idx = self.s.m.bin(c, Bin::And, index, mask);
-        let zero = self.s.m.i32(0);
-        let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
-        // Bit 31 (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is not a real view slot;
-        // pass `0` to `shift_at` so we never index `SLOT_STRIDES_COUNT - 1` (8 MiB
-        // into `t253`, which faults smaller test tables and misses L1$ at tail).
-        let shift_idx = self.s.m.select(c, in_heap, zero, clean_idx);
-        let shift = self.shift_at(shift_idx);
+        //
+        // One AND for the packed bits, bit 31 and the table's end. Every slot of
+        // the heap lies below that end, so a view's own word keeps its slot. A
+        // word with bit 31 (`BYTES_IN_HEAP`) or past the heap reads some other
+        // slot's dword, which nothing sees: `in_heap` selects the offset below,
+        // and the null view read in the other cases gives 0 at any offset.
+        let mask = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let slot = self.s.m.bin(c, Bin::And, index, mask);
+        let shift = self.shift_in(slot);
         let res = if !allow_in_heap {
             (shift, super::shader::CONSTANTS_REACH as u32)
         } else {
+            let zero = self.s.m.i32(0);
+            let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
             let four = self.s.m.i32(4);
             let offset = self.s.m.bin(c, Bin::Shl, index, four);
             let v = self.s.m.select(c, in_heap, offset, shift);
@@ -15110,6 +15111,12 @@ impl<'a> Lower<'a> {
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
         let i32t = self.s.t.i32;
         let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        self.shift_in(slot)
+    }
+
+    /// [`Self::shift_at`] of a `slot` known to lie inside the table.
+    fn shift_in(&mut self, slot: V) -> V {
+        let c = self.cur;
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
         let h = self.s.root_srv_handle(super::shader::SLOT_SHIFTS);

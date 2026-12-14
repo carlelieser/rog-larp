@@ -299,13 +299,13 @@ fn wave32_and_wave64_dxil_parity() {
     // per view and their DXIL grows; the pixel fixtures have no tabled raw
     // view and are unchanged. Regenerated with the t253 fix, not before it.
     const EXPECTED: &[(&str, usize, &str)] = &[
-        ("cs_w32_loop", 2608, "cbfe74d558dc327bd4741ee6f91d80d5b6c4ef48e1deb6c0661fbfc0a70f3786"),
-        ("cs_w32_skip_join", 2892, "8265415e8fff082b685a277b176c26ea7b23fabfc84c8e6cf41644154941a396"),
-        ("cs_w64_skip_join_h32", 2868, "aad13a7837844adc312b7beb754a0bd1636d441bf1da1971283950bb6634c096"),
-        ("cs_w64_skip_join_h64", 2884, "4f20a8ebfa80a58b85a64c1d01ce97d695b6ab5b4a28e1a4f4c298270ed3b9ac"),
-        ("cs_w64_early_out_h32", 2844, "7390714cee4056768e6f6ed11af0c83d7da61ad90a3403c9307c96023e879828"),
-        ("cs_w32_large", 5300, "3973e97b70d6e127919a0e5394c6a36e1c1beb3c434bfde56d6aeb6eb9145d47"),
-        ("cs_w64_large_h32", 3920, "5c1bcfe406a4ea8b1c47a5e7deb6a321c10b7d2a35d77eac17fe79d249a9253d"),
+        ("cs_w32_loop", 2588, "58e8cfca4d97ca8221a5477ca7efb11d1f8c6a676b0a9b402686528d90a84d62"),
+        ("cs_w32_skip_join", 2876, "be5d2ff9e7070004f631e9e88e2e4f885cee3ca28a7a0b77b3340ec347af399e"),
+        ("cs_w64_skip_join_h32", 2852, "280e1bffecb7bb539b85c63a8da4187e6e7ea9c045622f429f5b7d81439d32ab"),
+        ("cs_w64_skip_join_h64", 2868, "89c4ff69983bbcee0d68ae3628f78191198be367f5017c1e53f370be3adc7e6e"),
+        ("cs_w64_early_out_h32", 2824, "66af7f5de0e371c9679b30defa296135b1ef4db7c78ffb9711c1e3db959918a6"),
+        ("cs_w32_large", 5096, "9b8449e596aad296a5b885ca73e4d5289635bdef30db75c986b84a29bc1b1991"),
+        ("cs_w64_large_h32", 3792, "192d2ea4e5fb4360f11ccce676c589b20c86447e80e188411121383bdee14248"),
         ("ps_w32_lane", 1490, "cf05ef3807229852d1c12e720467ebf4c373add6c2691b7430f4629733faf84d"),
         ("ps_w64_lane", 1498, "b150d01cc63218a0db163038fd252741129f49c991ec751ff7f482e2f9f6064b"),
     ];
