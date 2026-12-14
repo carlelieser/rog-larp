@@ -46,7 +46,9 @@ Texture2D<float4> depthA : register(t4);
 Texture2D<float4> mvA : register(t5);
 RWTexture2D<float4> dil : register(u0);
 RWBuffer<uint> keys : register(u1);
+#if PASS != 7 // (Wine's compiler has no arrays of textures in shader model 5.1; pass 7 is to compile there too)
 RWTexture2D<float4> lvl[7] : register(u2);
+#endif
 RWTexture2D<float4> outImg : register(u9);
 SamplerState linearClamp : register(s0);
 

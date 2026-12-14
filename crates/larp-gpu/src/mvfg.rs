@@ -18,7 +18,9 @@
 //! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why.
 //!
 //! [`interface`] is a pass of the same shader for any generator given the title's picture without its interface
-//! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
+//! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures. It is
+//! compiled by itself, so that it is there for the other generators where the rest does not compile (Wine's own
+//! `D3DCompile`).
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -56,7 +58,8 @@ const DOWN: usize = 4;
 const UP: usize = 5;
 const RESOLVE: usize = 6;
 const INTERFACE: usize = 7;
-const PASSES: usize = 8;
+/// The passes of [`Context::generate`]: all but [`INTERFACE`].
+const PASSES: usize = 7;
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
@@ -127,10 +130,11 @@ pub(crate) struct Frame<'a> {
     pub reset: bool,
 }
 
-/// The root signature, the pipelines and the heap, made once for the run.
+/// The root signature, the heap and, once asked for, the pipelines, made once for the run.
 struct Shared {
     root: ID3D12RootSignature,
-    pipelines: Vec<ID3D12PipelineState>,
+    generating: OnceLock<Result<Vec<ID3D12PipelineState>, String>>,
+    interface: OnceLock<Result<ID3D12PipelineState, String>>,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -214,24 +218,6 @@ impl Shared {
                 .map_err(|e| format!("its heap ({e})"))?;
             (root, views)
         };
-        let started = std::time::Instant::now();
-        let mut pipelines = Vec::with_capacity(PASSES);
-        for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
-            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
-            // SAFETY: the description points at the live code and root signature through the call.
-            let pso = unsafe {
-                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                    ..Default::default()
-                })
-            }
-            .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
-            pipelines.push(pso);
-        }
-        tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
         // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
@@ -240,10 +226,45 @@ impl Shared {
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 views,
                 root,
-                pipelines,
+                generating: OnceLock::new(),
+                interface: OnceLock::new(),
                 next: AtomicU32::new(0),
             })
         }
+    }
+
+    /// Compiles `pass` and makes its pipeline.
+    fn pipeline(&self, device: &ID3D12Device, pass: usize) -> Result<ID3D12PipelineState, String> {
+        let source = format!("#define PASS {pass}\n{SOURCE}");
+        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
+        // SAFETY: the description points at the live code and root signature through the call.
+        unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&self.root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })
+        }
+        .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))
+    }
+
+    /// The pipelines of [`Context::generate`], by pass.
+    fn generating(&self, device: &ID3D12Device) -> Result<&[ID3D12PipelineState], String> {
+        self.generating
+            .get_or_init(|| {
+                let started = std::time::Instant::now();
+                let made = (0..PASSES).map(|pass| self.pipeline(device, pass)).collect::<Result<Vec<_>, _>>()?;
+                tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
+                Ok(made)
+            })
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
+    /// [`interface`]'s pipeline.
+    fn interface(&self, device: &ID3D12Device) -> Result<&ID3D12PipelineState, String> {
+        self.interface.get_or_init(|| self.pipeline(device, INTERFACE)).as_ref().map_err(Clone::clone)
     }
 }
 
@@ -294,7 +315,7 @@ fn make_resource(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, what:
     Ok(made)
 }
 
-fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+pub(crate) fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size[0].max(1)),
@@ -312,7 +333,7 @@ fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS
 const HISTORY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// A format a shader can read a texture of `format` through: depth formats and typeless ones by their data.
-fn read_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+pub(crate) fn read_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match format {
         DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
         DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
@@ -329,7 +350,7 @@ fn read_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
 }
 
 /// A format the generated pictures can be written through (no sRGB storage).
-fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+pub(crate) fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match read_format(format) {
         DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => DXGI_FORMAT_R8G8B8A8_UNORM,
         DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -341,7 +362,7 @@ impl Context {
     /// A context for pictures of `size` and `format`, from inputs of `render` at most.
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
         let host = crate::host::host().ok_or("no host device")?;
-        shared(&host.device)?;
+        shared(&host.device)?.generating(&host.device)?;
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
@@ -397,6 +418,7 @@ impl Context {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
+        let pipelines = shared.generating(device)?;
         if f.size != self.size || f.format != self.format || f.render[0] > self.render[0] || f.render[1] > self.render[1] {
             return Err(format!(
                 "the frame ({}x{} format {}, render {}x{}) does not fit the context",
@@ -530,7 +552,7 @@ impl Context {
         // run; the caller's inputs and pictures, likewise).
         unsafe {
             let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
-                list.SetPipelineState(&shared.pipelines[pass]);
+                list.SetPipelineState(&pipelines[pass]);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
                 list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = groups(size);
@@ -586,7 +608,8 @@ impl Context {
 
 /// Whether [`interface`] can run: its shader compiled (the first call compiles it).
 pub(crate) fn interface_ready() -> bool {
-    crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
+    crate::host::host()
+        .is_some_and(|host| shared(&host.device).and_then(|shared| shared.interface(&host.device)).is_ok())
 }
 
 /// Records on `list` the title's interface put back over `outputs`, frames generated from its pictures without it:
@@ -605,6 +628,7 @@ pub(crate) fn interface(
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
     let shared = shared(device)?;
+    let pipeline = shared.interface(device)?;
     // SAFETY: live resources.
     let (a, b) = unsafe { (picture.GetDesc(), hudless.GetDesc()) };
     if (a.Width, a.Height) != (b.Width, b.Height) || read_format(a.Format) != read_format(b.Format) {
@@ -662,7 +686,7 @@ pub(crate) fn interface(
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
         list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
         list.SetComputeRootSignature(&shared.root);
-        list.SetPipelineState(&shared.pipelines[INTERFACE]);
+        list.SetPipelineState(pipeline);
         list.SetComputeRoot32BitConstants(0, CONSTANTS, (&constants as *const Constants).cast(), 0);
         for table in tables {
             list.SetComputeRootDescriptorTable(1, table);
@@ -671,4 +695,17 @@ pub(crate) fn interface(
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{INTERFACE, SOURCE};
+
+    /// Under Wine, `D3DCompile` is a compiler with less to it than Microsoft's.
+    #[test]
+    fn the_interface_pass_compiles_with_the_compiler_there_is() {
+        let source = format!("#define PASS {INTERFACE}\n{SOURCE}");
+        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"));
+        assert!(code.is_ok_and(|code| !code.is_empty()));
+    }
 }
