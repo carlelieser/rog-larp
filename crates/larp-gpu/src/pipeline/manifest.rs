@@ -126,7 +126,7 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
 /// with its own rules). Not
 /// `LARP_SHADER_REPLACE`, whose replacements a description is made from, nor
 /// `LARP_GAME_DIR`, the title itself.
-const PLACES: [&str; 11] = [
+const PLACES: [&str; 12] = [
     "LARP_DATA_DIR",
     "LARP_CACHE_DIR",
     "LARP_CAPTURE",
@@ -135,6 +135,7 @@ const PLACES: [&str; 11] = [
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
     "LARP_DITTOSR_PATH",
+    "LARP_LSFG_PATH",
     "LARP_STREAMLINE_DIR",
     "LARP_SDL_PATH",
     "LARP_MFG_UNLOCKER_DLL",

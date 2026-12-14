@@ -14,6 +14,7 @@ larp ships none of these third-party files, and their licences do not let us: NV
 | RTX 40 | DLSS | 2x; 3x–6x with F10 → Frames → **MFG Unlocker** on (under *Compatibility mods*) (built in, no extra file; needs DLSS-G 310.1 or newer) |
 | RTX 20/30, GTX | FSR, or MVFG | FSR 2x; MVFG up to 6x |
 | AMD, Intel | FSR, or MVFG | FSR 2x; MVFG up to 6x |
+| Any, with your own Lossless Scaling | LSFG (section 5) | up to 6x |
 
 DLSS frame generation does not start on RTX 20/30 cards: NVIDIA's DLSS-G needs an RTX 40 or newer. With no generator named, larp uses FSR there.
 
@@ -94,3 +95,25 @@ Delete from `Larp\bin\`: `dxgi.dll`, `winmm.dll`, `OptiScaler.ini`, `libxess_fg.
 ## 4. AMD and Intel
 
 FSR frame generation (2x) and MVFG (up to 6x) are built in and need nothing added. FSR's multi-frame mode is not in the FidelityFX runtime larp loads. The OptiScaler route above starts from DLSS frame generation's inputs, which larp offers on NVIDIA cards only; it is untested on AMD and Intel.
+
+## 5. LSFG, with your own Lossless Scaling (any card, 2x–6x)
+
+LSFG is the frame generation of [Lossless Scaling](https://store.steampowered.com/app/993090/Lossless_Scaling/). larp runs its model (LSFG 3.1) itself, inside the game's own presents: Lossless Scaling does not have to run, and nothing is captured from the screen. larp does not carry the model: it reads the shaders out of the `Lossless.dll` of the copy you own, and never runs that file. Do not share the file; it is not free software.
+
+1. Where Lossless Scaling is installed in Steam's default folder on Windows, there is nothing to copy. Else put its `Lossless.dll` into `lsfg\` beside `larp.exe`, or name its place in `LARP_LSFG_PATH`.
+2. F10 → Frames: **Frame generator** `lsfg`, **Frame generation** 2x or more.
+
+`play.log` says at start whether it is there, and why not: the file was not found, or it is of a version whose shaders larp does not know (tested with 3.2.1).
+
+- **LSFG model**: `performance` (the default) or `quality`, which follows fine and fast motion more closely.
+- **LSFG flow scale**: the size the motion is looked for at, 100% to 25% of the picture's (default 75%). The picture itself keeps its size. Both change while the game runs.
+
+It finds the motion in the pictures alone. So it needs no upscaler of larp's, and none of the copies of depth and motion vectors the others take. The interface stays still: the frames are generated from the picture before the interface is drawn, and it is put over them unmoved. After a cut the title's own picture is shown once in the place of the generated ones. HDR works too.
+
+The card's milliseconds for each of the title's frames at 1080p and 2x, on a ROG Ally (Radeon 780M):
+
+| Flow scale | Performance | Quality |
+|---|---|---|
+| 100% | 3.0 | 4.3 |
+| 75% | 1.6 | 2.9 |
+| 50% | 1.2 | 1.8 |

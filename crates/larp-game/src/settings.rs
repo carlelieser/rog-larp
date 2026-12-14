@@ -56,8 +56,15 @@ pub enum Target {
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
-    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
+    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR, 3 MVFG,
+    /// 4 DittoSR, 5 LSFG.
     FrameGenerator,
+    /// LSFG's model (`larp_gpu::lsfg`): 0 the faster one, 1 the one for
+    /// quality.
+    LsfgModel,
+    /// The size LSFG finds motion at (`larp_gpu::lsfg`), in percent of the
+    /// picture's.
+    LsfgFlow,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -116,6 +123,8 @@ impl Target {
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::LsfgModel => Some("performance"),
+            Target::LsfgFlow => Some("75%"),
             Target::TextureDetail | Target::IndirectLightUpdates => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::RayTracing => Some("on"),
@@ -145,6 +154,8 @@ impl Target {
             | Target::HdrPeakNits
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::LsfgModel
+            | Target::LsfgFlow
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
@@ -571,7 +582,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling; LSFG needs none.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
@@ -581,11 +592,31 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), DittoSR's (its ini's frame_gen=1), or LSFG, with your own Lossless Scaling (any card, up to 6x). Each works with each upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("lsfg", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "lsfg_model",
+        page: Page::Picture,
+        label: "LSFG model",
+        about: "How LSFG looks for what moves. Performance costs the card least; quality follows fine and fast motion more closely and costs up to three quarters more.",
+        target: Target::LsfgModel,
+        choices: &[c("performance", 0.0), c("quality", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "lsfg_flow",
+        page: Page::Picture,
+        label: "LSFG flow scale",
+        about: "The size LSFG looks for motion at, as a part of the picture's. Smaller costs the card less and loses small things that move; the picture itself keeps its full size.",
+        target: Target::LsfgFlow,
+        choices: &[c("100%", 100.0), c("75%", 75.0), c("50%", 50.0), c("25%", 25.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "reflex",

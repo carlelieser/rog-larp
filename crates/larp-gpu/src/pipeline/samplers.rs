@@ -45,7 +45,7 @@
 //! and the names under Wine take no generation: their places are new with
 //! the order there, so there is nothing to pass over.
 //!
-//! The layer's own static samplers (`crate::sharpen`, `crate::mvfg`,
+//! The layer's own static samplers (`crate::sharpen`, `crate::mvfg`, `crate::lsfg`,
 //! `crate::planes`) are made after [`prime`] and never named by place: they
 //! come after the ordered ones and move none of them.
 //!

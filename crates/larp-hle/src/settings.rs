@@ -345,6 +345,7 @@ fn env_with(
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -357,7 +358,7 @@ fn env_with(
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::LsfgModel | Target::LsfgFlow | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // Also the switch's old numbers, which the documented variable
         // takes: 0 off, 1 on.
         Target::AntiLag2 => match text.trim() {
@@ -457,10 +458,16 @@ fn env_values(s: &Setting) -> String {
         Target::UpscalerScale => format!("{}, or a number from 0.33 to 1", names()),
         Target::Field { .. } => "a whole number from 1 to 1000".to_owned(),
         Target::Upscaler => format!("{}, or 0 to 3", names()),
-        Target::FrameGenerator => format!("{}, or 1 to 4", names()),
+        Target::FrameGenerator => format!("{}, or 1 to 5", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::IndirectLightUpdates | Target::Fov(_) => names(),
+        Target::HudPlacement
+        | Target::HudScale
+        | Target::Reflex
+        | Target::IndirectLightUpdates
+        | Target::LsfgModel
+        | Target::LsfgFlow
+        | Target::Fov(_) => names(),
         Target::AntiLag2 => format!("{}, or 0 or 1", names()),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
@@ -517,6 +524,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::LsfgModel => larp_gpu::lsfg::ask_quality(value.map(|v| v >= 0.5)),
+        Target::LsfgFlow => larp_gpu::lsfg::ask_flow(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::RayTracing => larp_gpu::norays::ask(value.is_none_or(|v| v >= 0.5)),
@@ -594,6 +603,8 @@ fn ours_status(target: Target) -> String {
         | Target::FilmGrain
         | Target::LensFlares
         | Target::IndirectLightUpdates
+        | Target::LsfgModel
+        | Target::LsfgFlow
         | Target::RayTracing
         | Target::HdrOutput
         | Target::HdrPaperWhite
@@ -1180,6 +1191,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::LsfgModel
+            | Target::LsfgFlow
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
@@ -1237,6 +1250,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::LsfgModel
+            | Target::LsfgFlow
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
@@ -1988,6 +2003,11 @@ mod tests {
             own_env(by_key("frame_generator"), "4"),
             Some(("4".to_owned(), 4.0))
         );
+        assert_eq!(
+            own_env(by_key("frame_generator"), "5"),
+            Some(("5".to_owned(), 5.0))
+        );
+        assert_eq!(own_env(by_key("frame_generator"), "lsfg").map(|(_, v)| v), Some(5.0));
         assert_eq!(
             own_env(by_key("frame_generation"), "6"),
             Some(("6".to_owned(), 5.0))
