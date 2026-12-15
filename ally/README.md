@@ -10,7 +10,7 @@ call those, and `linux/` itself stays as upstream has it.
 | `run.sh` | The settings below, `--console series-s`, the package's `options.ini`, and every run saved. |
 | `build.sh` | Builds in a distrobox, as Bazzite has no compiler. `--make-box` makes it, once. |
 | `tools/how-ended.sh` | Tells a crash from a stop, so that only a crash makes the next start a safe mode. |
-| `tools/save-run.sh`, `tools/memwatch.sh` | The log, the memory over time and a summary of each run, in `~/.local/share/larp/runs`. |
+| `tools/save-run.sh`, `tools/memwatch.sh` | The log, the memory over time and a summary of each run, in `~/.local/share/larp/runs`; with vkd3d-proton's log (`vkd3d.log`), which names the memory the card read where it faulted. |
 
 ## Once
 

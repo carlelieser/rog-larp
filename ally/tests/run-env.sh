@@ -70,6 +70,23 @@ if grep -q 'no swap on disk' <<<"$out"; then
   FAILED=1
 fi
 
+# (The stand-in umu-run shows LARP_ variables only: the environment is read here.)
+cat > "$WORK/bin/umu-run" <<'EOF'
+#!/usr/bin/env bash
+env | grep -E '^(LARP_|VKD3D_)'
+path="${!##Z:}"
+sed -n 's/^".*larp\.exe" /larp arguments: /p' "${path//\\//}"
+EOF
+out="$(launch "$RUN" --no-tail "$GAME")"
+check "vkd3d reports a fault of the card, beside the pipeline library" '^VKD3D_CONFIG=pipeline_library_app_cache,fault$' "$out"
+check "vkd3d's errors go to a log of its own" '^VKD3D_DEBUG=err$' "$out"
+check "vkd3d's log is in the data folder, as Wine names it" '^VKD3D_LOG_FILE=Z:.*\\vkd3d\.log$' "$out"
+out="$(launch env LARP_PIPELINE_BLOBS=0 "$RUN" --no-tail "$GAME")"
+check "with the blobs off, the fault report alone" '^VKD3D_CONFIG=fault$' "$out"
+out="$(launch env VKD3D_CONFIG=dxr12 "$RUN" --no-tail "$GAME")"
+check "a VKD3D_CONFIG of the caller's is left as it is" '^VKD3D_CONFIG=dxr12$' "$out"
+out="$(launch "$RUN" --no-tail "$GAME")"
+
 check "the run is recorded, outside the game's scope" '^systemd-run --user .*ally/tools/save-run.sh --watch [0-9]+$' "$out"
 out="$(launch "$RUN" --no-tail --no-record "$GAME")"
 check "--no-record: its end is noted, nothing saved" '^systemd-run --user .*--setenv=ALLY_RECORD=0 .*save-run.sh --watch [0-9]+$' "$out"

@@ -52,6 +52,10 @@ fi
 out="$runs/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$out"
 cp "$log" "$out/play.log"
+# vkd3d-proton's own log (ally/common.sh ally_defaults): where the card faulted,
+# what it read. The next run starts it anew.
+vkd3d="$data/vkd3d.log"
+[[ -s "$vkd3d" ]] && cp "$vkd3d" "$out/vkd3d.log"
 if [[ -n "$ended" ]]; then
   rm "$log"
   log="$out/play.log"
@@ -88,6 +92,10 @@ fi
   strip "$log" | grep -E 'unhandled exception|larp exited' | sort -u | sed 's/^/   /'
   [[ -s "$out/oom.txt" ]] && sed 's/^/   /' "$out/oom.txt"
   [[ -s "$out/oom.txt" ]] || strip "$log" | grep -qE 'larp exited|unhandled' || echo "   log ends with no exit line (killed? check journalctl -k)"
+  if [[ -s "$out/vkd3d.log" ]] && grep -qiE 'fault|device lost' "$out/vkd3d.log"; then
+    echo "-- the card's fault (vkd3d.log):"
+    grep -iE -A12 'Received fault|Reporting faults|device lost' "$out/vkd3d.log" | head -60 | sed 's/^/   /'
+  fi
   if [[ -s "$mw" ]]; then
     mv "$mw" "$out/memwatch.tsv"
     echo "-- memwatch (MB; first, then every 4th sample, then last):"
