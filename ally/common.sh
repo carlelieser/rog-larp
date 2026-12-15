@@ -81,7 +81,9 @@ ally_defaults() {
   # log of the memory bound and freed, kept all session), in its own log,
   # which each saved run keeps (tools/save-run.sh); play.log has the removal
   # alone. Off by default: the log costs each binding and freeing of memory,
-  # for an event that is rare. Beside what linux/run.sh would set (the
+  # for an event that is rare, and the option changes vkd3d-proton's shader
+  # interface key: the pipelines' blobs are another folder's, compiled again
+  # (measured: blobs-d598... before, blobs-2c0e5... with it, a cold start). Beside what linux/run.sh would set (the
   # pipeline library, unless LARP_PIPELINE_BLOBS turns the blobs off); a
   # VKD3D_CONFIG of the caller's is left as it is.
   if [[ "${ALLY_VKD3D_FAULT:-0}" == 1 ]]; then
