@@ -78,12 +78,19 @@ path="${!##Z:}"
 sed -n 's/^".*larp\.exe" /larp arguments: /p' "${path//\\//}"
 EOF
 out="$(launch "$RUN" --no-tail "$GAME")"
-check "vkd3d reports a fault of the card, beside the pipeline library" '^VKD3D_CONFIG=pipeline_library_app_cache,fault$' "$out"
+if grep -qE '^VKD3D_(CONFIG=.*fault|DEBUG=|LOG_FILE=)' <<<"$out"; then
+  printf "FAIL: vkd3d's fault report is on by default\n" >&2
+  FAILED=1
+else
+  printf "ok: vkd3d's fault report is off by default\n"
+fi
+out="$(launch env ALLY_VKD3D_FAULT=1 "$RUN" --no-tail "$GAME")"
+check "ALLY_VKD3D_FAULT=1: vkd3d reports a fault of the card, beside the pipeline library" '^VKD3D_CONFIG=pipeline_library_app_cache,fault$' "$out"
 check "vkd3d's errors go to a log of its own" '^VKD3D_DEBUG=err$' "$out"
 check "vkd3d's log is in the data folder, as Wine names it" '^VKD3D_LOG_FILE=Z:.*\\vkd3d\.log$' "$out"
-out="$(launch env LARP_PIPELINE_BLOBS=0 "$RUN" --no-tail "$GAME")"
+out="$(launch env ALLY_VKD3D_FAULT=1 LARP_PIPELINE_BLOBS=0 "$RUN" --no-tail "$GAME")"
 check "with the blobs off, the fault report alone" '^VKD3D_CONFIG=fault$' "$out"
-out="$(launch env VKD3D_CONFIG=dxr12 "$RUN" --no-tail "$GAME")"
+out="$(launch env ALLY_VKD3D_FAULT=1 VKD3D_CONFIG=dxr12 "$RUN" --no-tail "$GAME")"
 check "a VKD3D_CONFIG of the caller's is left as it is" '^VKD3D_CONFIG=dxr12$' "$out"
 out="$(launch "$RUN" --no-tail "$GAME")"
 

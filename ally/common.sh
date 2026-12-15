@@ -76,25 +76,28 @@ ally_defaults() {
   # them costs the card time of its own.
   export LARP_MEMORY_LINE="${LARP_MEMORY_LINE:-1}"
   export LARP_CARD_TIMES="${LARP_CARD_TIMES:-0}"
-  # When the card faults, vkd3d-proton names the memory it read and when that
-  # was freed (`fault`: the driver's fault report and a log of the memory
-  # bound and freed), in its own log, which each saved run keeps
-  # (tools/save-run.sh). The log of play.log has the removal alone. Beside
-  # what linux/run.sh would set (the pipeline library, unless
-  # LARP_PIPELINE_BLOBS turns the blobs off); a VKD3D_CONFIG of the caller's
-  # is left as it is.
-  if [[ -z "${VKD3D_CONFIG:-}" ]]; then
-    local blobs="${LARP_PIPELINE_BLOBS:-1}"
-    if [[ "${blobs,,}" == 0 || "${blobs,,}" == off ]]; then
-      export VKD3D_CONFIG=fault
-    else
-      export VKD3D_CONFIG=pipeline_library_app_cache,fault
+  # ALLY_VKD3D_FAULT=1: when the card faults, vkd3d-proton names the memory
+  # it read and when that was freed (`fault`: the driver's fault report and a
+  # log of the memory bound and freed, kept all session), in its own log,
+  # which each saved run keeps (tools/save-run.sh); play.log has the removal
+  # alone. Off by default: the log costs each binding and freeing of memory,
+  # for an event that is rare. Beside what linux/run.sh would set (the
+  # pipeline library, unless LARP_PIPELINE_BLOBS turns the blobs off); a
+  # VKD3D_CONFIG of the caller's is left as it is.
+  if [[ "${ALLY_VKD3D_FAULT:-0}" == 1 ]]; then
+    if [[ -z "${VKD3D_CONFIG:-}" ]]; then
+      local blobs="${LARP_PIPELINE_BLOBS:-1}"
+      if [[ "${blobs,,}" == 0 || "${blobs,,}" == off ]]; then
+        export VKD3D_CONFIG=fault
+      else
+        export VKD3D_CONFIG=pipeline_library_app_cache,fault
+      fi
     fi
-  fi
-  export VKD3D_DEBUG="${VKD3D_DEBUG:-err}"
-  if [[ -z "${VKD3D_LOG_FILE:-}" ]]; then
-    export VKD3D_LOG_FILE
-    VKD3D_LOG_FILE="$(larp_to_wine_path "$(ally_vkd3d_log)")"
+    export VKD3D_DEBUG="${VKD3D_DEBUG:-err}"
+    if [[ -z "${VKD3D_LOG_FILE:-}" ]]; then
+      export VKD3D_LOG_FILE
+      VKD3D_LOG_FILE="$(larp_to_wine_path "$(ally_vkd3d_log)")"
+    fi
   fi
 }
 
