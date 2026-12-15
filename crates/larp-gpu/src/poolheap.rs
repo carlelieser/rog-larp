@@ -119,11 +119,39 @@ struct Replaced {
     /// Held here so that a resource placed in one is known by it
     /// ([`heap_of`]): no other heap has its address meanwhile.
     heaps: Vec<ID3D12Heap>,
+    /// Its heaps a later layout was placed in ([`State::lend`]): the slots
+    /// that show what was placed there are still looked for, but the
+    /// memory stays, with that layout.
+    lent: Vec<ID3D12Heap>,
+    /// The last submission started when it was replaced
+    /// (`crate::host::started`): its heaps may be lent once that one has
+    /// finished, for no work of the host's then reads or writes its
+    /// resources.
+    started: u64,
     /// The view slots that let go of a resource in them, the looks made
     /// for such slots, and when the next is due (`crate::host::now_ms`).
     slots: usize,
     looks: u64,
     due: u64,
+    /// A look let go of no slot: none shows what was placed in it.
+    clean: bool,
+}
+
+impl Replaced {
+    fn new(placement: u64, heaps: Vec<ID3D12Heap>, started: u64) -> Self {
+        Replaced { placement, heaps, lent: Vec::new(), started, slots: 0, looks: 0, due: 0, clean: false }
+    }
+
+    /// Whether its end is due with `left` resources placed in the heaps it
+    /// holds: a lent heap's slots looked for until a look let go of none.
+    fn over(&self, left: usize) -> bool {
+        left == 0 && (self.lent.is_empty() || self.clean)
+    }
+
+    /// The heaps whose slots are looked for.
+    fn all(&self) -> impl Iterator<Item = &ID3D12Heap> {
+        self.heaps.iter().chain(&self.lent)
+    }
 }
 
 /// A replaced layout's end here ([`State::ended`], [`State::looked`]).
@@ -157,14 +185,41 @@ impl State {
     /// not in `live`, are replaced.
     fn replace(&mut self, placement: u64, live: &[(usize, usize)]) {
         for l in self.layouts.extract_if(.., |l| l.placement < placement || !live.contains(&l.range)) {
-            self.replaced.push(Replaced { placement: l.placement, heaps: l.heaps, slots: 0, looks: 0, due: 0 });
+            // A heap lent to it is its own from here: the layout it was lent
+            // by no longer looks for its slots, this one does.
+            for r in &mut self.replaced {
+                r.lent.retain(|h| !l.heaps.contains(h));
+            }
+            self.replaced.push(Replaced::new(l.placement, l.heaps, crate::host::started()));
+        }
+    }
+
+    /// The heaps of replaced layouts a new layout may be placed in: no
+    /// submission that started before their layout was replaced is still
+    /// running (`finished`: `crate::host::finished`), and no layout has
+    /// them.
+    fn lendable(&self, finished: u64) -> Vec<ID3D12Heap> {
+        self.replaced.iter().filter(|r| r.started <= finished).flat_map(|r| r.heaps.iter().cloned()).collect()
+    }
+
+    /// The new layout was placed in `heaps` of replaced layouts: they are
+    /// its now, and their old slots are still looked for.
+    fn lend(&mut self, heaps: &[ID3D12Heap]) {
+        for r in &mut self.replaced {
+            let before = r.lent.len();
+            r.lent.extend(r.heaps.extract_if(.., |h| heaps.contains(h)));
+            // What its old slots show is now written over: they are looked
+            // for at the next submission, before its lists run.
+            if r.lent.len() > before {
+                (r.due, r.clean) = (0, false);
+            }
         }
     }
 
     /// Takes the replaced layouts with nothing placed in their heaps
     /// (`left`: how many resources are).
     fn ended(&mut self, left: impl Fn(&Replaced) -> usize) -> Vec<Ended> {
-        self.replaced.extract_if(.., |r| left(r) == 0).map(|layout| Ended { layout, left: 0 }).collect()
+        self.replaced.extract_if(.., |r| r.over(left(r))).map(|layout| Ended { layout, left: 0 }).collect()
     }
 
     /// The slots of replaced layouts were looked for at time `now`, and
@@ -182,6 +237,7 @@ impl State {
                 r.slots += slots;
                 r.looks += 1;
                 r.due = now + LOOK_AGAIN_MS * r.looks;
+                r.clean |= slots == 0;
             }
         }
         let mut ended = self.ended(&left);
@@ -321,7 +377,7 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
         s.replace(placement, &crate::regions::pool_ranges());
         let ended = s.ended(left);
         s.publish();
-        (ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>())
+        (ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.all().map(raw)).collect::<Vec<_>>())
     };
     ended.into_iter().for_each(Ended::say);
     (!heaps.is_empty()).then_some(heaps)
@@ -333,7 +389,7 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
 /// [`LOOKS`] looks: what is placed in them then holds them, as before.
 pub(crate) fn replaced_looked(now: u64, heaps: &[usize], slots: &[usize]) {
     let of = |r: &Replaced| {
-        let theirs = |heap: usize| r.heaps.iter().any(|own| raw(own) == heap);
+        let theirs = |heap: usize| r.all().any(|own| raw(own) == heap);
         heaps.iter().zip(slots).filter(|&(&heap, _)| theirs(heap)).map(|(_, &n)| n).reduce(|a, b| a + b)
     };
     let ended = {
@@ -361,14 +417,15 @@ impl Ended {
     /// Lets the layout's heaps go and says so: the line that tells whether
     /// view slots were what kept them.
     fn say(self) {
-        let Replaced { placement, heaps, slots, looks, .. } = self.layout;
+        let Replaced { placement, heaps, lent, slots, looks, .. } = self.layout;
         // SAFETY: plain queries of live heaps.
-        let bytes: u64 = heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum();
+        let mb = |heaps: &[ID3D12Heap]| heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum::<u64>() >> 20;
+        let (bytes, lent) = (mb(&heaps), mb(&lent));
         drop(heaps);
         tracing::info!(
-            "alias pool: the title replaced its placement {placement}, {} MB shared: {slots} view slots let go of what they \
-             showed there in {looks} look(s), {} resources are still placed in it: {}",
-            bytes >> 20,
+            "alias pool: the title replaced its placement {placement}, {bytes} MB shared and {lent} MB lent to a later \
+             layout: {slots} view slots let go of what they showed there in {looks} look(s), {} resources are still \
+             placed in it: {}",
             self.left,
             if self.left == 0 { "freed" } else { "not freed, they hold it; not looked at again" },
         );
@@ -478,6 +535,157 @@ mod replaced_tests {
     }
 }
 
+#[cfg(test)]
+mod lend_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+
+    const POOL: (usize, usize) = (0x1000_0000, 0x2000_0000);
+
+    fn heaps(n: usize) -> Vec<ID3D12Heap> {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain creations.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice");
+        let device = device.expect("device");
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: PAGE as u64,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            ..Default::default()
+        };
+        (0..n)
+            .map(|_| {
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: plain creation.
+                unsafe { device.CreateHeap(&desc, &mut heap) }.expect("CreateHeap");
+                heap.expect("heap")
+            })
+            .collect()
+    }
+
+    fn layout(placement: u64, heaps: Vec<ID3D12Heap>) -> Layout {
+        Layout { range: POOL, placement, heaps, places: HashMap::new() }
+    }
+
+    /// A replaced layout's heap is lent only once the submissions started
+    /// before it was replaced have finished; lent, it is the new layout's,
+    /// and the old one ends only after a look found no slot of it to let go.
+    #[test]
+    fn a_heap_is_lent_after_its_work_and_its_slots_are_looked_for() {
+        let h = heaps(1);
+        let mut s = State { layouts: vec![layout(1, h.clone())], ..Default::default() };
+        s.replace(2, &[POOL]);
+        s.replaced[0].started = 7;
+        assert!(s.lendable(6).is_empty(), "a submission from before the reset still runs");
+        assert_eq!(s.lendable(7), h);
+
+        s.replaced[0].due = 5_000;
+        s.lend(&h);
+        s.layouts.push(layout(2, h.clone()));
+        let r = &s.replaced[0];
+        assert!((r.heaps.is_empty(), r.lent.len(), r.due, r.clean) == (true, 1, 0, false));
+        assert!(s.lendable(7).is_empty(), "lent once");
+        // Nothing left in the heaps it holds, but its lent heap's slots
+        // have not been looked for.
+        assert!(s.ended(|_| 0).is_empty());
+        assert!(s.looked(0, |_| Some(3), |_| 0).is_empty(), "three slots let go");
+        let ended = s.looked(1_000, |_| Some(0), |_| 0);
+        assert_eq!(ended.iter().map(|e| (e.layout.slots, e.layout.lent.len())).collect::<Vec<_>>(), [(3, 1)]);
+        drop(ended);
+        // The heap lives on with the layout it was lent to.
+        assert_eq!(crate::host::references(&h[0]), 2);
+    }
+
+    /// A layout that was lent a heap, replaced in turn, takes it over from
+    /// the layout it was lent by: one holds it, and that one looks for its
+    /// slots.
+    #[test]
+    fn a_lent_heap_goes_with_the_layout_it_was_lent_to() {
+        let h = heaps(2);
+        let mut s = State { layouts: vec![layout(1, h.clone())], ..Default::default() };
+        s.replace(2, &[POOL]);
+        s.lend(&h[..1]);
+        s.layouts.push(layout(2, vec![h[0].clone()]));
+        s.replace(3, &[POOL]);
+        assert_eq!(s.replaced.len(), 2);
+        assert!(s.replaced[0].lent.is_empty());
+        assert_eq!(s.replaced[0].heaps, [h[1].clone()]);
+        assert_eq!(s.replaced[1].heaps, [h[0].clone()]);
+    }
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+
+    fn item(address: usize, size: u64) -> Item {
+        Item { address, size, alignment: PAGE as u64, kind: 0 }
+    }
+
+    /// The bytes per part: the old heap's, a new one's.
+    fn used(items: &[Item], at: &[(usize, u64)]) -> [u64; 2] {
+        let mut top = [0u64; 2];
+        for (one, &(part, offset)) in items.iter().zip(at) {
+            top[part % 2] = top[part % 2].max(offset + one.size);
+        }
+        top
+    }
+
+    /// Two that may not overlap, and do not, wherever they lie.
+    fn apart(items: &[Item], at: &[(usize, u64)], may: impl Fn(usize, usize) -> bool) {
+        for i in 0..items.len() {
+            for j in 0..i {
+                let ((pi, oi), (pj, oj)) = (at[i], at[j]);
+                let overlap = pi == pj && oi < oj + items[j].size && oj < oi + items[i].size;
+                assert!(!overlap || may(i, j), "{i} and {j} overlap");
+            }
+        }
+    }
+
+    /// The layout of a pool that the title placed again as it was goes
+    /// whole into the old heap, as large as that layout: no new memory.
+    #[test]
+    fn a_layout_as_large_as_the_old_heap_takes_no_new_memory() {
+        let items = [item(0, 600 * MB), item(1, 400 * MB), item(2, 272 * MB)];
+        let alone = pack(&items, |_, _, _| false, &[None; 3]);
+        assert_eq!(used(&items, &alone), [0, 1272 * MB]);
+        let room = Room { size: 1272 * MB, alignment: PAGE as u64 };
+        let at = pack(&items, |_, _, _| false, &[Some(room), None, None]);
+        assert_eq!(used(&items, &at), [1272 * MB, 0]);
+        apart(&items, &at, |_, _| false);
+    }
+
+    /// A larger layout fills the old heap first: the new heap holds only
+    /// what does not fit, and two that may not overlap do not, in either.
+    #[test]
+    fn a_larger_layout_takes_new_memory_only_for_what_the_old_heap_cannot_hold() {
+        // 1274 MB where the old heap has 1272, as at the title's reset for
+        // its temporal antialiasing; and one at full size (1354).
+        for sizes in [[600, 400, 272, 2], [600, 400, 272, 82]] {
+            let items: Vec<Item> = sizes.iter().enumerate().map(|(i, &mb)| item(i, mb * MB)).collect();
+            let room = Room { size: 1272 * MB, alignment: PAGE as u64 };
+            let at = pack(&items, |_, _, _| false, &[Some(room), None, None]);
+            assert_eq!(used(&items, &at), [1272 * MB, sizes[3] * MB]);
+            apart(&items, &at, |_, _| false);
+        }
+    }
+
+    /// Those that may overlap still do in the old heap; one whose alignment
+    /// the old heap's offsets cannot give goes to a new heap.
+    #[test]
+    fn sharing_holds_in_the_old_heap_and_a_finer_alignment_is_not_forced() {
+        let items = [item(0, 800 * MB), item(1, 800 * MB)];
+        let room = Room { size: 800 * MB, alignment: PAGE as u64 };
+        let at = pack(&items, |_, _, _| true, &[Some(room), None, None]);
+        assert_eq!(at, [(0, 0), (0, 0)]);
+
+        let wide = [Item { alignment: 4 * MB, ..item(0, 8 * MB) }];
+        assert_eq!(pack(&wide, |_, _, _| false, &[Some(room), None, None]), [(1, 0)]);
+    }
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
@@ -535,8 +743,10 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
         }
-        match lay_out(&s.members, range, placement) {
+        let lendable = s.lendable(crate::host::finished());
+        match lay_out(&s.members, range, placement, lendable) {
             Ok(layout) => {
+                s.lend(&layout.heaps);
                 s.layouts.push(layout);
                 s.publish();
             }
@@ -582,7 +792,14 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
-fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+/// `lendable`: heaps of replaced layouts it may be placed in
+/// ([`State::lendable`]); those it is placed in are its own.
+fn lay_out(
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+    lendable: Vec<ID3D12Heap>,
+) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
@@ -689,47 +906,53 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     let scaled = |c: u64, k: usize| (c.min(ones[k].bytes) as u128 * ones[k].size as u128 / ones[k].bytes.max(1) as u128) as u64;
     let allow = |i: usize, j: usize| scaled(common[i][j], i).min(scaled(common[i][j], j));
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it, by no more than the limit above.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
+    let items: Vec<Item> = ones
+        .iter()
+        .map(|o| Item { address: o.address, size: o.size, alignment: o.alignment, kind: o.heap })
+        .collect();
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| {
-                there.iter().all(|&(from, to, j)| {
-                    to <= at
-                        || from >= at + one.size
-                        || (shares[i][j] && to.min(at + one.size) - from.max(at) <= allow(i, j))
-                })
-            })
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
-        }
-    }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
+    // Per kind, the largest heap of a replaced layout of its flags, to be
+    // placed in first.
+    let mut old: [Option<(ID3D12Heap, Room)>; 3] = Default::default();
+    for heap in lendable {
+        // SAFETY: a plain query of a live heap.
+        let desc = unsafe { heap.GetDesc() };
+        let Some(n) = (0..heaps_n).find(|&n| desc.Flags == flags[n]) else { continue };
+        if desc.Properties.Type != D3D12_HEAP_TYPE_DEFAULT || old[n].as_ref().is_some_and(|o| o.1.size >= desc.SizeInBytes) {
+            continue;
+        }
+        old[n] = Some((heap, Room { size: desc.SizeInBytes, alignment: desc.Alignment.max(PAGE as u64) }));
+    }
+    let rooms: [Option<Room>; 3] = std::array::from_fn(|n| old[n].as_ref().map(|o| o.1));
+    let at = pack(&items, |i, j, overlap| shares[i][j] && overlap <= allow(i, j), &rooms);
+    // The heaps: per kind, the lent one if anything is placed in it, then a
+    // new one for the rest (one of the least size where nothing is left,
+    // and no lent one, as ever).
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut index = [usize::MAX; 6];
     let mut held = 0u64;
-    for (n, there) in placed.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+    let mut reused = 0u64;
+    for part in 0..2 * heaps_n {
+        let (n, new) = (part / 2, part % 2 == 1);
+        let there: Vec<usize> = (0..ones.len()).filter(|&i| at[i].0 == part).collect();
+        if !new {
+            if let (Some((heap, room)), false) = (&old[n], there.is_empty()) {
+                index[part] = heaps.len();
+                heaps.push(heap.clone());
+                reused += room.size;
+            }
+            continue;
+        }
+        if there.is_empty() && index[part - 1] != usize::MAX {
+            continue;
+        }
+        let top = there.iter().map(|&i| at[i].1 + ones[i].size).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
+        let alignment = there.iter().map(|&i| ones[i].alignment).max().unwrap_or(PAGE as u64);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: top.next_multiple_of(alignment),
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -758,6 +981,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
+        index[part] = heaps.len();
         heaps.push(heap);
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
@@ -765,23 +989,87 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
-    tracing::debug!(
-        "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
-         own each, {} MB in {} heap(s), members overlapping only where the title has them share a page",
+    // One line a layout: at the start, and at each frame reset of the
+    // title's.
+    tracing::info!(
+        "alias pool: {:#x}+{:#x}, placement {placement}, laid out on the host: {} members of {} with pages under them, \
+         {} MB with memory of its own each, {} MB in new heaps and {} MB in heaps of a replaced layout (lent: their \
+         work had finished), members overlapping only where the title has them share a page; since the start made with \
+         memory of their own: {} not in the layout (made after it), {} of another description",
         range.0,
         range.1 - range.0,
         ones.len(),
         members.range(range.0..range.1).count(),
         own >> 20,
         held >> 20,
-        heaps.len(),
+        reused >> 20,
+        COUNT[LATE].load(Relaxed),
+        COUNT[UNLIKE].load(Relaxed),
     );
     let places = ones
         .iter()
         .enumerate()
-        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
+        .map(|(i, o)| (o.address, Place { heap: index[at[i].0], offset: at[i].1, desc: o.desc }))
         .collect();
     Ok(Layout { range, placement, heaps, places })
+}
+
+/// A member to be packed: its address (the order of two of a size), its
+/// host size and alignment, and its kind ([`kind`]; 0 where the host's
+/// heaps hold every kind).
+struct Item {
+    address: usize,
+    size: u64,
+    alignment: u64,
+    kind: usize,
+}
+
+/// A heap of a replaced layout's to be placed in: its size, and the
+/// alignment of its offsets.
+#[derive(Clone, Copy)]
+struct Room {
+    size: u64,
+    alignment: u64,
+}
+
+/// Where each of `items` lies: the part, the heap of a replaced layout's
+/// (`2 * kind`, in `rooms[kind]`) or a new one (`2 * kind + 1`), and the
+/// offset there. Largest first, each at the lowest offset (0, or the end of
+/// one placed) where everything placed that it would overlap by `overlap`
+/// bytes may be (`may_overlap(i, j, overlap)`): in the old heap where one
+/// fits there, so that a new heap holds only what does not.
+fn pack(items: &[Item], may_overlap: impl Fn(usize, usize, u64) -> bool, rooms: &[Option<Room>; 3]) -> Vec<(usize, u64)> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(items[i].size), items[i].address));
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); 6];
+    let mut ends: Vec<Vec<u64>> = vec![vec![0]; 6];
+    let mut at = vec![(0usize, 0u64); items.len()];
+    for &i in &order {
+        let one = &items[i];
+        let old = rooms[one.kind].filter(|room| one.alignment <= room.alignment).map(|room| (2 * one.kind, Some(room.size)));
+        let found = old.into_iter().chain([(2 * one.kind + 1, None)]).find_map(|(part, cap)| {
+            let there = &placed[part];
+            ends[part]
+                .iter()
+                .map(|&end| end.next_multiple_of(one.alignment))
+                .find(|&at| {
+                    cap.is_none_or(|cap| at + one.size <= cap)
+                        && there.iter().all(|&(from, to, j)| {
+                            to <= at || from >= at + one.size || may_overlap(i, j, to.min(at + one.size) - from.max(at))
+                        })
+                })
+                .map(|offset| (part, offset))
+        });
+        // A new heap's last end always takes it.
+        let (part, offset) = found.unwrap_or((2 * one.kind + 1, 0));
+        at[i] = (part, offset);
+        placed[part].push((offset, offset + one.size, i));
+        let end = offset + one.size;
+        if let Err(spot) = ends[part].binary_search(&end) {
+            ends[part].insert(spot, end);
+        }
+    }
+    at
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
