@@ -2406,6 +2406,7 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
+    stamp_look();
     result
 }
 
@@ -2993,12 +2994,13 @@ pub(crate) fn title_tls_block() -> usize {
     unsafe { ((array + index * 8) as *const usize).read() }
 }
 
-/// The camera of the frame the calling thread draws, from the title's
-/// viewport record: the one `pass_postfx_chain_q` takes its upscaler's
-/// planes and field of view from, picked as it picks it (by the thread's
-/// flags). For frame generation (`larp_gpu::dlssfg`), which checks it
-/// against the dispatch.
-fn camera() -> Option<larp_hle::dlssfg::Camera> {
+/// The mouse's turn of the camera, by the viewport record each tick filled.
+static LOOK_STAMPS: crate::look_stamps::LookStamps = crate::look_stamps::LookStamps::new();
+
+/// The viewport record the calling thread uses, picked as `pass_postfx_chain_q` picks it (by the thread's flags):
+/// the one a tick fills on a thread that updates, the one a frame is drawn from on a thread that draws. `None` on a
+/// thread without the title's static block, or before [`camera_source`].
+fn viewport_record() -> Option<usize> {
     let (v, base, tls_index) = VIEWPORTS.get()?;
     let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
@@ -3007,24 +3009,42 @@ fn camera() -> Option<larp_hle::dlssfg::Camera> {
         return None;
     }
     // SAFETY: the thread's TLS array and, if the thread has one, the
-    // title's static block in it (the dispatch is recorded by a thread of
-    // the title's); the title's globals in its mapped image, the index
-    // bounded so that the record read is inside it.
-    unsafe {
+    // title's static block in it; the title's globals in its mapped image.
+    let index = unsafe {
         let block = ((array + 8 * *tls_index as usize) as *const usize).read();
         if block == 0 {
             return None;
         }
         let flags = ((block + v.thread_flags) as *const u32).read_unaligned();
-        let index = ((base + v.index[usize::from(flags & v.thread_mask != 0)]) as *const i32).read_volatile();
-        if !(0..16).contains(&index) {
-            return None;
-        }
-        let record = base + v.table + index as usize * v.record;
-        let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
-        let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
-        Some(larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
+        ((base + v.index[usize::from(flags & v.thread_mask != 0)]) as *const i32).read_volatile()
+    };
+    usize::try_from(index).ok().filter(|index| *index < crate::look_stamps::RECORDS)
+}
+
+/// Stamps the record the tick that just ended filled with the mouse's turn of the camera so far, for the frame
+/// drawn from it ([`camera`]). Nothing where the mouse does not turn the camera itself.
+fn stamp_look() {
+    let Some(turned) = larp_hle::mousehook::turned() else { return };
+    if let Some(index) = viewport_record() {
+        LOOK_STAMPS.stamp(index, turned);
     }
+}
+
+/// The camera of the frame the calling thread draws, from the title's
+/// viewport record: the one `pass_postfx_chain_q` takes its upscaler's
+/// planes and field of view from. For frame generation
+/// (`larp_gpu::dlssfg`), which checks it against the dispatch.
+fn camera() -> Option<larp_hle::dlssfg::Camera> {
+    let (v, base, _) = VIEWPORTS.get()?;
+    let index = viewport_record()?;
+    let record = base + v.table + index * v.record;
+    // SAFETY: the title's globals in its mapped image, the index bounded so that the record read is inside it.
+    let (matrix, [near, far, fov_degrees, aspect]) = unsafe {
+        let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
+        (matrix, ((record + v.perspective) as *const [f32; 4]).read_volatile())
+    };
+    let turned = LOOK_STAMPS.of(index);
+    Some(larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect, turned })
 }
 
 /// Gives frame generation the title's camera, if this build's viewport
@@ -3038,6 +3058,7 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     };
     let _ = VIEWPORTS.set((viewports, base, tls_index));
     larp_hle::dlssfg::set_camera_source(camera);
+    larp_hle::reproject::set_look_source(larp_hle::mousehook::look);
     true
 }
 

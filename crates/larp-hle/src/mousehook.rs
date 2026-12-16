@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
+use larp_gpu::reproject::{Look, Turn};
 use larp_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mouse;
@@ -73,6 +74,24 @@ static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// The turn the hook has given the title's camera, for [`look`].
+struct Given {
+    /// Since the start.
+    total: Turn,
+    /// Radians a count of each of the mouse's axes turned the camera by at the last hand-out.
+    per_count: Turn,
+}
+
+static GIVEN: Mutex<Given> = Mutex::new(Given { total: [0.0; 2], per_count: [0.0; 2] });
+
+/// Mouse counts taken for one call of `look_pull`.
+struct Motion {
+    dx: i32,
+    dy: i32,
+    /// The motion the other look camera was given a moment ago, not new motion.
+    is_repeat: bool,
+}
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()) {
@@ -177,19 +196,51 @@ pub fn camera_live() -> bool {
 /// The motion since the last hand-out; repeated for the second camera that
 /// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
 /// for (menus, the map) is dropped, so the view does not jump afterwards.
-fn take_motion(block: usize) -> (i32, i32) {
+fn take_motion(block: usize) -> Motion {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     let (last_block, last_us, last_dx, last_dy) = *latch;
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
-        return (last_dx, last_dy);
+        return Motion { dx: last_dx, dy: last_dy, is_repeat: true };
     }
     let dx = CAM_DX.swap(0, Ordering::AcqRel);
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
     let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
     *latch = (block, now, dx, dy);
-    (dx, dy)
+    Motion { dx, dy, is_repeat: false }
+}
+
+/// Radians of heading a count to the right and of pitch a count down turn the camera by: the signs and scales of
+/// [`look_returned`].
+fn per_count(sens: f32, zoom: [f32; 2], is_inverted: bool) -> Turn {
+    let pitch = if is_inverted { sens * zoom[1] } else { -(sens * zoom[1]) };
+    [f64::from(-(sens * zoom[0])), f64::from(pitch)]
+}
+
+/// Counts a turn given to the title's camera, once for both of its look cameras.
+fn note_given(turn: [f32; 2], per_count: Turn) {
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    given.total = [0, 1].map(|axis| given.total[axis] + f64::from(turn[axis]));
+    given.per_count = per_count;
+}
+
+/// All the turn the hook has given the title's camera; `None` where the hook is not in.
+pub fn turned() -> Option<Turn> {
+    active().then(|| GIVEN.lock().unwrap_or_else(|e| e.into_inner()).total)
+}
+
+/// The mouse's turn of the camera now, for `larp_gpu::reproject`; `None` where the hook is not in.
+pub fn look() -> Option<Look> {
+    if !active() {
+        return None;
+    }
+    let counts = [CAM_DX.load(Ordering::Relaxed), CAM_DY.load(Ordering::Relaxed)];
+    let given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    let waiting = [0, 1].map(|axis| f64::from(counts[axis]) * given.per_count[axis]);
+    let turned = given.total;
+    drop(given);
+    Some(Look { turned, waiting, is_live: mouse::mouse_captured() && camera_live() })
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
@@ -223,7 +274,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
-    let (dx, dy) = take_motion(block as usize);
+    let Motion { dx, dy, is_repeat } = take_motion(block as usize);
     if dx == 0 && dy == 0 {
         return;
     }
@@ -248,6 +299,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let cur_p = pitch_ptr.read_unaligned();
             heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
             pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
+            if !is_repeat {
+                note_given([dh, dp], per_count(sens, [sx, sy], invert_y));
+            }
             // The block's "looked lately" fields, as a stick that moved.
             let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
             (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
@@ -398,7 +452,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
 
-    use super::{BASE, IMAGE_BASE, active, camera_live, hud_query_base, parse_direct_camera};
+    use super::{BASE, IMAGE_BASE, active, camera_live, hud_query_base, parse_direct_camera, per_count};
 
     static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -423,6 +477,17 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    /// Z up, right handed: a count to the right turns clockwise seen from above, a count down lowers the pitch.
+    #[test]
+    fn a_count_right_lowers_the_heading_and_a_count_down_the_pitch() {
+        let [heading, pitch] = per_count(0.002, [0.5, 0.25], false);
+        assert!((heading - -0.001).abs() < 1e-9, "{heading}");
+        assert!((pitch - -0.0005).abs() < 1e-9, "{pitch}");
+        let [heading, pitch] = per_count(0.002, [0.5, 0.25], true);
+        assert!((heading - -0.001).abs() < 1e-9, "inverting the pitch leaves the heading: {heading}");
+        assert!((pitch - 0.0005).abs() < 1e-9, "{pitch}");
     }
 
     #[test]

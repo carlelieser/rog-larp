@@ -34,6 +34,7 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod look_stamps;
 mod mips;
 mod mods;
 #[cfg(windows)]

@@ -503,6 +503,9 @@ pub struct Camera {
     pub far: f32,
     pub fov_degrees: f32,
     pub aspect: f32,
+    /// The mouse's turn of the camera that had been given to the title when this frame's tick ended
+    /// ([`crate::reproject`]); `None` where the mouse does not turn the camera itself.
+    pub turned: Option<crate::reproject::Turn>,
 }
 
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
@@ -1349,12 +1352,20 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read, for a generator that needs them.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    let is_generating = generated_each() != 0 || (crate::slfg::live() && asked() != 0);
+    if !is_generating && !crate::reproject::has_look_source() {
+        return;
+    }
+    let camera = CAMERA_SOURCE.get().and_then(|read| read());
+    if let Some(camera) = &camera {
+        check_turn(camera, d);
+    }
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    if !is_generating {
         return;
     }
     let inputs = if running().is_none_or(Generator::needs_inputs) {
-        let Some(inputs) = copy_inputs(list, d) else { return };
+        let Some(inputs) = copy_inputs(list, d, camera) else { return };
         Some(inputs)
     } else {
         None
@@ -1371,9 +1382,18 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     PENDING_ANY.store(true, Relaxed);
 }
 
-/// Copies the depth and motion vectors of the dispatch `d` on `list`, and reads the camera; `None` where the title's
-/// textures or ours are not there.
-fn copy_inputs(list: &HostList, d: &Dispatched) -> Option<Inputs> {
+/// Gives the frame's camera and the mouse's turn stamped on it to [`crate::reproject::meter`], which compares them.
+fn check_turn(camera: &Camera, d: &Dispatched) {
+    let Some(turned) = camera.turned else { return };
+    let Some(view) = View::of_dispatch(camera, d.planes, d.fov, d.depth_inverted) else { return };
+    let [_, _, forward, _] = view.axes();
+    let seen = crate::reproject::meter::Seen { facing: crate::reproject::facing(forward), turned };
+    crate::reproject::meter::frame(seen, d.reset);
+}
+
+/// Copies the depth and motion vectors of the dispatch `d` on `list`, to go with the frame's `camera`; `None` where
+/// the title's textures or ours are not there.
+fn copy_inputs(list: &HostList, d: &Dispatched, camera: Option<Camera>) -> Option<Inputs> {
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return None;
@@ -1412,7 +1432,7 @@ fn copy_inputs(list: &HostList, d: &Dispatched) -> Option<Inputs> {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        camera,
     })
 }
 
@@ -4193,9 +4213,9 @@ impl ShownMeter {
     }
 }
 
-/// The `share` (0..=1) percentile of `v` in ms, in O(n) (`select_nth_unstable`, no sort);
-/// reorders `v`. 0 for none.
-fn percentile(v: &mut [u32], share: f64) -> f64 {
+/// The `share` (0..=1) percentile of `v` in thousands of its unit (ms of microseconds), in O(n)
+/// (`select_nth_unstable`, no sort); reorders `v`. 0 for none.
+pub(crate) fn percentile(v: &mut [u32], share: f64) -> f64 {
     if v.is_empty() {
         return 0.0;
     }
@@ -5496,6 +5516,7 @@ mod streamline_camera_tests {
             far: FAR,
             fov_degrees: FOV_DEGREES,
             aspect: 16.0 / 9.0,
+            turned: None,
         };
         View::of_dispatch(&camera, [FAR, NEAR], FOV_DEGREES.to_radians(), true).expect("a camera")
     }
