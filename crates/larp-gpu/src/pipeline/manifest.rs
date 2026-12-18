@@ -1002,6 +1002,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("formatviews.rs", include_str!("../formatviews.rs")),
     ("halves.rs", include_str!("../halves.rs")),
     ("indirect.rs", include_str!("../indirect.rs")),
+    ("norays.rs", include_str!("../norays.rs")),
     ("nullviews.rs", include_str!("../nullviews.rs")),
     ("pipeline.rs", include_str!("../pipeline.rs")),
     ("pipeline/blobs.rs", include_str!("blobs.rs")),
