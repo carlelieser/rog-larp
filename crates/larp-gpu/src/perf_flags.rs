@@ -1,6 +1,7 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
-//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding.
+//! Most flags default ON (`<FLAG>=0` or `<FLAG>=off` disables them for A/B
+//! testing without rebuilding); `LARP_OPT_DRAW_BIND` and
+//! `LARP_OPT_RECORD_PRIORITY` are opt-in and default OFF.
 
 use std::sync::OnceLock;
 
@@ -73,6 +74,25 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// Enables draw/descriptor bind fast paths (`LARP_OPT_DRAW_BIND`, default off).
+/// Adapted from `Androtim--MiniVI` (`c021cd18`, GPL-3.0-or-later).
+#[inline]
+pub(crate) fn opt_draw_bind() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_draw_bind_value(std::env::var_os("LARP_OPT_DRAW_BIND").as_deref());
+        tracing::info!(on, "perf: draw/descriptor bind fast paths (LARP_OPT_DRAW_BIND)");
+        on
+    })
+}
+
+/// Parses `LARP_OPT_DRAW_BIND` through the shared switch parser:
+/// `1`/`on`/`true`/`yes` enables; `0`/`off`/`false`/`no`, unset, empty,
+/// or an unrecognized value (with a warning) keeps it off.
+fn opt_draw_bind_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_OPT_DRAW_BIND", value).unwrap_or(false)
+}
+
 /// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above): 1 (`1` or
 /// `on`) raises the title's recording threads to `THREAD_PRIORITY_HIGHEST`
 /// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
@@ -87,7 +107,9 @@ pub(crate) fn opt_record_priority() -> u8 {
     {
         *RECORD_PRIORITY.get_or_init(|| {
             let mode = record_priority_mode(std::env::var_os("LARP_OPT_RECORD_PRIORITY").as_deref());
-            tracing::info!(mode, "perf: title recording threads at HIGHEST priority (LARP_OPT_RECORD_PRIORITY)");
+            if let Some(what) = record_priority_text(mode) {
+                tracing::info!(mode, "perf: {what} (LARP_OPT_RECORD_PRIORITY)");
+            }
             mode
         })
     }
@@ -136,6 +158,18 @@ fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
     }
 }
 
+/// What a [`record_priority_mode`] does, for its line at the first read:
+/// none for 0, which leaves the threads as the title made them, so a run
+/// without the setting says nothing of a priority it never set.
+#[cfg(any(windows, test))]
+fn record_priority_text(mode: u8) -> Option<&'static str> {
+    match mode {
+        1 => Some("title recording threads at HIGHEST priority"),
+        2 => Some("title recording threads priority switched at every frame-rate line (ab)"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
@@ -176,5 +210,41 @@ mod tests {
         ] {
             assert_eq!(record_priority_mode(v.map(std::ffi::OsStr::new)), mode, "{v:?}");
         }
+    }
+
+    #[test]
+    fn record_priority_says_what_each_mode_does() {
+        use super::{record_priority_mode, record_priority_text};
+        let text = |v: &str| record_priority_text(record_priority_mode(Some(OsStr::new(v))));
+        // Off: the threads keep the title's priority, so no line claims one.
+        for v in ["0", "off", ""] {
+            assert_eq!(text(v), None, "{v:?} sets no priority and says none");
+        }
+        assert_eq!(record_priority_text(0), None);
+        let on = text("on").expect("mode 1 says what it sets");
+        assert!(on.contains("HIGHEST"), "mode 1 names the priority: {on:?}");
+        let ab = text("ab").expect("mode 2 says what it does");
+        assert!(ab.contains("every frame-rate line"), "mode 2 says it switches: {ab:?}");
+        assert_ne!(on, ab, "the two modes say different things");
+    }
+
+    #[test]
+    fn opt_draw_bind_flag_defaults_off_and_parses_opt_in() {
+        use super::opt_draw_bind_value;
+
+        assert!(!opt_draw_bind_value(None));
+        for off in ["", " ", "\"\"", "0", " 0 ", "off", "OFF", "false", "no", "\"0\"", "\t0\r\n"] {
+            assert!(!opt_draw_bind_value(Some(OsStr::new(off))), "{off:?} should stay off");
+        }
+        for unknown in ["2", "garbage", "ab"] {
+            assert!(
+                !opt_draw_bind_value(Some(OsStr::new(unknown))),
+                "{unknown:?} should keep default off"
+            );
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "TRUE", "yes", "YES", "\"1\"", "1\r\n"] {
+            assert!(opt_draw_bind_value(Some(OsStr::new(on))), "{on:?} should opt in");
+        }
+        assert!(flag_on(None));
     }
 }

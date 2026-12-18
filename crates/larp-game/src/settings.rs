@@ -41,6 +41,9 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// DLSS Ray Reconstruction in place of DLSS's upscaling
+    /// (`larp_gpu::rr`): 0 off, 1 on.
+    RayReconstruction,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     /// HDR10 output (`larp_gpu::hdr`): 0 off, 1 on.
@@ -73,9 +76,10 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
-    /// The title's first-person view (`larp_hle::firstperson`): 0 off,
-    /// 1 on.
-    FirstPerson,
+    /// Whether first-person view is available on foot.
+    FirstPersonOnFoot,
+    /// Whether first-person view is available in vehicles.
+    FirstPersonVehicle,
     /// The title's vignette (`larp_hle::screenfx`): 0 left out, 1 as the
     /// title draws it.
     Vignette,
@@ -103,6 +107,8 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// A composite scale of object LOD, grass LOD and small-object culling.
+    DrawScale,
 }
 
 impl Target {
@@ -114,13 +120,14 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
-            Target::Sharpening => Some("off"),
+            Target::Sharpening => Some("0.2"),
+            Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HdrOutput => Some("off"),
             Target::HdrPaperWhite => Some("150 nits"),
             Target::HdrPeakNits => Some("the display's own"),
             Target::HudPlacement => Some("centered"),
-            Target::HudScale => Some("100%"),
+            Target::HudScale | Target::DrawScale => Some("100%"),
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("adaptive with LSFG, else off"),
@@ -132,7 +139,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::RayTracing => Some("on"),
             Target::Language => Some("auto"),
-            Target::FirstPerson => Some("off"),
+            Target::FirstPersonOnFoot | Target::FirstPersonVehicle => Some("on"),
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
             Target::WeatherFix => Some("off"),
@@ -143,12 +150,13 @@ impl Target {
     /// of the layer's own options).
     pub const fn in_block(self) -> bool {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => true,
+            Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -163,7 +171,7 @@ impl Target {
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
-            | Target::FirstPerson
+            | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
@@ -268,6 +276,12 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// being offered as selectable choices.
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 const QUALITY_EXTRA: &[Choice] = &[c("custom", 4.0), c("special", 5.0)];
+const DRAW_SCALE: &[Choice] = &[
+    c("20%", 0.20), c("30%", 0.30), c("40%", 0.40), c("50%", 0.50),
+    c("60%", 0.60), c("70%", 0.70), c("80%", 0.80), c("90%", 0.90),
+    c("100%", 1.00), c("110%", 1.10), c("120%", 1.20), c("130%", 1.30),
+    c("140%", 1.40), c("150%", 1.50),
+];
 
 impl Setting {
     /// Text of a value this setting's field can carry in the title's own
@@ -445,7 +459,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own (off), which renders at two thirds of the output size unless the render scale is set.",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
         when: When::Reset,
@@ -455,7 +469,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone, the output size), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, these to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -489,6 +503,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "ray_reconstruction",
+        page: Page::Picture,
+        label: "Ray Reconstruction",
+        about: "Denoises ray-traced lighting with NVIDIA DLSS Ray Reconstruction while upscaling. Needs an RTX card, DLSS as the upscaler, and the Ray Reconstruction runtime (nvngx_dlssd.dll); otherwise the normal upscaler is used.",
+        target: Target::RayReconstruction,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "hud_placement",
@@ -691,6 +715,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "draw_scale",
+        page: Page::Picture,
+        label: "Draw distance scale",
+        about: "Scales object and grass detail distances together. Below 100%, small-object culling becomes more aggressive; above 100%, object and grass detail remain visible farther away. Raw settings explicitly set below take precedence. Default leaves the title's values unchanged.",
+        target: Target::DrawScale,
+        choices: DRAW_SCALE,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "nvapi_cvv",
         page: Page::Picture,
         label: "NVAPI CPU-Visible VRAM (CVV)",
@@ -701,14 +735,24 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_CVV"),
     },
     Setting {
-        key: "first_person",
+        key: "first_person_on_foot",
         page: Page::Picture,
-        label: "First-person view",
-        about: "The view from the character's eyes, on foot and driving. F7 and the title's camera prompt switch it too. Game build 1.0.2.1 only.",
-        target: Target::FirstPerson,
+        label: "Allow first-person on foot",
+        about: "Allow switching to first-person while controlling the character on foot. F7 and the title's camera prompt switch the active view when enabled. Game build 1.0.2.1 only.",
+        target: Target::FirstPersonOnFoot,
         choices: SWITCH,
         when: When::Now,
-        env: Some("LARP_FIRST_PERSON"),
+        env: None,
+    },
+    Setting {
+        key: "first_person_vehicle",
+        page: Page::Picture,
+        label: "Allow first-person in vehicles",
+        about: "Allow switching to first-person while in a vehicle. F7 and the title's camera prompt switch the active view when enabled. Game build 1.0.2.1 only.",
+        target: Target::FirstPersonVehicle,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
     },
     fov("fov_third_on_foot", "FOV: third person, on foot", "Width of the view behind the character on foot, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.", FovView::ThirdOnFoot),
     fov("fov_third_vehicle", "FOV: third person, vehicle", "Width of the view behind a vehicle you are in, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.", FovView::ThirdVehicle),
@@ -758,7 +802,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
-        about: "The title's own render size as a part of the output size; while DLSS or FSR upscales its size is used instead.",
+        about: "The title's own upscaler's render size (upscaler off) as a part of the output size, 1/1 the whole output. Console default renders at 2/3: on Series S the upscaler takes it to the full output, on Series X it upscales only to 2/3 and the rest is stretched, so picking 2/3 is sharper there. While DLSS or FSR upscales its size is used instead.",
         // advancedGraphics.scalingMode: frame_render_ratio_by_mode_q.
         target: field(0x594, Kind::I32),
         choices: &[
@@ -941,7 +985,7 @@ pub const SETTINGS: &[Setting] = &[
 
 #[cfg(test)]
 mod picture_effect_tests {
-    use super::{Kind, SETTINGS, Setting, Target, When};
+    use super::{Kind, Page, SETTINGS, Setting, Target, When};
 
     fn option(key: &str) -> &'static Setting {
         SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no option"))
@@ -962,6 +1006,20 @@ mod picture_effect_tests {
             assert_eq!(target.layer_default(), Some("on"));
             assert!(!target.in_block());
         }
+    }
+
+    #[test]
+    fn ray_reconstruction_is_an_off_by_default_switch_of_the_menu_and_the_file_with_no_variable() {
+        let s = option("ray_reconstruction");
+        assert_eq!(s.target, Target::RayReconstruction);
+        assert_eq!(s.page, Page::Picture);
+        // F10 and settings.ini only, taken while the title runs.
+        assert_eq!(s.env, None);
+        assert_eq!(s.when, When::Now);
+        assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+        // Opt-in: left at default, DLSS upscales as it does without it.
+        assert_eq!(s.target.layer_default(), Some("off"));
+        assert!(!s.target.in_block());
     }
 
     #[test]

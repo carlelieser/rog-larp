@@ -186,6 +186,12 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
 // allocator's own counts; no pass over its heaps).
+// Whether `heaps`' pools keep the heaps that empty, for the layer to give back by its ceiling
+// (`larp_d3d12ma_keep_empty`); off, the allocator's default, they give them back as upstream does.
+extern "C" void larp_d3d12ma_set_keep_empty(Heaps* heaps, int keep) {
+    heaps->allocator->LarpSetKeepEmptyBlocks(keep != 0);
+}
+
 extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     D3D12MA::Budget own = {};
     heaps->allocator->GetBudget(&own, nullptr);
@@ -193,16 +199,64 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     *taken = own.Stats.AllocationBytes;
 }
 
-// The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
-// `larp_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
-extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {
+// The pools' heaps: their count and bytes (a pass over them, for a line said now and then), and how
+// many of them are empty and kept. What `larp_d3d12ma_bytes` counts beyond these bytes is in heaps
+// of one texture.
+extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes, UINT64* spare) {
     *count = 0;
     *bytes = 0;
+    *spare = 0;
     for (D3D12MA::Pool* pool : heaps->pools) {
         D3D12MA::Statistics s = {};
         pool->GetStatistics(&s);
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
+        *spare += pool->GetEmptyBlockCount();
+    }
+}
+
+// The bytes of the pools' empty heaps together: how many there are, which the pools keep as heaps
+// empty and fill (no pass over the heaps), by the heaps' one size.
+extern "C" UINT64 larp_d3d12ma_empty_bytes(Heaps* heaps) {
+    UINT64 empty = 0;
+    for (D3D12MA::Pool* pool : heaps->pools) empty += pool->GetEmptyBlockCount();
+    return empty * heaps->block;
+}
+
+// The pool holding the heap that has been empty the longest, and when it emptied (`GetTickCount64`,
+// ms); null with no empty heap. A pass over the heaps.
+static D3D12MA::Pool* oldest_empty(Heaps* heaps, UINT64* since) {
+    D3D12MA::Pool* oldest = nullptr;
+    *since = UINT64_MAX;
+    for (D3D12MA::Pool* pool : heaps->pools) {
+        UINT64 at = 0;
+        if (pool->GetOldestEmptySince(&at) && at < *since) {
+            oldest = pool;
+            *since = at;
+        }
+    }
+    return oldest;
+}
+
+// How long, in ms, the heap that has been empty the longest has been empty, whichever pool holds
+// it; 0 with none. A pass over the heaps: for a line, not a frame.
+extern "C" UINT64 larp_d3d12ma_oldest_empty_ms(Heaps* heaps) {
+    UINT64 since = 0;
+    return oldest_empty(heaps, &since) ? GetTickCount64() - since : 0;
+}
+
+// Gives empty heaps back to the driver until the pools together hold `max_bytes` of them or fewer,
+// the heap that has been empty the longest first, whichever pool holds it (the ceiling is
+// `crate::cardmem`'s word, by the card's room). A pool gives no heap back when it empties: a heap
+// given back the moment it emptied had a late read of the title's land in its range, so the heaps
+// emptied last are the ones kept. Cheap while the pools hold no more than `max_bytes`.
+extern "C" void larp_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes) {
+    UINT64 empty = larp_d3d12ma_empty_bytes(heaps);
+    while (empty > max_bytes) {
+        UINT64 since = 0;
+        D3D12MA::Pool* oldest = oldest_empty(heaps, &since);
+        if (oldest == nullptr || !oldest->ReleaseOldestEmptyBlock()) break;
+        empty -= heaps->block;
     }
 }
 
@@ -233,6 +287,42 @@ extern "C" HRESULT larp_d3d12ma_attach(D3D12MA::Allocation* piece, ID3D12Resourc
     const HRESULT hr = texture->SetPrivateDataInterface(PIECE, piece);
     piece->Release();
     return hr;
+}
+
+// GetPrivateData gives the caller one reference. Query before publishing the
+// resource, so maintenance never queries a driver under the handles' lock.
+extern "C" D3D12MA::Allocation* larp_d3d12ma_location(ID3D12Resource* texture, UINT64* heap, UINT64* bytes) noexcept {
+    D3D12MA::Allocation* piece = nullptr;
+    UINT size = sizeof(piece);
+    if (FAILED(texture->GetPrivateData(PIECE, &size, &piece)) || !piece) return nullptr;
+    *heap = reinterpret_cast<UINT64>(piece->GetHeap());
+    *bytes = piece->GetSize();
+    return piece;
+}
+
+extern "C" BOOL larp_d3d12ma_leaving(D3D12MA::Allocation* piece) noexcept {
+    return piece && piece->LarpLeaving();
+}
+
+// State per pool: revision, bytes pending return, heaps draining, heap count,
+// occupied bytes. Each pool reports pending and occupied under the same lock.
+extern "C" void larp_d3d12ma_state(Heaps* heaps, UINT64* state) noexcept {
+    for (int i = 0; i < 3; ++i) {
+        UINT64* s = state + 5 * i;
+        heaps->pools[i]->LarpState(s, s + 1, s + 2, s + 3, s + 4);
+    }
+}
+
+// Each row belongs to the requested pool. The caller caches it with the
+// revision and occupancy threshold and retries a raced scan on the next look.
+extern "C" BOOL larp_d3d12ma_sparse(Heaps* heaps, UINT32 pool, UINT64 revision, UINT64 most,
+                                   UINT64* pairs, UINT64 capacity, UINT64* count) noexcept {
+    return (pool == 0 || pool == 2) && most <= 1000 &&
+        heaps->pools[pool]->LarpSparse(revision, most, pairs, capacity, count);
+}
+
+extern "C" BOOL larp_d3d12ma_drain(Heaps* heaps, UINT32 pool, UINT64 heap, UINT64 taken) noexcept {
+    return (pool == 0 || pool == 2) && heaps->pools[pool]->LarpDrain(heap, taken);
 }
 
 // A piece no texture took.

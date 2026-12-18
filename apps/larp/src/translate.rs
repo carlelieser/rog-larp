@@ -190,6 +190,11 @@ pub fn run(
     };
     larp_shader::emit::set_host_nvidia(named("LARP_HOST_NVIDIA"));
     larp_shader::emit::set_host_amd(named("LARP_HOST_AMD"));
+    // `LARP_HOST_INTEL=1`: translate as for an Intel card (under Windows its forms are on,
+    // `larp_shader::emit::intel_forms`, and `LARP_NO_LIVE_QUADS` takes its default there).
+    if named("LARP_HOST_INTEL") {
+        larp_shader::emit::set_host_intel(true);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -199,8 +204,18 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
-    if pipelines {
-        Host::new().map_err(anyhow::Error::msg)?;
+    let asked = larp_gpu::native16_env_override();
+    let checked = if pipelines {
+        let host = Host::new().map_err(anyhow::Error::msg)?;
+        Some(larp_gpu::probe_device_native16(&host.device, None, asked))
+    } else {
+        None
+    };
+    if !larp_gpu::apply_host_native16(checked, asked)
+        && asked == Some(true)
+        && larp_shader::emit::native_f16_asked()
+    {
+        eprintln!("LARP_HOST_NATIVE16=1 ignored: the host device did not pass the check");
     }
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -223,7 +238,7 @@ pub fn run(
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {
-                        if larp_tracy::ON {
+                        if cfg!(feature = "tracy") || larp_tracy::connected() {
                             let n = named.fetch_add(1, Ordering::Relaxed);
                             larp_tracy::thread_name(&format!("larp-translate-{n}"));
                         }

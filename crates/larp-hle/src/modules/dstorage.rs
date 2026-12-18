@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -600,8 +599,7 @@ fn total_ram_gib() -> Option<u64> {
 /// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
 /// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
 /// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
-/// on high-core-count, 16–32 GiB PCs while workers run at
-/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
+/// on high-core-count, 16–32 GiB PCs. Explicit `LARP_DSTORAGE_WORKERS` /
 /// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
@@ -685,6 +683,31 @@ impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn wait_for_work<'a>(
+        &'a self,
+        lanes: MutexGuard<'a, Lanes>,
+        idle: std::time::Duration,
+    ) -> MutexGuard<'a, Lanes> {
+        // Only a worker with large buffers needs a timer. Once trimmed,
+        // it goes back to sleeping until notified.
+        if !has_large_scratch() {
+            return self.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        }
+        let (lanes, timeout) = self.work.wait_timeout(lanes, idle).unwrap_or_else(|e| e.into_inner());
+        if !timeout.timed_out() {
+            return lanes;
+        }
+        // Free memory outside the scheduler lock. The worker retries
+        // start() under the lock even if work arrived while trimming.
+        drop(lanes);
+        visit_scratch(|buf| {
+            if buf.capacity() > IDLE_SCRATCH_CAP {
+                *buf = Vec::new();
+            }
+        });
+        self.lock()
+    }
 }
 
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
@@ -707,19 +730,16 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
+///
+/// It runs at normal priority, a new thread's, not below: below normal, the
+/// title's threads and larp's own busy ones leave a CPU of few cores no time
+/// for it, and the title's scripts skip or mistime what a late read carries
+/// (a line of dialogue, a message on screen).
 fn work(scheduler: &'static Scheduler) {
-    #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
-    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            lanes = scheduler.wait_for_work(lanes, SCRATCH_IDLE);
             continue;
         };
         drop(lanes);
@@ -1522,8 +1542,8 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             Ok(n)
         })
     })?;
-    if let (Some(wanted), Some(kept)) = (wanted, kept) {
-        wanted.put(kept);
+    if let Some(kept) = kept {
+        kept.put();
     }
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1547,20 +1567,156 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+/// Maximum capacity retained per worker TLS scratch slot (4 MiB).
+/// Outliers above this cap are dropped after the request finishes so a single
+/// large read never pins memory permanently on the worker thread.
+const SCRATCH_RETAIN_CAP: usize = 4 << 20;
+
+/// Keep small buffers warm across pauses, but release streaming peaks
+/// after a quiet interval even if the worker never gets another request.
+const IDLE_SCRATCH_CAP: usize = 256 << 10;
+const SCRATCH_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn visit_scratch(mut visit: impl FnMut(&mut Vec<u8>)) {
+    ScratchSlot::Read.with(&mut visit);
+    ScratchSlot::Packed.with(&mut visit);
+    store::with_reader_scratch(visit);
+}
+
+fn has_large_scratch() -> bool {
+    let mut large = false;
+    visit_scratch(|buf| large |= buf.capacity() > IDLE_SCRATCH_CAP);
+    large
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ScratchSlot {
+    Read,
+    Packed,
+}
+
+impl ScratchSlot {
+    fn with<R>(self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        thread_local! {
+            static READ_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+            static PACKED_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        match self {
+            Self::Read => READ_SCRATCH.with_borrow_mut(f),
+            Self::Packed => PACKED_SCRATCH.with_borrow_mut(f),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ScratchBuf {
+    buf: Vec<u8>,
+    len: usize,
+    slot: ScratchSlot,
+}
+
+impl ScratchBuf {
+    fn take(slot: ScratchSlot, len: usize) -> Self {
+        if len == 0 {
+            return Self {
+                buf: Vec::new(),
+                len: 0,
+                slot,
+            };
+        }
+        if len > SCRATCH_RETAIN_CAP {
+            return Self {
+                buf: vec![0; len],
+                len,
+                slot,
+            };
+        }
+        let mut buf = slot.with(std::mem::take);
+        if buf.len() < len {
+            // Avoid amortized doubling past SCRATCH_RETAIN_CAP when growing a warm buffer.
+            buf.reserve_exact(len - buf.len());
+            buf.resize(len, 0);
+        }
+        Self { buf, len, slot }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl std::ops::Deref for ScratchBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.buf[..self.len]
+    }
+}
+
+impl PartialEq for ScratchBuf {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for ScratchBuf {
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        **self == other[..]
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() <= SCRATCH_RETAIN_CAP && !buf.is_empty() {
+            self.slot.with(|cached| {
+                if cached.capacity() < buf.capacity() {
+                    *cached = buf;
+                }
+            });
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SourceBytes {
+    Borrowed(&'static [u8]),
+    Scratch(ScratchBuf),
+}
+
+impl std::ops::Deref for SourceBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Scratch(buf) => buf,
+        }
+    }
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
 fn unpacked_source(
     request: &Request,
     bc: u8,
     file: Option<&store::FileId>,
-) -> Result<Cow<'static, [u8]>, HRESULT> {
+) -> Result<SourceBytes, HRESULT> {
     let source =
         read_source(request).map_err(|hr| fail(request, file, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, file, hr, "zlib"))?;
+        let mut packed = ScratchBuf::take(ScratchSlot::Packed, request.intermediate_size as usize);
+        let n =
+            inflate(&source, packed.as_mut_slice()).map_err(|hr| fail(request, file, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        drop(source);
+        return Ok(SourceBytes::Scratch(packed));
     }
     Ok(source)
 }
@@ -1663,10 +1819,10 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 /// The range is checked against the file's length first: a request past the
 /// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
 /// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
-fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+fn read_file_bytes(request: &Request) -> Result<ScratchBuf, HRESULT> {
     let size = request.source_size as usize;
     if size == 0 {
-        return Ok(Vec::new());
+        return Ok(ScratchBuf::take(ScratchSlot::Read, 0));
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -1678,28 +1834,136 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(END_OF_FILE);
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
+    let mut bytes = ScratchBuf::take(ScratchSlot::Read, size);
+    // Test-only pause after allocation; the probe retains its lifetime guard
+    // in worker TLS until the enclosing execute call has finished.
+    #[cfg(test)]
+    queue_tests::observe_plain_payload(bytes.len());
+    read_into(request, bytes.as_mut_slice())?;
     Ok(bytes)
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Borrowed(bytes));
     }
-    Ok(Cow::Owned(read_file_bytes(request)?))
+    Ok(SourceBytes::Scratch(read_file_bytes(request)?))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read");
     stats::timed(Phase::Read, || read_from(request, out))
+}
+
+/// Win32 `ERROR_NO_SYSTEM_RESOURCES` (1450 / `0x5AA`): transient kernel pool or
+/// MDL exhaustion during a large or concurrent file read.
+const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
+
+/// Smallest chunk `read_whole` splits down to after
+/// [`ERROR_NO_SYSTEM_RESOURCES`]: small enough to satisfy fragmented kernel I/O
+/// mappings while keeping the syscall count bounded on multi-MiB requests.
+const MIN_READ_CHUNK: usize = 64 << 10;
+
+/// Backoff delays between [`ERROR_NO_SYSTEM_RESOURCES`] retries once the read
+/// chunk is already at or below [`MIN_READ_CHUNK`] (260 ms total sleep budget).
+const RESOURCE_RETRY_BACKOFFS: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(10),
+    std::time::Duration::from_millis(50),
+    std::time::Duration::from_millis(200),
+];
+
+/// Hard ceiling on cumulative retry and backoff time spent recovering from
+/// [`ERROR_NO_SYSTEM_RESOURCES`] within one request.
+const RESOURCE_RETRY_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Fills `out` starting at `offset` using `read`.
+///
+/// A failed DirectStorage request stops the title, so transient
+/// `ERROR_NO_SYSTEM_RESOURCES` (1450) errors recover in place from the first
+/// unread byte: reads larger than [`MIN_READ_CHUNK`] halve their chunk limit
+/// first, and reads already at or below [`MIN_READ_CHUNK`] retry with bounded
+/// backoff ([`RESOURCE_RETRY_BACKOFFS`]) capped by [`RESOURCE_RETRY_DEADLINE`].
+/// Any other OS error, premature EOF (`Ok(0)`), or exhausted retry budget fails
+/// closed immediately.
+fn read_whole(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    mut wait: impl FnMut(std::time::Duration),
+    mut now: impl FnMut() -> std::time::Instant,
+) -> Result<(), HRESULT> {
+    let mut done = 0usize;
+    let mut chunk_cap = out.len();
+    let mut backoffs = RESOURCE_RETRY_BACKOFFS.into_iter();
+    let mut retry_spent = std::time::Duration::ZERO;
+    let mut in_retry = false;
+    let mut splits = 0u32;
+    let mut retries = 0u32;
+
+    while done < out.len() {
+        let Some(at) = u64::try_from(done).ok().and_then(|n| offset.checked_add(n)) else {
+            return Err(END_OF_FILE);
+        };
+        let want = (out.len() - done).min(chunk_cap);
+        let attempt_start = in_retry.then(&mut now);
+        match read(&mut out[done..done + want], at) {
+            Ok(0) => return Err(END_OF_FILE),
+            Ok(n) => {
+                if n > want {
+                    return Err(E_FAIL);
+                }
+                done += n;
+                in_retry = false;
+            }
+            Err(error) => {
+                if error.raw_os_error() != Some(ERROR_NO_SYSTEM_RESOURCES) {
+                    return Err(from_win32(&error));
+                }
+                if let Some(start) = attempt_start {
+                    retry_spent =
+                        retry_spent.saturating_add(now().saturating_duration_since(start));
+                }
+                if retry_spent >= RESOURCE_RETRY_DEADLINE {
+                    return Err(from_win32(&error));
+                }
+                in_retry = true;
+                if want > MIN_READ_CHUNK {
+                    chunk_cap = (want / 2).max(MIN_READ_CHUNK);
+                    splits += 1;
+                    continue;
+                }
+                let Some(delay) = backoffs.next() else {
+                    return Err(from_win32(&error));
+                };
+                let remaining_budget = RESOURCE_RETRY_DEADLINE.saturating_sub(retry_spent);
+                let sleep_for = delay.min(remaining_budget);
+                let sleep_start = now();
+                wait(sleep_for);
+                let waited = now().saturating_duration_since(sleep_start).max(sleep_for);
+                retry_spent = retry_spent.saturating_add(waited);
+                retries += 1;
+            }
+        }
+    }
+
+    if splits > 0 || retries > 0 {
+        tracing::debug!(
+            offset,
+            size_bytes = out.len(),
+            chunk_bytes = chunk_cap,
+            splits,
+            retries,
+            "dstorage: recovered file read after ERROR_NO_SYSTEM_RESOURCES"
+        );
+    }
+    Ok(())
 }
 
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -1713,17 +1977,13 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
-    let mut done = 0;
-    let read = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    };
+    let read = read_whole(
+        out,
+        request.offset,
+        |buf, at| file.seek_read(buf, at),
+        std::thread::sleep,
+        std::time::Instant::now,
+    );
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
@@ -1983,6 +2243,355 @@ mod queue_tests {
         assert!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().is_empty());
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    fn test_pattern_byte(at: u64) -> u8 {
+        (at.wrapping_mul(31) ^ (at >> 8)) as u8
+    }
+
+    const NO_SYSTEM_RESOURCES_HR: HRESULT = 0x8007_05AA_u32 as i32;
+
+    #[test]
+    fn transient_no_system_resources_retries_and_resumes_at_unread_offset() {
+        let run = |refused: std::ops::Range<usize>, out: &mut [u8]| {
+            let clock = std::cell::Cell::new(std::time::Instant::now());
+            let mut calls = 0usize;
+            let mut retry_offsets = Vec::new();
+            let mut sleeps = Vec::new();
+            let result = read_whole(
+                out,
+                40,
+                |buf, at| {
+                    let index = calls;
+                    calls += 1;
+                    if refused.contains(&index) {
+                        retry_offsets.push(at);
+                        return Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES));
+                    }
+                    buf[0] = at as u8;
+                    buf[1] = at.wrapping_add(1) as u8;
+                    Ok(2)
+                },
+                |d| {
+                    sleeps.push(d);
+                    clock.set(clock.get() + d);
+                },
+                || clock.get(),
+            );
+            (result, calls, retry_offsets, sleeps)
+        };
+
+        let mut clean = [0u8; 6];
+        assert_eq!(run(0..0, &mut clean), (Ok(()), 3, Vec::new(), Vec::new()));
+        assert_eq!(clean, [40, 41, 42, 43, 44, 45]);
+
+        let mut recovered = [0u8; 6];
+        assert_eq!(
+            run(1..4, &mut recovered),
+            (
+                Ok(()),
+                6,
+                vec![42, 42, 42],
+                RESOURCE_RETRY_BACKOFFS.to_vec(),
+            )
+        );
+        assert_eq!(recovered, [40, 41, 42, 43, 44, 45]);
+
+        let mut empty = [];
+        assert_eq!(run(0..0, &mut empty), (Ok(()), 0, Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn large_no_system_resources_splits_chunk_size_and_preserves_offsets() {
+        // Subcase A: splits 512 KiB -> 256 KiB -> 128 KiB and reads all four chunks without sleeping.
+        let mut out = vec![0u8; 512 << 10];
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut calls = Vec::new();
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut out,
+            0x10_0000,
+            |buf, at| {
+                calls.push((at, buf.len()));
+                if buf.len() > (128 << 10) {
+                    return Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES));
+                }
+                for (i, byte) in buf.iter_mut().enumerate() {
+                    *byte = test_pattern_byte(at + i as u64);
+                }
+                Ok(buf.len())
+            },
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+            || clock.get(),
+        );
+        assert_eq!(result, Ok(()));
+        assert!(sleeps.is_empty());
+        assert_eq!(
+            calls,
+            vec![
+                (0x10_0000, 512 << 10),
+                (0x10_0000, 256 << 10),
+                (0x10_0000, 128 << 10),
+                (0x12_0000, 128 << 10),
+                (0x14_0000, 128 << 10),
+                (0x16_0000, 128 << 10),
+            ]
+        );
+        assert!(
+            out.iter()
+                .enumerate()
+                .all(|(i, &b)| b == test_pattern_byte(0x10_0000 + i as u64))
+        );
+
+        // Subcase B: short read + unaligned remainder + split down to MIN_READ_CHUNK + transient floor retry.
+        let total = 204_837usize;
+        let base_offset = 777u64;
+        let mut out = vec![0u8; total];
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut calls = Vec::new();
+        let mut sleeps = Vec::new();
+        let mut step = 0usize;
+        let result = read_whole(
+            &mut out,
+            base_offset,
+            |buf, at| {
+                let idx = step;
+                step += 1;
+                calls.push((at, buf.len()));
+                match idx {
+                    0 => {
+                        let partial = 30_000;
+                        for (i, byte) in buf[..partial].iter_mut().enumerate() {
+                            *byte = test_pattern_byte(at + i as u64);
+                        }
+                        Ok(partial)
+                    }
+                    1..=3 => Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES)),
+                    _ => {
+                        for (i, byte) in buf.iter_mut().enumerate() {
+                            *byte = test_pattern_byte(at + i as u64);
+                        }
+                        Ok(buf.len())
+                    }
+                }
+            },
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+            || clock.get(),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(sleeps, vec![std::time::Duration::from_millis(10)]);
+        assert_eq!(
+            calls,
+            vec![
+                (777, 204_837),
+                (30_777, 174_837),
+                (30_777, 87_418),
+                (30_777, MIN_READ_CHUNK),
+                (30_777, MIN_READ_CHUNK),
+                (96_313, MIN_READ_CHUNK),
+                (161_849, 43_765),
+            ]
+        );
+        assert!(
+            out.iter()
+                .enumerate()
+                .all(|(i, &b)| b == test_pattern_byte(base_offset + i as u64))
+        );
+    }
+
+    #[test]
+    fn persistent_no_system_resources_fails_closed_on_attempt_and_deadline_bounds() {
+        // Subcase A: small read exhausts retry backoffs and fails closed.
+        let mut small = [0u8; 16];
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut small,
+            0,
+            |_, _| {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES))
+            },
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+            || clock.get(),
+        );
+        assert_eq!(result, Err(NO_SYSTEM_RESOURCES_HR));
+        assert_eq!(calls, 4);
+        assert_eq!(sleeps, RESOURCE_RETRY_BACKOFFS);
+
+        // Subcase B: large read splits down to MIN_READ_CHUNK, then exhausts retry backoffs.
+        let mut large = vec![0u8; 256 << 10];
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut lengths = Vec::new();
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut large,
+            0,
+            |buf, _| {
+                lengths.push(buf.len());
+                Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES))
+            },
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+            || clock.get(),
+        );
+        assert_eq!(result, Err(NO_SYSTEM_RESOURCES_HR));
+        assert_eq!(
+            lengths,
+            vec![
+                256 << 10,
+                128 << 10,
+                MIN_READ_CHUNK,
+                MIN_READ_CHUNK,
+                MIN_READ_CHUNK,
+                MIN_READ_CHUNK,
+            ]
+        );
+        assert_eq!(sleeps, RESOURCE_RETRY_BACKOFFS);
+
+        // Subcase C: slow failing reads hit RESOURCE_RETRY_DEADLINE before exhausting backoffs.
+        let mut slow = vec![0u8; 256 << 10];
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut slow,
+            0,
+            |_, _| {
+                calls += 1;
+                clock.set(clock.get() + std::time::Duration::from_millis(200));
+                Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES))
+            },
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+            || clock.get(),
+        );
+        assert_eq!(result, Err(NO_SYSTEM_RESOURCES_HR));
+        assert_eq!(calls, 4);
+        assert_eq!(sleeps, vec![std::time::Duration::from_millis(10)]);
+    }
+
+    #[test]
+    fn non_1450_io_error_and_eof_fail_immediately_without_retry_or_split() {
+        // ERROR_ACCESS_DENIED (5) after a 2-byte partial read fails immediately.
+        let mut out = vec![0u8; 256 << 10];
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut out,
+            10,
+            |buf, at| {
+                calls += 1;
+                if calls == 1 {
+                    buf[..2].copy_from_slice(&[at as u8, (at + 1) as u8]);
+                    return Ok(2);
+                }
+                Err(std::io::Error::from_raw_os_error(5))
+            },
+            |d| sleeps.push(d),
+            || clock.get(),
+        );
+        assert_eq!(result, Err(0x8007_0005_u32 as i32));
+        assert_eq!(calls, 2);
+        assert!(sleeps.is_empty());
+        assert_eq!(&out[..2], &[10, 11]);
+
+        // Initial 1450 splits, then ERROR_CRC (23) fails immediately without sleeping.
+        let mut out = vec![0u8; 256 << 10];
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut out,
+            0,
+            |_, _| {
+                calls += 1;
+                let code = if calls == 1 { ERROR_NO_SYSTEM_RESOURCES } else { 23 };
+                Err(std::io::Error::from_raw_os_error(code))
+            },
+            |d| sleeps.push(d),
+            || clock.get(),
+        );
+        assert_eq!(result, Err(0x8007_0017_u32 as i32));
+        assert_eq!(calls, 2);
+        assert!(sleeps.is_empty());
+
+        // Error without a raw OS code maps to E_INVALIDARG immediately.
+        let mut small = [0u8; 4];
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut small,
+            0,
+            |_, _| {
+                calls += 1;
+                Err(std::io::Error::other("synthetic"))
+            },
+            |d| sleeps.push(d),
+            || clock.get(),
+        );
+        assert_eq!(result, Err(E_INVALIDARG));
+        assert_eq!(calls, 1);
+        assert!(sleeps.is_empty());
+
+        // Premature EOF (Ok(0)) fails immediately.
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut small,
+            0,
+            |_, _| {
+                calls += 1;
+                Ok(0)
+            },
+            |d| sleeps.push(d),
+            || clock.get(),
+        );
+        assert_eq!(result, Err(END_OF_FILE));
+        assert_eq!(calls, 1);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn offset_overflow_and_oversized_read_count_fail_closed() {
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut out = [0u8; 8];
+        let mut calls = 0usize;
+        let result = read_whole(
+            &mut out,
+            u64::MAX - 3,
+            |_, _| {
+                calls += 1;
+                Ok(4)
+            },
+            |_| {},
+            || clock.get(),
+        );
+        assert_eq!(result, Err(END_OF_FILE));
+        assert_eq!(calls, 1);
+
+        let result = read_whole(
+            &mut out,
+            0,
+            |buf, _| Ok(buf.len() + 1),
+            |_| {},
+            || clock.get(),
+        );
+        assert_eq!(result, Err(E_FAIL));
     }
 
     fn queue_for_test() -> *mut Instance<Queue> {
@@ -2783,6 +3392,382 @@ mod queue_tests {
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }
+
+    // --- #6477: scheduler-level staging-budget coverage. ---
+    // The probe pauses a plain read after `read_file_bytes` has cached the
+    // file length and allocated its bounce buffer, so a test can inspect
+    // the scheduler (and, for the truncation case, cut the file) while the
+    // payload is genuinely live.
+    use std::cell::Cell;
+    use std::sync::{Arc, mpsc};
+
+    struct PayloadProbe {
+        live: Arc<AtomicUsize>,
+        hold: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
+
+    thread_local! {
+        static PAYLOAD_PROBE: Cell<Option<PayloadProbe>> = const { Cell::new(None) };
+        // Keep the accounting guard alive until execute has finished using
+        // the returned bounce-buffer Vec, not merely until read_file_bytes returns.
+        static LIVE_PAYLOAD: Cell<Option<LivePayload>> = const { Cell::new(None) };
+    }
+
+    struct LivePayload {
+        live: Arc<AtomicUsize>,
+        len: usize,
+    }
+
+    impl Drop for LivePayload {
+        fn drop(&mut self) {
+            self.live.fetch_sub(self.len, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn observe_plain_payload(len: usize) {
+        let Some(probe) = PAYLOAD_PROBE.take() else { return; };
+        let payload = LivePayload { live: Arc::clone(&probe.live), len };
+        payload.live.fetch_add(len, Ordering::Relaxed);
+        if let Some((allocated, resume)) = probe.hold {
+            // Dropping the controller on a failed assertion also releases
+            // the worker: `resume.recv()` then errs instead of blocking.
+            let _ = allocated.send(());
+            let _ = resume.recv();
+        }
+        LIVE_PAYLOAD.set(Some(payload));
+    }
+
+    fn run_with_probe(job: Job, probe: PayloadProbe) -> (Job, Result<(), HRESULT>) {
+        LIVE_PAYLOAD.set(None);
+        PAYLOAD_PROBE.set(Some(probe));
+        let result = execute(&job.request, job.into.as_ref()).map(drop);
+        PAYLOAD_PROBE.set(None);
+        LIVE_PAYLOAD.set(None);
+        (job, result)
+    }
+
+    fn patterned_file(sizes: &[usize], patterns: &[u8]) -> (*mut Instance<File>, std::path::PathBuf) {
+        static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("larp-dstorage-6477-{}-{id}", std::process::id()));
+        let mut content = Vec::new();
+        for (&size, &pattern) in sizes.iter().zip(patterns) {
+            content.extend(std::iter::repeat_n(pattern, size));
+        }
+        std::fs::write(&path, &content).unwrap();
+        let handle = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        // `Some(true)`: this drive is taken to seek, so reads go through the
+        // one handle (no reopened readers) -- the truncation test relies on it.
+        let state = File::new(handle, Some(true), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        (file.cast::<Instance<File>>(), path)
+    }
+
+    fn staging_request(source: *const c_void, offset: u64, destination: &mut [u8], options: u64) -> Request {
+        let size = u32::try_from(destination.len()).unwrap();
+        Request {
+            options,
+            destination: destination.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: size,
+            source,
+            offset,
+            source_size: size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    fn submit_staging_read(lanes: &mut Lanes, id: u64, array: Array, index: u32, request: Request) {
+        lanes.lanes.insert(id, Lane::new(0, 8));
+        let lane = lanes.lanes.get_mut(&id).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(request), Some(Destination::Title)));
+        lane.unsubmitted.push(test_status(array, index));
+        lanes.submit(id);
+    }
+
+    fn check_file_batch(sizes: &[usize], scenario: &str) {
+        let patterns = [0x13u8, 0xa9, 0x53];
+        let (file, path) = patterned_file(sizes, &patterns);
+        let source = file.cast_const().cast::<c_void>();
+        let mut destinations: Vec<Vec<u8>> = sizes.iter().map(|&size| vec![0xcc; size]).collect();
+        let array = status_array_for_test(sizes.len() as u32);
+        let mut lanes = test_lanes(8 << 20);
+        let mut offset = 0u64;
+        for (index, bytes) in destinations.iter_mut().enumerate() {
+            let request = staging_request(source, offset, bytes, 0);
+            offset += u64::from(request.source_size);
+            submit_staging_read(&mut lanes, index as u64 + 1, array, index as u32, request);
+        }
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in sizes {
+                let Some(job) = lanes.start() else { break };
+                let (allocated, observed) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+                let worker = scope.spawn(move || run_with_probe(job, probe));
+                observed
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("{scenario}: the worker allocated its file bounce buffer: {e}"));
+                workers.push((release, worker));
+            }
+            let running: usize = lanes.lanes.values().map(|lane| lane.running.len()).sum();
+            let waiting: usize = lanes.lanes.values().map(|lane| lane.reads.len()).sum();
+            assert_eq!(
+                (running, waiting, lanes.staged, live.load(Ordering::Relaxed)),
+                (1, sizes.len() - 1, sizes[0] as u64, sizes[0]),
+                "{scenario}: one plain read holds its live bounce buffer and staging reservation while later reads wait"
+            );
+            for index in 0..sizes.len() as u32 {
+                assert_eq!(status_result(array, index), E_PENDING, "{scenario}: status {index} still pending");
+            }
+            let (release, worker) = workers.pop().expect("the first worker");
+            release.send(()).expect("resume the first worker");
+            let (job, result) = worker.join().expect("the first worker panicked");
+            (job, result)
+        });
+        assert_eq!(result, Ok(()), "{scenario}: the first plain read succeeds");
+        assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: live payload released");
+        assert_eq!(lanes.staged, sizes[0] as u64, "{scenario}: reservation held until finish");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: reservation returned by finish");
+
+        for index in 1..sizes.len() {
+            let job = lanes
+                .start()
+                .unwrap_or_else(|| panic!("{scenario}: read {index} starts once staging is returned"));
+            assert_eq!(job.staging, sizes[index] as u64, "{scenario}: read {index} staging charge");
+            let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+            assert_eq!(result, Ok(()), "{scenario}: read {index} succeeds");
+            assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: read {index} payload released");
+            lanes.finish(&job, result);
+            drop(job);
+            assert_eq!(lanes.staged, 0, "{scenario}: read {index} reservation returned");
+        }
+        for (index, bytes) in destinations.iter().enumerate() {
+            assert_eq!(status_result(array, index as u32), S_OK, "{scenario}: status {index}");
+            assert!(bytes.iter().all(|&b| b == patterns[index]), "{scenario}: destination {index} pattern");
+        }
+        release(array);
+        release::<File>(file);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn plain_file_bounce_buffer_holds_staging_while_later_reads_wait() {
+        check_file_batch(&[6 << 20, 6 << 20, 6 << 20], "plain-file-bounce-buffer");
+    }
+
+    #[test]
+    fn idle_worker_releases_large_scratch_and_keeps_small_buffers() {
+        let scheduler = Scheduler {
+            lanes: Mutex::new(test_lanes(32 << 20)),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+            workers_started: AtomicUsize::new(1),
+        };
+        let large = 1 << 20;
+        drop(ScratchBuf::take(ScratchSlot::Read, large));
+        drop(ScratchBuf::take(ScratchSlot::Packed, large));
+        store::with_reader_scratch(|buf| *buf = vec![0; large]);
+        assert!(has_large_scratch());
+        drop(scheduler.wait_for_work(scheduler.lock(), std::time::Duration::ZERO));
+        assert!(!has_large_scratch());
+        visit_scratch(|buf| assert_eq!(buf.capacity(), 0));
+
+        let small = ScratchBuf::take(ScratchSlot::Read, 4096);
+        let ptr = small.as_ptr();
+        drop(small);
+        assert!(!has_large_scratch());
+        drop(ScratchBuf::take(ScratchSlot::Packed, large));
+        assert!(has_large_scratch());
+        drop(scheduler.wait_for_work(scheduler.lock(), std::time::Duration::ZERO));
+        assert_eq!(ScratchBuf::take(ScratchSlot::Read, 4096).as_ptr(), ptr);
+        assert!(!has_large_scratch());
+    }
+
+    #[test]
+    fn tls_scratch_reuses_bounded_allocation_and_hides_stale_tail() {
+        let mut first = ScratchBuf::take(ScratchSlot::Read, 4096);
+        let first_ptr = first.as_ptr();
+        first.as_mut_slice().fill(0x5A);
+        drop(first);
+
+        let mut second = ScratchBuf::take(ScratchSlot::Read, 1024);
+        assert_eq!(second.as_ptr(), first_ptr, "steady read should reuse TLS buffer");
+        assert_eq!(second.len(), 1024);
+        second.truncate(128);
+        assert_eq!(second.len(), 128);
+        drop(second);
+
+        // Concurrent distinct slots must never collide on RefCell borrow.
+        let mut read_slot = ScratchBuf::take(ScratchSlot::Read, 256);
+        let mut packed_slot = ScratchBuf::take(ScratchSlot::Packed, 512);
+        read_slot.as_mut_slice().fill(1);
+        packed_slot.as_mut_slice().fill(2);
+        assert_eq!(read_slot.len(), 256);
+        assert_eq!(packed_slot.len(), 512);
+        drop(read_slot);
+        drop(packed_slot);
+
+        // Oversized outliers above SCRATCH_RETAIN_CAP must drop instead of pinning TLS memory.
+        let outlier = ScratchBuf::take(ScratchSlot::Read, SCRATCH_RETAIN_CAP + 4096);
+        assert!(outlier.buf.capacity() > SCRATCH_RETAIN_CAP);
+        drop(outlier);
+
+        let reused = ScratchBuf::take(ScratchSlot::Read, 256);
+        assert_eq!(
+            reused.as_ptr(),
+            first_ptr,
+            "retained bounded buffer must remain after outlier drop"
+        );
+        assert!(reused.buf.capacity() <= SCRATCH_RETAIN_CAP);
+    }
+
+    #[test]
+    fn one_oversized_plain_file_read_is_admitted_from_idle_and_blocks_later_reads() {
+        check_file_batch(&[9 << 20, 6 << 20], "oversized-plain-file");
+    }
+
+    #[test]
+    fn a_plain_read_truncated_after_its_bounce_buffer_is_allocated_releases_payload_and_staging() {
+        let scenario = "truncated-after-bounce-allocation";
+        let (file, path) = patterned_file(&[6 << 20, 6 << 20], &[0x13, 0xa9]);
+        let source = file.cast_const().cast::<c_void>();
+        let mut destinations = vec![vec![0xcc; 6 << 20], vec![0xcc; 6 << 20]];
+        let array = status_array_for_test(2);
+        let mut lanes = test_lanes(8 << 20);
+        // Read 0 takes the second half; read 1 takes the first half, which
+        // survives the truncation below and so can still succeed afterwards.
+        let first = staging_request(source, 6 << 20, &mut destinations[0], 0);
+        let second = staging_request(source, 0, &mut destinations[1], 0);
+        submit_staging_read(&mut lanes, 1, array, 0, first);
+        submit_staging_read(&mut lanes, 2, array, 1, second);
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = std::thread::scope(|scope| {
+            let job = lanes.start().expect("{scenario}: the first read starts");
+            let (allocated, observed) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+            let worker = scope.spawn(move || run_with_probe(job, probe));
+            observed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{scenario}: the worker allocated its bounce buffer: {e}"));
+            // Length already cached (that is what let the 6 MiB range past
+            // the coming truncation pass the up-front check) and bounce
+            // buffer already allocated (the payload is live).
+            // SAFETY: the file created above, still held by this test.
+            let state = &unsafe { &*file }.state;
+            assert_eq!(state.len.get(), Some(&(12u64 << 20)), "{scenario}: length cached");
+            assert_eq!(
+                (lanes.lanes.values().map(|l| l.running.len()).sum::<usize>(),
+                 lanes.lanes.values().map(|l| l.reads.len()).sum::<usize>(),
+                 lanes.staged,
+                 live.load(Ordering::Relaxed)),
+                (1, 1, 6u64 << 20, 6 << 20),
+                "{scenario}: running, waiting, staged, live payload"
+            );
+            state.file.set_len(6u64 << 20).expect("truncate the second half away");
+            release.send(()).expect("resume the worker");
+            worker.join().expect("the worker panicked")
+        });
+        assert_eq!(result, Err(END_OF_FILE), "{scenario}: the truncated read fails with END_OF_FILE");
+        assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: live payload released on the error path");
+        assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: reservation held until finish");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: staged reservation released");
+        assert_eq!(status_result(array, 0), END_OF_FILE, "{scenario}: status reports END_OF_FILE");
+        assert!(destinations[0].iter().all(|&b| b == 0xcc), "{scenario}: destination unchanged");
+
+        let job = lanes.start().expect("{scenario}: the surviving read starts after the release");
+        let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+        assert_eq!(result, Ok(()), "{scenario}: the surviving read succeeds");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: no staging held at the end");
+        assert_eq!(status_result(array, 1), S_OK, "{scenario}: surviving status");
+        assert!(destinations[1].iter().all(|&b| b == 0x13), "{scenario}: surviving destination pattern");
+        release(array);
+        release::<File>(file);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_memory_source_read_is_not_charged_against_file_staging() {
+        let scenario = "memory-source-uncharged";
+        let (file, path) = patterned_file(&[6 << 20, 6 << 20], &[0x13, 0xa9]);
+        let source = file.cast_const().cast::<c_void>();
+        let mut destinations = vec![vec![0xcc; 6 << 20], vec![0xcc; 6 << 20]];
+        let memory_source = vec![0x5au8; 6 << 20];
+        let mut memory_destination = vec![0u8; 6 << 20];
+        let array = status_array_for_test(3);
+        let mut lanes = test_lanes(8 << 20);
+        let first = staging_request(source, 0, &mut destinations[0], 0);
+        let second = staging_request(source, 6 << 20, &mut destinations[1], 0);
+        let memory = staging_request(memory_source.as_ptr().cast(), 0, &mut memory_destination, MEMORY_SOURCE);
+        submit_staging_read(&mut lanes, 1, array, 0, first);
+        submit_staging_read(&mut lanes, 2, array, 1, second);
+        submit_staging_read(&mut lanes, 3, array, 2, memory);
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = std::thread::scope(|scope| {
+            let job = lanes.start().expect("{scenario}: the first file read starts");
+            let (allocated, observed) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+            let worker = scope.spawn(move || run_with_probe(job, probe));
+            observed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{scenario}: the worker allocated its bounce buffer: {e}"));
+            assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: file read holds staging");
+
+            // The waiting second file read (6 MiB into a 2 MiB remainder)
+            // cannot start, but the memory read is charged nothing for file
+            // staging, so it starts ahead of it.
+            let memory_job = lanes.start().expect("{scenario}: the memory read starts while the file read waits");
+            assert_eq!(memory_job.lane, 3, "{scenario}: the memory lane bypasses the waiting file lane");
+            assert_eq!(memory_job.staging, 0, "{scenario}: memory source charged no staging");
+            assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: starting it charges nothing");
+            let memory_result = execute(&memory_job.request, memory_job.into.as_ref()).map(drop);
+            assert_eq!(memory_result, Ok(()), "{scenario}: the memory copy succeeds");
+            lanes.finish(&memory_job, memory_result);
+            drop(memory_job);
+            assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: the file reservation is untouched");
+            assert_eq!(status_result(array, 2), S_OK, "{scenario}: memory status");
+            assert_eq!(status_result(array, 0), E_PENDING, "{scenario}: first file status pending");
+            assert_eq!(status_result(array, 1), E_PENDING, "{scenario}: second file status pending");
+            assert!(memory_destination.iter().all(|&b| b == 0x5a), "{scenario}: memory destination copied");
+
+            release.send(()).expect("resume the file worker");
+            worker.join().expect("the file worker panicked")
+        });
+        assert_eq!(result, Ok(()), "{scenario}: the first file read succeeds");
+        assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: file payload released");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: staging returned");
+        assert_eq!(status_result(array, 0), S_OK, "{scenario}: first file status");
+        assert!(destinations[0].iter().all(|&b| b == 0x13), "{scenario}: first file destination");
+
+        let job = lanes.start().expect("{scenario}: the second file read starts afterwards");
+        let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+        assert_eq!(result, Ok(()), "{scenario}: the second file read succeeds");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: no staging held at the end");
+        assert_eq!(status_result(array, 1), S_OK, "{scenario}: second file status");
+        assert!(destinations[1].iter().all(|&b| b == 0xa9), "{scenario}: second file destination");
+        release(array);
+        release::<File>(file);
+        std::fs::remove_file(&path).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -3087,7 +4072,9 @@ mod failure_tests {
         }));
         lanes.submit(1);
         let job = lanes.start().expect("the submitted read");
-        let result = execute(&job.request, Some(&Destination::Title));
+        // Under a subscriber like the tests that read the line: `tracing` can
+        // otherwise cache the line as disabled while one of them sets its own.
+        let result = run(&Lines::default(), &job.request);
         assert!(matches!(result, Err(hr) if hr == INVALID_DATA));
         lanes.finish(&job, result.map(drop));
         assert_eq!(status_result(array, 0), INVALID_DATA);

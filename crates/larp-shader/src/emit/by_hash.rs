@@ -92,6 +92,12 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Whether `code` matches any entry in [`CODE`] (on either wave width).
+pub fn has_code_rule(code: Option<CodeKey>) -> bool {
+    let Some((len, fnv)) = code else { return false };
+    CODE.iter().any(|r| r.len == len as usize && r.fnv == fnv)
+}
+
 /// What is overridden for one program. The default overrides nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rules {
@@ -193,6 +199,34 @@ pub(super) fn current_hash() -> u64 {
     HASH.get()
 }
 
+/// Multi-wave descriptor joins and their cache tag must apply to the same programs.
+/// Adapted from cuddlyblanket/larp-frontier (61211a18, 9140499a), GPL-3.0-or-later.
+pub(super) fn wide_joins_any_group(hash: u64) -> bool {
+    const PROGRAMS: [u64; 3] = [
+        0x5451_38fd_b1d9_4e1b,
+        0x8cb2_7ccf_2d50_c606,
+        0xc309_eb1b_2234_e63c,
+    ];
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    PROGRAMS.contains(&hash)
+        && *ON.get_or_init(|| larp_core::switch::exact_on("LARP_WIDE_JOINS_ANY_GROUP", "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: treat the program being emitted as having [`Rule::NoLdsFence`].
+    pub(super) static TEST_NO_LDS_FENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the program currently being emitted on this thread has [`Rule::NoLdsFence`].
+pub(super) fn current_no_lds_fence() -> bool {
+    #[cfg(test)]
+    if TEST_NO_LDS_FENCE.get() {
+        return true;
+    }
+    rule_of(current_hash()) == Some(Rule::NoLdsFence)
+}
+
 /// What is done differently for a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rule {
@@ -206,8 +240,9 @@ pub(super) enum Rule {
     /// A console wave64 compute program on a host of 32-lane waves: before any other form
     /// for such a host, the program as the console runs it with every thread carrying two
     /// console lanes (`lane_pairs` in the parent module). A host wave then is a whole console
-    /// wave and gives the wave-wide values itself: no group barrier, no group memory but the
-    /// dword the host waves count themselves with. The entry's comment names the wave-wide
+    /// wave and gives the wave-wide values itself: no group barrier between host waves, and
+    /// no group memory but the dword the host waves count themselves with, or in a group of
+    /// one console wave the program's own. The entry's comment names the wave-wide
     /// values and why each half-wave's own would be wrong.
     LanePairs,
     /// A console wave64 compute program whose thread group is one console wave, on a host of
@@ -247,6 +282,9 @@ pub(super) enum Rule {
     /// and the reservation's base through group memory, and loses one host wave's slots on a
     /// host: the entry's comment says what was seen.
     LocalWaves,
+    /// A compute program whose unsplit wave must not emit [`super::lower::lds_wave_fence_on`]
+    /// shared-memory fences before its LDS accesses: an emergency per-hash kill-switch.
+    NoLdsFence,
 }
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
@@ -535,10 +573,11 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 }
 
 /// The rules by hash and optional subsystem sources that apply to `container`,
-/// as one digest (tags 1–7 for rules/tables, and tags 11–17 for scoped
+/// as one digest (tags 1–7 for rules/tables, 40 for wide descriptor joins, and tags 11–17 for scoped
 /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
-/// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32,
+/// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32 and
+/// for a one-wave wave64 CS with a loop or multiple returning LDS counter atomics there,
 /// `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
 /// and `counted.rs` for backward branches); [`NO_RULES`] when none applies.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
@@ -546,10 +585,17 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         return NO_RULES;
     };
     let h = hash(&c);
-    let program = super::translated_program(&c).ok();
-    let r = rules(&c);
-    let may_retry_wave32 = super::lower::host_runs_wave64() && !super::host_uses_wave32();
-    host_rules_digest(h, program.as_ref(), r, may_retry_wave32)
+    let (code, facts) = program_code_and_facts(&c);
+    rules_for_with_code(&c, h, code, facts)
+}
+
+/// Extracts `(code_key, ProgramFacts)` of the native program in `c`, matching [`rules_for`].
+pub(crate) fn program_code_and_facts(c: &Container) -> (Option<CodeKey>, ProgramFacts) {
+    let program = super::translated_program(c).ok();
+    let code = program
+        .as_ref()
+        .and_then(|p| Some((u32::try_from(p.code.len()).ok()?, code_key(&p.code))));
+    (code, ProgramFacts::of(program.as_ref()))
 }
 
 /// [`rules_digest`] on this host. `may_retry_wave32`: the host's widest waves are 64 lanes
@@ -558,6 +604,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
 /// that retry runs through (the 32-lane CODE rules, `own_bits.rs`, `bitcode/pairs.rs`) are
 /// then in the digest as well, or an edit to them alone would serve the retried programs a
 /// translation made before it. The digest is the host's own wherever the two agree.
+#[cfg(test)]
 fn host_rules_digest(
     h: u64,
     program: Option<&crate::native::NativeProgram>,
@@ -612,11 +659,23 @@ pub struct ProgramFacts {
     bvh: bool,
     perm: bool,
     backward_branch: bool,
+    /// A compute group of one console wave ([`super::one_console_wave`]).
+    one_wave: bool,
+    /// At least two returning `ds_add_rtn_u32` / `ds_sub_rtn_u32` counter atomics.
+    multi_returning_lds_atomics: bool,
 }
 
 impl ProgramFacts {
     /// Of no program: every scoped source that could apply does (`CodeFeatures::ALL`).
-    const UNKNOWN: Self = Self { own_bits: false, pairs_target: true, bvh: true, perm: true, backward_branch: true };
+    const UNKNOWN: Self = Self {
+        own_bits: false,
+        pairs_target: true,
+        bvh: true,
+        perm: true,
+        backward_branch: true,
+        one_wave: false,
+        multi_returning_lds_atomics: true,
+    };
 
     /// Keep wave32 eligibility even on a wave64 host that may retry.
     pub fn of(program: Option<&crate::native::NativeProgram>) -> Self {
@@ -628,32 +687,38 @@ impl ProgramFacts {
             bvh: features.bvh,
             perm: features.perm_or_indexed_vgpr,
             backward_branch: features.backward_branch,
+            one_wave: super::one_console_wave(p),
+            multi_returning_lds_atomics: features.multi_returning_lds_atomics,
         }
     }
 
-    /// As 5 bits, for a cache entry.
+    /// As 7 bits, for a cache entry.
     pub fn bits(self) -> u8 {
         u8::from(self.own_bits)
             | u8::from(self.pairs_target) << 1
             | u8::from(self.bvh) << 2
             | u8::from(self.perm) << 3
             | u8::from(self.backward_branch) << 4
+            | u8::from(self.one_wave) << 5
+            | u8::from(self.multi_returning_lds_atomics) << 6
     }
 
     /// Of [`Self::bits`]; `None` for bits it never sets.
     pub fn from_bits(bits: u8) -> Option<Self> {
-        (bits < 1 << 5).then_some(Self {
+        (bits < 1 << 7).then_some(Self {
             own_bits: bits & 1 != 0,
             pairs_target: bits & 1 << 1 != 0,
             bvh: bits & 1 << 2 != 0,
             perm: bits & 1 << 3 != 0,
             backward_branch: bits & 1 << 4 != 0,
+            one_wave: bits & 1 << 5 != 0,
+            multi_returning_lds_atomics: bits & 1 << 6 != 0,
         })
     }
 }
 
-/// The digest of the rules of tags 2–7 alone (the tables, [`WHOLE`], the lowering lists and
-/// the [`super::sites`] entry): what the program's hash picks, known without its code. The
+/// The digest of the rules of tags 2–7 and 40 (the tables, [`WHOLE`], the lowering lists,
+/// [`super::sites`] and wide joins): what the program's hash picks, known without its code. The
 /// shader cache keys on it; [`rules_for_with_code`] gives the full digest.
 pub(crate) fn static_rules_for(c: &Container, h: u64) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
@@ -696,7 +761,7 @@ fn rules_digest(
     )
 }
 
-/// Tags 2–7 into `f`, each tag also to `log`: whether any applies, and whether the
+/// Tags 2–7 and 40 into `f`, each tag also to `log`: whether any applies, and whether the
 /// [`super::sites`] entry does.
 fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (bool, bool) {
     let mut any = false;
@@ -727,6 +792,7 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
             Rule::ConsoleBranches => 2,
             Rule::WaveWideMade => 3,
             Rule::LocalWaves => 4,
+            Rule::NoLdsFence => 5,
         });
         any = true;
     }
@@ -773,6 +839,10 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
     }
     if stripped_gone_of(h) {
         tag(f, 6);
+        any = true;
+    }
+    if wide_joins_any_group(h) {
+        tag(f, 40);
         any = true;
     }
     // (tag 7)
@@ -846,7 +916,11 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_own_bits);
         any = true;
     }
-    if host_wave32 && rule_of(h) == Some(Rule::LanePairs) && facts.pairs_target {
+    // (`emit_forms` may also take lane pairs for a group of one console wave with a loop or
+    // multiple returning LDS counter atomics, once it has lowered the program: [`super::one_console_wave`])
+    let one_wave_pairs =
+        facts.one_wave && (facts.backward_branch || facts.multi_returning_lds_atomics);
+    if host_wave32 && (rule_of(h) == Some(Rule::LanePairs) && facts.pairs_target || one_wave_pairs) {
         push_tag!(14);
         f.bytes(scoped_pairs);
         any = true;
@@ -923,6 +997,10 @@ impl Feed {
 }
 
 #[cfg(test)]
+#[path = "../../tests/page_boundaries/page_boundary_input.rs"]
+mod page_boundary_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -976,10 +1054,10 @@ mod tests {
 
     #[test]
     fn program_facts_round_trip_through_their_bits() {
-        for bits in 0..1u8 << 5 {
+        for bits in 0..1u8 << 7 {
             assert_eq!(ProgramFacts::from_bits(bits).map(ProgramFacts::bits), Some(bits));
         }
-        assert_eq!(ProgramFacts::from_bits(1 << 5), None);
+        assert_eq!(ProgramFacts::from_bits(1 << 7), None);
     }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
@@ -1023,7 +1101,8 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 7);
+        // `aux_sources()` is the one list: no count here to bump, so two
+        // branches adding a module cannot merge to a wrong number.
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1154,7 +1233,8 @@ mod tests {
         let to_bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
         const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0004;
 
-        // Tag 14: Rule::LanePairs only on wave64 CS targeting wave32 host.
+        // Tag 14: Rule::LanePairs on wave64 CS targeting wave32 host (one-wave programs with a
+        // loop: `tag14_keys_a_one_wave_program_with_a_loop_on_wave32`).
         let h_pairs = WHOLE
             .iter()
             .find(|(_, r)| *r == Rule::LanePairs)
@@ -1193,6 +1273,152 @@ mod tests {
         tags.clear();
         let _ = rules_digest(UNLISTED, None, Rules::default(), false, Some(&mut tags));
         assert!(tags.contains(&15) && tags.contains(&16) && tags.contains(&17), "{tags:?}");
+    }
+
+    /// A wave64 compute program of one console wave with a loop may take lane pairs once it
+    /// is lowered (`emit_forms`), with no rule by hash: `bitcode/pairs.rs` reaches its key on
+    /// a 32-lane host, and only there and only for such a program.
+    #[test]
+    fn tag14_keys_a_one_wave_program_with_a_loop_on_wave32() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0005;
+        assert_eq!(rule_of(UNLISTED), None);
+        let looping = |wave64: bool, threads: [u32; 3]| {
+            let mut p = cs_program(wave64, threads);
+            // s_nop, s_branch back to it, s_endpgm
+            p.code = [0xBF80_0000u32, 0xBF82_FFFE, 0xBF81_0000]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            p
+        };
+        let tags = |p: &crate::native::NativeProgram, host_wave32: bool| {
+            let mut tags = Vec::new();
+            let _ = rules_digest(
+                UNLISTED,
+                Some(p),
+                Rules::default(),
+                host_wave32,
+                Some(&mut tags),
+            );
+            tags
+        };
+        // As the shader cache checks a kept translation: from the facts its entry stores.
+        let kept_tags = |p: &crate::native::NativeProgram| {
+            let facts =
+                ProgramFacts::from_bits(ProgramFacts::of(Some(p)).bits()).expect("valid facts");
+            let k = [0x44u8; 32];
+            let mut tags = Vec::new();
+            let code = Some((p.code.len() as u32, code_key(&p.code)));
+            let _ = rules_digest_with_scoped(
+                UNLISTED,
+                code,
+                facts,
+                Rules::default(),
+                true,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                Some(&mut tags),
+            );
+            tags
+        };
+        for threads in [[64, 1, 1], [8, 8, 1]] {
+            let p = looping(true, threads);
+            assert!(
+                tags(&p, true).contains(&14),
+                "{threads:?} on wave32: {:?}",
+                tags(&p, true)
+            );
+            assert_eq!(kept_tags(&p), tags(&p, true), "{threads:?} kept");
+            assert!(!tags(&p, false).contains(&14), "{threads:?} on wave64");
+        }
+        for (p, what) in [
+            (looping(true, [128, 1, 1]), "two console waves"),
+            (looping(false, [64, 1, 1]), "console waves of 32"),
+            (cs_program(true, [64, 1, 1]), "no loop"),
+        ] {
+            assert_eq!(kept_tags(&p), tags(&p, true), "{what}, kept");
+        }
+        assert!(
+            !tags(&looping(true, [128, 1, 1]), true).contains(&14),
+            "two console waves"
+        );
+        assert!(
+            !tags(&looping(false, [64, 1, 1]), true).contains(&14),
+            "console waves of 32"
+        );
+        let no_loop = cs_program(true, [64, 1, 1]);
+        assert!(!tags(&no_loop, true).contains(&14), "no loop");
+    }
+
+    #[test]
+    fn tag14_keys_a_loop_free_one_wave_program_with_two_returning_lds_atomics_on_wave32() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0006;
+        assert_eq!(rule_of(UNLISTED), None);
+        let with_words = |wave64: bool, threads: [u32; 3], words: &[u32]| {
+            let mut p = cs_program(wave64, threads);
+            p.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            p
+        };
+        let two_atomics = [
+            0xD880_0008, 0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xD884_000C, 0x0800_0605, // ds_sub_rtn_u32 v8, v5, v6 offset:12
+            0xBF81_0000,              // s_endpgm
+        ];
+        let one_atomic = [
+            0xD880_0008, 0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xBF81_0000,              // s_endpgm
+        ];
+        let tags = |p: &crate::native::NativeProgram, host_wave32: bool| {
+            let mut tags = Vec::new();
+            let _ = rules_digest(
+                UNLISTED,
+                Some(p),
+                Rules::default(),
+                host_wave32,
+                Some(&mut tags),
+            );
+            tags
+        };
+        let kept_tags = |p: &crate::native::NativeProgram| {
+            let facts =
+                ProgramFacts::from_bits(ProgramFacts::of(Some(p)).bits()).expect("valid facts");
+            let k = [0x44u8; 32];
+            let mut tags = Vec::new();
+            let code = Some((p.code.len() as u32, code_key(&p.code)));
+            let _ = rules_digest_with_scoped(
+                UNLISTED,
+                code,
+                facts,
+                Rules::default(),
+                true,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                Some(&mut tags),
+            );
+            tags
+        };
+        let p_two = with_words(true, [64, 1, 1], &two_atomics);
+        assert!(tags(&p_two, true).contains(&14), "{:?}", tags(&p_two, true));
+        assert_eq!(kept_tags(&p_two), tags(&p_two, true));
+        assert!(!tags(&p_two, false).contains(&14));
+
+        let p_128 = with_words(true, [128, 1, 1], &two_atomics);
+        assert!(!tags(&p_128, true).contains(&14));
+
+        let p_one = with_words(true, [64, 1, 1], &one_atomic);
+        assert!(!tags(&p_one, true).contains(&14));
     }
 
     #[test]
@@ -1357,6 +1583,61 @@ mod tests {
             }
         }
         rows.clear();
+    }
+
+    #[test]
+    fn program_code_and_facts_matches_rules_for_on_xbch_and_plain_containers() {
+        let plain_dxbc = {
+            let mut c = vec![0u8; 32];
+            c[..4].copy_from_slice(b"DXBC");
+            c[20..24].copy_from_slice(&1u32.to_le_bytes());
+            c[24..28].copy_from_slice(&32u32.to_le_bytes());
+            c
+        };
+        let bvh_words = [0xF000_0000 | (0x67u32 << 18) | 1, 0x0000_0000, 0xBF81_0000];
+        let perm_words = [0xD400_0000 | (0x344 << 16), 0x0402_0000, 0xBF81_0000];
+        let loop_words = [0x0600_0200, 0xBF82_FFFE, 0xBF81_0000];
+        let plain_xbch = super::page_boundary_fixture::boundary_container(&[0xBF81_0000], 0, 0, [64, 1, 1]);
+        let bvh_xbch = super::page_boundary_fixture::boundary_container(&bvh_words, 0, 0, [64, 1, 1]);
+        let perm_xbch = super::page_boundary_fixture::boundary_container(&perm_words, 0, 0, [64, 1, 1]);
+        let loop_xbch = super::page_boundary_fixture::boundary_container(&loop_words, 0, 0, [64, 1, 1]);
+
+        for bytes in [&plain_dxbc, &plain_xbch, &bvh_xbch, &perm_xbch, &loop_xbch] {
+            let parsed = Container::parse(bytes).unwrap();
+            let (code, facts) = program_code_and_facts(&parsed);
+            let round_tripped = ProgramFacts::from_bits(facts.bits()).expect("valid ProgramFacts");
+            assert_eq!(round_tripped, facts);
+            assert_eq!(
+                rules_for_with_code(&parsed, hash(&parsed), code, round_tripped),
+                rules_for(bytes)
+            );
+        }
+        assert!(program_code_and_facts(&Container::parse(&plain_dxbc).unwrap()).0.is_none());
+        assert!(program_code_and_facts(&Container::parse(&bvh_xbch).unwrap()).0.is_some());
+        assert_ne!(rules_for(&bvh_xbch), NO_RULES);
+        assert_ne!(rules_for(&perm_xbch), NO_RULES);
+        assert_ne!(rules_for(&loop_xbch), NO_RULES);
+    }
+
+    #[test]
+    fn has_code_rule_matches_every_table_entry_on_both_wave_widths() {
+        assert!(!CODE.is_empty());
+        let check = || {
+            assert!(!has_code_rule(None));
+            assert!(!has_code_rule(Some((0, 0))));
+            for rule in CODE {
+                let len = u32::try_from(rule.len).expect("CODE entry length fits u32");
+                assert!(
+                    has_code_rule(Some((len, rule.fnv))),
+                    "missing CODE rule ({}, {:#018x}, every_host={})",
+                    rule.len,
+                    rule.fnv,
+                    rule.every_host
+                );
+            }
+        };
+        check();
+        crate::emit::lower::with_forced_wave32(check);
     }
 
     /// The decoration blur's two programs, and no other, read their table's SRV with bounds.

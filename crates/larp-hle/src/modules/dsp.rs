@@ -49,19 +49,15 @@ const BLOCK_SIZE: usize = 1024;
 
 /// Whether the CPU convolution reverb is enabled. Read once so the audio
 /// command path does not query the process environment for every block.
-fn reverb_enabled_value(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
+/// On unless an off word turns it off ([`larp_core::switch::asked`]).
+fn reverb_enabled_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_DSP_REVERB", value).unwrap_or(true)
 }
 
 fn reverb_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let enabled = reverb_enabled_value(std::env::var("LARP_DSP_REVERB").ok().as_deref());
+        let enabled = reverb_enabled_value(std::env::var_os("LARP_DSP_REVERB").as_deref());
         if !enabled {
             tracing::info!("audio DSP: CPU convolution reverb disabled; passing dry input through");
         }
@@ -449,12 +445,12 @@ fn run(job: Job) {
     let mut result = S_OK;
     if !output.is_null() {
         let mut convolution = s.convolution.lock().unwrap_or_else(|e| e.into_inner());
-        let given = match input.as_deref() {
-            Some(copied) => Some(copied),
-            // SAFETY: on the title's thread, its input block, still in place.
-            None if !title_input.is_null() && convolution.is_some() => Some(unsafe { std::slice::from_raw_parts(title_input, BLOCK_SIZE) }),
-            None => None,
-        };
+        // On the title's thread its input block is still in place: it is
+        // copied before the output is borrowed, which may overlap any part of it.
+        let own: Option<[f32; BLOCK_SIZE]> = (input.is_none() && !title_input.is_null() && convolution.is_some())
+            // SAFETY: the title supplies a readable, aligned mono block.
+            .then(|| unsafe { title_input.cast::<[f32; BLOCK_SIZE]>().read() });
+        let given = input.as_deref().or(own.as_ref().map(|block| block.as_slice()));
         match (convolution.as_mut(), given) {
             (Some(conv), Some(input)) => {
                 // SAFETY: mono 1024-sample convolution stream; the title's
@@ -540,12 +536,20 @@ mod tests {
 
     #[test]
     fn reverb_switch_defaults_on_and_accepts_off_values() {
-        assert!(reverb_enabled_value(None));
-        assert!(reverb_enabled_value(Some("1")));
-        assert!(reverb_enabled_value(Some("true")));
-        assert!(!reverb_enabled_value(Some("0")));
-        assert!(!reverb_enabled_value(Some("off")));
-        assert!(!reverb_enabled_value(Some(" false ")));
+        let enabled = |value: Option<&str>| reverb_enabled_value(value.map(std::ffi::OsStr::new));
+        assert!(enabled(None));
+        assert!(enabled(Some("1")));
+        assert!(enabled(Some("true")));
+        assert!(!enabled(Some("0")));
+        assert!(!enabled(Some("off")));
+        assert!(!enabled(Some(" false ")));
+        assert!(!enabled(Some("NO")));
+        // `set LARP_DSP_REVERB="0"` in cmd stores the quotes.
+        assert!(!enabled(Some("\"0\"")));
+        // A default-on switch keeps its default for an empty value or a
+        // value that is no switch word.
+        assert!(enabled(Some("")));
+        assert!(enabled(Some("disabled")));
     }
 
     #[test]
@@ -644,6 +648,49 @@ mod tests {
 
     #[test]
     fn active_mono_convolution_runs_through_submit_command() {
+        let mut input = vec![0.0f32; BLOCK_SIZE];
+        input[0] = 1.0;
+        let mut output = vec![0.0f32; BLOCK_SIZE];
+        submit_mono_block(input.as_ptr(), output.as_mut_ptr());
+
+        for (i, &sample) in output.iter().enumerate() {
+            let n = (BLOCK_SIZE + i) as f32;
+            let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
+            let expected = 2.0
+                * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos()
+                * IFFT_SCALE
+                * gain;
+            assert!(
+                (sample - expected).abs() < 1e-5,
+                "sample {i}: {sample} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_mono_buffers_match_disjoint_output() {
+        let mut input = [0.0; BLOCK_SIZE];
+        input[0] = 1.0;
+        input[BLOCK_SIZE - 1] = -0.5;
+        let mut reference = [0.0; BLOCK_SIZE];
+        submit_mono_block(input.as_ptr(), reference.as_mut_ptr());
+        assert!(reference.iter().any(|&sample| sample != 0.0));
+
+        for (src, dst) in [(0, 0), (0, 1), (1, 0)] {
+            let mut samples = [0.0; BLOCK_SIZE + 1];
+            samples[src..src + BLOCK_SIZE].copy_from_slice(&input);
+            let base = samples.as_mut_ptr();
+            submit_mono_block(base.wrapping_add(src), base.wrapping_add(dst));
+            assert_eq!(
+                samples[dst..dst + BLOCK_SIZE],
+                reference,
+                "input offset {src}, output offset {dst}"
+            );
+        }
+    }
+
+    // Each layout needs a fresh stream so the convolution history starts empty.
+    fn submit_mono_block(input: *const f32, output: *mut f32) {
         let mut dsp_mem = vec![0u8; 0x1_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(
@@ -665,13 +712,10 @@ mod tests {
         let mut stream = std::ptr::null_mut();
         assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
 
-        let mut input = vec![0.0f32; BLOCK_SIZE];
-        input[0] = 1.0;
-        let mut output = vec![0.0f32; BLOCK_SIZE];
         let cmd = Command {
             gains: [0.25, 0.75],
-            input: input.as_ptr(),
-            output: output.as_mut_ptr(),
+            input,
+            output,
             reserved: 0,
         };
         let mut ticket = 0u32;
@@ -684,19 +728,6 @@ mod tests {
             (status.submitted, status.completed, status.result),
             (1, 1, S_OK)
         );
-
-        for (i, &sample) in output.iter().enumerate() {
-            let n = (BLOCK_SIZE + i) as f32;
-            let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
-            let expected = 2.0
-                * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos()
-                * IFFT_SCALE
-                * gain;
-            assert!(
-                (sample - expected).abs() < 1e-5,
-                "sample {i}: {sample} vs {expected}"
-            );
-        }
 
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);

@@ -38,6 +38,7 @@ pub(super) struct Place {
     pub(super) choosing: Option<usize>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
+    binding_button: usize,
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
@@ -64,6 +65,7 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving.
     KeyboardDriving,
+    Binding(usize),
 }
 
 struct Section {
@@ -97,7 +99,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.controls",
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            ("look.section.camera",
+                &["first_person_on_foot", "first_person_vehicle", "+vehicle_auto_center"],
+            ),
             ("look.section.vehicle", &["*keyboard_driving"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
@@ -120,7 +124,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
+            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "ray_reconstruction"]),
             ("look.section.detail", &["taa", "texture_detail", "ray_tracing", "indirect_light_updates", "+graphics_preset"]),
         ],
     ),
@@ -214,6 +218,17 @@ fn tabs(s: &State) -> Vec<Tab> {
                 .collect(),
         })
         .collect();
+    let mut sections: Vec<Section> = Vec::new();
+    for (i, row) in super::bindings::ROWS.iter().enumerate() {
+        if i == 0 || row.scene != super::bindings::ROWS[i - 1].scene {
+            sections.push(Section { title: row.scene, items: Vec::new() });
+        }
+        if i == 0 || row.scene != super::bindings::ROWS[i - 1].scene || row.category != super::bindings::ROWS[i - 1].category {
+            sections.push(Section { title: row.category, items: Vec::new() });
+        }
+        sections.last_mut().expect("binding category").items.push(Item::Binding(i));
+    }
+    tabs.insert(2, Tab { name: "bindings.tab", sections });
     // Tested options this layout does not name: under "Other" in the first tab.
     let other: Vec<Item> = (0..s.opts.len())
         .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
@@ -230,7 +245,7 @@ fn tabs(s: &State) -> Vec<Tab> {
         tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
     }
     for t in &mut tabs {
-        t.sections.retain(|s| !s.items.is_empty());
+        t.sections.retain(|s| !s.items.is_empty() || s.title.starts_with("bindings.scene."));
     }
     tabs.retain(|t| !t.sections.is_empty());
     tabs
@@ -242,6 +257,12 @@ fn rows(tab: &Tab) -> Vec<Item> {
 
 fn t(key: &str) -> &str {
     larp_core::i18n::text(key)
+}
+
+pub(super) fn text(key: &str) -> &str { t(key) }
+
+fn binding_button(current: usize, changed: bool, act: u32) -> usize {
+    if act & LEFT != 0 { 0 } else if act & RIGHT != 0 { usize::from(changed) } else { current.min(usize::from(changed)) }
 }
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
@@ -281,8 +302,10 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::Heap => {
             let mb = super::extra::HEAPS[to];
             let now = super::extra::asked().or(super::extra::heap().flatten());
-            if Some(mb) != now && !super::extra::set_heap(mb) {
-                s.menu.note = Some(t("look.heap.refused").to_owned());
+            if Some(mb) != now
+                && let Err(Some(note)) = super::extra::set_heap(mb)
+            {
+                s.menu.note = Some(note);
             }
         }
         Item::Start(i) => {
@@ -297,7 +320,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import | Item::Recommend => {}
+        Item::Restart | Item::Export | Item::Import | Item::Recommend | Item::Binding(_) => {}
     }
 }
 
@@ -312,6 +335,24 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
     s.menu.note = None;
+    if let Some(&Item::Binding(i)) = list.get(at) {
+        let changed = super::bindings::ROWS[i].changed();
+        s.menu.look.binding_button = binding_button(s.menu.look.binding_button, changed, act);
+        if act & (LEFT | RIGHT | CONFIRM | RESET | RESET_ALL) != 0 {
+            if act & CONFIRM != 0 && act & (LEFT | RIGHT) == 0 {
+                if s.menu.look.binding_button == 0 {
+                    menu::begin_binding(s, i);
+                } else {
+                    s.menu.note = Some(match super::bindings::ROWS[i].apply(None) {
+                        Ok(_) => t("bindings.restored").to_owned(),
+                        Err(error) => error,
+                    });
+                    s.menu.look.binding_button = 0;
+                }
+            }
+            return;
+        }
+    }
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
@@ -347,12 +388,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         return;
     }
     if act & UP != 0 {
+        s.menu.look.binding_button = 0;
         s.menu.look.row[tab] = (at + list.len() - 1) % list.len();
     } else if act & DOWN != 0 {
+        s.menu.look.binding_button = 0;
         s.menu.look.row[tab] = (at + 1) % list.len();
     } else if act & PREV_PAGE != 0 {
+        s.menu.look.binding_button = 0;
         s.menu.look.tab = (tab + n - 1) % n;
     } else if act & NEXT_PAGE != 0 {
+        s.menu.look.binding_button = 0;
         s.menu.look.tab = (tab + 1) % n;
     } else if act & RESET_ALL != 0 {
         s.menu.look.ask_reset = true;
@@ -408,8 +453,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         Some(mb @ (1024 | 2048)) => mb,
                         _ => if back { 2048 } else { 1024 },
                     };
-                    if Some(to) != now && !super::extra::set_heap(to) {
-                        s.menu.note = Some(t("look.heap.refused").to_owned());
+                    if Some(to) != now
+                        && let Err(Some(note)) = super::extra::set_heap(to)
+                    {
+                        s.menu.note = Some(note);
                     }
                 }
             }
@@ -466,7 +513,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::change(s, o, menu::pick(next));
                 }
             },
-            None => {}
+            Some(Item::Binding(_)) | None => {}
         }
     } else if act & BACK != 0 {
         menu::close(s);
@@ -486,6 +533,8 @@ enum Control {
 #[derive(Clone)]
 enum Line {
     Heading(String),
+    Scene(String),
+    Binding { label: String, value: String, changed: bool, button: usize, capturing: bool },
     Row { label: String, value: String, values: Vec<String>, control: Control, dim: bool, pending: bool },
 }
 
@@ -503,7 +552,7 @@ impl ListLayout {
         let mut y = LIST_TOP;
         let mut bounds = Vec::with_capacity(lines.len());
         for (i, line) in lines.iter().enumerate() {
-            if i > 0 && matches!(line, Line::Heading(_)) {
+            if i > 0 && matches!(line, Line::Heading(_) | Line::Scene(_)) {
                 y += 30.0;
             }
             bounds.push((y, y + 68.0));
@@ -512,11 +561,9 @@ impl ListLayout {
         let mut scroll = previous.clamp(0.0, (y - LIST_BOTTOM).max(0.0));
         if let Some(&(start, end)) = bounds.get(picked) {
             // Keep a section heading with its first row when scrolling back up.
-            let start = if picked > 0 && matches!(lines[picked - 1], Line::Heading(_)) {
-                bounds[picked - 1].0
-            } else {
-                start
-            };
+            let mut first = picked;
+            while first > 0 && matches!(lines[first - 1], Line::Heading(_) | Line::Scene(_)) { first -= 1; }
+            let start = if first == picked { start } else { bounds[first].0 };
             scroll = scroll.clamp(end - LIST_BOTTOM, start - LIST_TOP);
         }
         Self { bounds, scroll }
@@ -527,7 +574,8 @@ impl ListLayout {
 /// painting (at the present) needs nothing of it.
 #[derive(Clone)]
 struct View {
-    chinese: bool,
+    bindings: bool,
+    typography: Typography,
     title: String,
     playtime: Option<String>,
     tabs: Vec<String>,
@@ -561,8 +609,36 @@ struct Words {
     no: String,
 }
 
-fn upper(text: &str, chinese: bool) -> String {
-    if chinese { text.to_owned() } else { text.to_uppercase() }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Typography {
+    Default,
+    Russian,
+    Chinese,
+}
+
+impl Typography {
+    fn for_language(language: &str) -> Self {
+        match language {
+            "ru" => Self::Russian,
+            tag if tag.starts_with("zh") => Self::Chinese,
+            _ => Self::Default,
+        }
+    }
+
+    fn heading(self, text: &str) -> String {
+        match self {
+            Self::Default => text.to_uppercase(),
+            Self::Russian | Self::Chinese => text.to_owned(),
+        }
+    }
+
+    fn font(self, (face, px, weight): Font) -> Font {
+        match self {
+            Self::Default => (face, px, weight),
+            Self::Russian => (RUSSIAN_FACE, px, if face == BODY_FACE { weight } else { 600 }),
+            Self::Chinese => (CHINESE_FACE, px, weight),
+        }
+    }
 }
 
 /// The sizes of the new look's text: kept value, message key, scale (as Darner's).
@@ -596,7 +672,7 @@ fn console_name(series_s: bool) -> &'static str {
 }
 
 fn view(s: &mut State) -> View {
-    let chinese = larp_core::i18n::language().starts_with("zh");
+    let typography = Typography::for_language(larp_core::i18n::language());
     let tabs = tabs(s);
     let tab = s.menu.look.tab.min(tabs.len() - 1);
     let list = rows(&tabs[tab]);
@@ -608,13 +684,27 @@ fn view(s: &mut State) -> View {
     let mut n = 0;
     let mut pending_any = false;
     for section in &tabs[tab].sections {
-        lines.push(Line::Heading(upper(t(section.title), chinese)));
+        lines.push(if section.title.starts_with("bindings.scene.") {
+            Line::Scene(typography.heading(t(section.title)))
+        } else { Line::Heading(typography.heading(t(section.title))) });
         for item in &section.items {
             if n == at {
                 picked = lines.len();
             }
             n += 1;
             lines.push(match *item {
+                Item::Binding(i) => {
+                    let row = &super::bindings::ROWS[i];
+                    let changed = row.changed();
+                    let capturing = menu::capturing_binding(s, i);
+                    Line::Binding {
+                        label: t(row.label).into(),
+                        value: if capturing { String::new() } else { row.display() },
+                        changed,
+                        button: s.menu.look.binding_button.min(usize::from(changed)),
+                        capturing,
+                    }
+                }
                 Item::Style => Line::Row {
                     label: t("look.menu_style.label").to_owned(),
                     value: style_words[usize::from(menu::classic(s))].clone(),
@@ -759,6 +849,18 @@ fn view(s: &mut State) -> View {
         }
     }
     let (help_title, help_text, options, mut notes) = match list.get(at) {
+        Some(&Item::Binding(i)) => {
+            let row = &super::bindings::ROWS[i];
+            let mut notes = vec![
+                format!("\t{}", t("bindings.help.navigate")),
+                format!("\t{}", t("bindings.help.change")),
+                format!("\t{}", t("bindings.help.restore")),
+                format!("\t{}", t("bindings.help.cancel")),
+            ];
+            if row.double_tap { notes.push(format!("\t{}", t("bindings.help.sprint"))); }
+            if menu::capturing_binding(s, i) { notes.insert(0, t("bindings.listening").into()); }
+            (t(row.label).into(), format!("{} / {}", t(row.scene), t(row.category)), Vec::new(), notes)
+        }
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
             t("look.menu_style.about").to_owned(),
@@ -810,8 +912,22 @@ fn view(s: &mut State) -> View {
             if read.is_none() {
                 notes.push(t("look.heap.unknown").to_owned());
             }
-            if let Some(a) = super::extra::asked() {
+            match super::extra::heap_target() {
+                Some(super::extra::HeapTarget::Existing(name)) => {
+                    notes.push(larp_core::i18n::format("look.heap.existing_profile", &[&name]));
+                }
+                Some(super::extra::HeapTarget::ByPath) => notes.push(t("look.heap.by_path").to_owned()),
+                Some(super::extra::HeapTarget::Ours) | None => {}
+            }
+            if let Some(a) = super::extra::heap_set() {
                 notes.push(format!("\t{}", larp_core::i18n::format("look.heap.asked", &[&heap_name(Some(a))])));
+            }
+            match super::extra::heap_failure() {
+                Some(super::extra::HeapFailure::ExistingProfile) => notes.push(t("look.heap.failed_existing").to_owned()),
+                Some(super::extra::HeapFailure::Exit(code)) => {
+                    notes.push(larp_core::i18n::format("look.heap.failed", &[&code]));
+                }
+                None => {}
             }
             (
                 t("look.heap.label").to_owned(),
@@ -920,15 +1036,16 @@ fn view(s: &mut State) -> View {
     let layout = ListLayout::new(&lines, picked, s.menu.look.scroll[tab]);
     s.menu.look.scroll[tab] = layout.scroll;
     View {
-        chinese,
+        bindings: tabs[tab].name == "bindings.tab",
+        typography,
         title: t("look.title").to_owned(),
         playtime: menu::playtime_line(s),
-        tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
+        tabs: tabs.iter().map(|t_| typography.heading(t(t_.name))).collect(),
         tab,
         lines,
         layout,
         picked,
-        help_title: upper(&help_title, chinese),
+        help_title: typography.heading(&help_title),
         help_text,
         options,
         choosing: s.menu.look.choosing,
@@ -941,16 +1058,16 @@ fn view(s: &mut State) -> View {
         words: Words {
             options: t("look.options").to_owned(),
             buttons: [
-                (upper(t("look.foot.reset_all"), chinese), 'Y'),
-                (upper(t("look.foot.reset_default"), chinese), 'X'),
-                (upper(t("look.foot.switch_tab"), chinese), 'T'),
-                (upper(t("look.foot.select"), chinese), 'A'),
-                (upper(t("look.foot.back"), chinese), 'B'),
+                (typography.heading(t(if tabs[tab].name == "bindings.tab" { "bindings.foot.rows" } else { "look.foot.reset_all" })), if tabs[tab].name == "bindings.tab" { 'U' } else { 'Y' }),
+                (typography.heading(t(if tabs[tab].name == "bindings.tab" { "bindings.foot.buttons" } else { "look.foot.reset_default" })), if tabs[tab].name == "bindings.tab" { 'L' } else { 'X' }),
+                (typography.heading(t("look.foot.switch_tab")), 'T'),
+                (typography.heading(t("look.foot.select")), 'A'),
+                (typography.heading(t("look.foot.back")), 'B'),
             ],
-            reset_title: upper(t("look.reset.title"), chinese),
+            reset_title: typography.heading(t("look.reset.title")),
             reset_text: t("look.reset.text").to_owned(),
-            yes: upper(t("look.reset.yes"), chinese),
-            no: upper(t("look.reset.no"), chinese),
+            yes: typography.heading(t("look.reset.yes")),
+            no: typography.heading(t("look.reset.no")),
         },
     }
 }
@@ -998,7 +1115,7 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
         "scaling_mode" => {
             let i = match pick {
                 Some(i) => Some(i),
-                None => opt.title.map(|v| v as usize),
+                None => opt.title_in_effect().map(|v| v as usize),
             };
             i.and_then(|i| opt.def.choices.get(i)).and_then(|c| {
                 let (a, b) = c.text.split_once('/')?;
@@ -1011,8 +1128,7 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
                 Some((_, v)) => *v,
                 None => pick.map_or(0.5, |i| opt.def.choices[i].value),
             };
-            let side = |x: u32| (((x as f64 * r) / 16.0).round() as u32 * 16).max(16);
-            Some((side(w), side(h)))
+            Some(upscaler_size((w, h), r))
         }
         _ => None,
     };
@@ -1020,6 +1136,16 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
         Some((a, b)) => format!("{text} · {a} × {b}"),
         None => text,
     }
+}
+
+/// The render size the upscaler is given for an output of `output` at `r`, as
+/// the menu shows it: [`larp_core::upscale::render_size`], the output size at
+/// native, else on the title's grid and never past the output. The nearest
+/// grid line can be past it, and the menu must not show more than the
+/// upscaler gets.
+fn upscaler_size(output: (u32, u32), r: f64) -> (u32, u32) {
+    let (w, h) = larp_core::upscale::render_size(output.0 as i32, output.1 as i32, r);
+    (w as u32, h as u32)
 }
 
 /// Shows the menu as it stands in the new look, from the next present on.
@@ -1055,6 +1181,7 @@ const DIM: Rgb = (0xB8, 0x9C, 0xC0);
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
 const BODY_FACE: &str = "Verdana";
+const RUSSIAN_FACE: &str = "Segoe UI";
 const CHINESE_FACE: &str = "Microsoft YaHei UI";
 
 #[repr(C)]
@@ -1139,11 +1266,11 @@ struct Canvas {
     w: i32,
     h: i32,
     fonts: HashMap<Font, *mut c_void>,
-    chinese: bool,
+    typography: Typography,
 }
 
 impl Canvas {
-    fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
+    fn new(w: u32, h: u32, typography: Typography) -> Option<Canvas> {
         let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: size_of::<BitmapInfoHeader>() as u32,
@@ -1174,7 +1301,7 @@ impl Canvas {
             }
             let old = SelectObject(dc, bitmap);
             SetBkMode(dc, TRANSPARENT);
-            Some(Canvas { dc, bitmap, old, bits: bits.cast(), w: w as i32, h: h as i32, fonts: HashMap::new(), chinese })
+            Some(Canvas { dc, bitmap, old, bits: bits.cast(), w: w as i32, h: h as i32, fonts: HashMap::new(), typography })
         }
     }
 
@@ -1187,8 +1314,8 @@ impl Canvas {
         }
     }
 
-    fn font(&mut self, (face, px, weight): Font) -> *mut c_void {
-        let face = if self.chinese { CHINESE_FACE } else { face };
+    fn font(&mut self, font: Font) -> *mut c_void {
+        let (face, px, weight) = self.typography.font(font);
         *self.fonts.entry((face, px, weight)).or_insert_with(|| {
             let name: Vec<u16> = face.encode_utf16().chain([0]).collect();
             // SAFETY: a font of our own, deleted in `drop`.
@@ -1271,6 +1398,11 @@ impl Canvas {
         let a = a.min(1.0);
         let i = (y * w + x) as usize * 4;
         let p = &mut px[i..i + 4];
+        if a == 1.0 {
+            // What the mixing below gives at 1, without it.
+            Self::fill(p, (r, g, b), solid);
+            return;
+        }
         p[0] = mix(p[0], b, a);
         p[1] = mix(p[1], g, a);
         p[2] = mix(p[2], r, a);
@@ -1280,14 +1412,38 @@ impl Canvas {
         }
     }
 
+    /// The pixels of `px` (4 bytes each) become `rgb`, and solid with `solid`: what
+    /// [`Canvas::put`] makes of a pixel covered wholly by an opaque colour.
+    fn fill(px: &mut [u8], (r, g, b): Rgb, solid: bool) {
+        for p in px.chunks_exact_mut(4) {
+            p[..3].copy_from_slice(&[b, g, r]);
+            if solid {
+                p[3] = 255;
+            }
+        }
+    }
+
     fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a: f32, solid: bool) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
+        let (left, right) = ((x0.floor() as i32).max(0), (x1.ceil() as i32).min(w));
+        // The columns each row covers wholly (`cx` 1 below).
+        let (inner_left, inner_right) = ((x0.ceil() as i32).max(left), (x1.floor() as i32).min(right));
         for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
             let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
-            for x in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
+            let mut x = left;
+            while x < right {
+                if x == inner_left && inner_left < inner_right && a * cy >= 1.0 {
+                    // Wholly covered by an opaque colour: filled at once (#5116; the
+                    // reset question covers the screen so).
+                    let at = (y * w) as usize * 4;
+                    Self::fill(&mut px[at + inner_left as usize * 4..at + inner_right as usize * 4], rgb, solid);
+                    x = inner_right;
+                    continue;
+                }
                 let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
                 Self::put(px, w, h, x, y, rgb, a * cx * cy, solid);
+                x += 1;
             }
         }
     }
@@ -1347,6 +1503,31 @@ impl Canvas {
         });
     }
 
+    fn wrench(&mut self, cx: f32, cy: f32, size: f32) {
+        static POINTS: std::sync::LazyLock<Vec<(f32, f32)>> = std::sync::LazyLock::new(|| {
+            include_str!("wrench.svg").split_once("points=\"").expect("wrench points").1.split('"').next().expect("wrench polygon")
+                .split_whitespace().map(|point| {
+                    let (x, y) = point.split_once(',').expect("wrench coordinate");
+                    (x.parse().expect("wrench x"), y.parse().expect("wrench y"))
+                }).collect()
+        });
+        let scale = size / 24.0;
+        self.shape((cx - size / 2.0, cy - size / 2.0, cx + size / 2.0, cy + size / 2.0), WHITE, 1.0, true, |x, y| {
+            let (x, y) = ((x - cx) / scale + 12.0, (y - cy) / scale + 12.0);
+            let mut inside = false;
+            let mut distance = f32::MAX;
+            for i in 0..POINTS.len() {
+                let (ax, ay) = POINTS[i];
+                let (bx, by) = POINTS[(i + 1) % POINTS.len()];
+                if (ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax { inside = !inside; }
+                let (dx, dy) = (bx - ax, by - ay);
+                let t = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                distance = distance.min(((x - ax - t * dx).powi(2) + (y - ay - t * dy).powi(2)).sqrt());
+            }
+            distance * scale * if inside { -1.0 } else { 1.0 }
+        });
+    }
+
     fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
         let (dx, dy) = (bx - ax, by - ay);
         let len2 = (dx * dx + dy * dy).max(1e-6);
@@ -1368,7 +1549,25 @@ impl Canvas {
 
     /// The picture as RGBA: GDI's letters (alpha left at 0) made solid.
     fn finish(mut self) -> Vec<[u8; 4]> {
-        self.px().chunks_exact(4).map(|p| [p[2], p[1], p[0], if p[3] == 0 { 255 } else { p[3] }]).collect()
+        to_rgba(self.px())
+    }
+}
+
+/// BGRA pixels to RGBA, an alpha GDI left at 0 made 255 ([`Canvas::finish`]): a word at a
+/// time, with no branch, so the compiler does several at once (#5116: at 4K this was a fifth
+/// of the painting). Pixels that do not start on a word (never a DIB section's, which start on
+/// a page) take the same conversion from their bytes.
+fn to_rgba(px: &[u8]) -> Vec<[u8; 4]> {
+    fn rgba(bgra: u32) -> [u8; 4] {
+        let rgba = (bgra & 0xFF00_FF00) | (bgra >> 16 & 0xFF) | (bgra & 0xFF) << 16;
+        (rgba | (u32::from(rgba >> 24 == 0) * 0xFF00_0000)).to_le_bytes()
+    }
+    // SAFETY: `align_to` is an unsafe fn; any 4 initialised bytes are a valid `u32`.
+    let (head, words, tail) = unsafe { px.align_to::<u32>() };
+    if head.is_empty() && tail.is_empty() {
+        words.iter().map(|&w| rgba(u32::from_le(w))).collect()
+    } else {
+        px.chunks_exact(4).map(|p| rgba(u32::from_le_bytes([p[0], p[1], p[2], p[3]]))).collect()
     }
 }
 
@@ -1484,7 +1683,11 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
         c.text(right - key_w + geo.s(11.0), mid, k, key_font, WHITE);
         key_w
     };
-    let key_w = if key == 'T' {
+    let key_w = if key == 'U' {
+        boxed(c, if pad { "D-PAD" } else { "UP / DOWN" })
+    } else if key == 'L' {
+        boxed(c, if pad { "D-PAD" } else { "LEFT / RIGHT" })
+    } else if key == 'T' {
         boxed(c, if pad { "LB / RB" } else { "Q / E" })
     } else if pad {
         let cx = right - r;
@@ -1513,33 +1716,75 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
 }
 
 /// The picture of `v` for an output `w` x `h`.
+/// The menu's background into `px` (BGRA, `w` by `h`): the plum gradient, darkest bottom
+/// left, lightest top right, `alpha` solid.
+fn background(px: &mut [u8], w: u32, h: u32, alpha: u8) {
+    let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
+    let row = w as usize * 4;
+    // A row is made of its two ends' colours alone, and those change every few rows at most:
+    // a row with the same ends as the one above is a copy of it (#5116).
+    let mut above = None;
+    for y in 0..h as usize {
+        let t = y as f32 / fh;
+        let ends = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
+        if above == Some(ends) {
+            px.copy_within((y - 1) * row..y * row, y * row);
+            continue;
+        }
+        above = Some(ends);
+        let (l, r) = ends;
+        for x in 0..w as usize {
+            let col = mix_rgb(l, r, x as f32 / fw);
+            let i = y * row + x * 4;
+            px[i..i + 4].copy_from_slice(&[col.2, col.1, col.0, alpha]);
+        }
+    }
+}
+
+/// The question whether to reset the tab, over all of the menu: opaque, so nothing of the
+/// menu under it shows.
+fn paint_reset(c: &mut Canvas, v: &View, geo: Geo, w: u32, h: u32) {
+    let help_font = (BODY_FACE, geo.px(25.0), 400);
+    let (foot_mid, foot_px) = (geo.y(1036.0), geo.px(30.0));
+    c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
+    let big = (HEAD_FACE, geo.px(80.0), 400);
+    let mut yy = 448.0;
+    for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
+        c.text(geo.x(480.0), geo.y(yy), &l, big, WHITE);
+        yy += 86.0;
+    }
+    let ly = yy - 86.0 + 53.0;
+    c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8));
+    let mut ty = ly + 45.0;
+    for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
+        c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
+        ty += 39.0;
+    }
+    let mut right = geo.x(1884.0);
+    right = foot_button(c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
+    right -= geo.s(36.0);
+    foot_button(c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+}
+
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
     }
-    let mut c = Canvas::new(w, h, v.chinese)?;
+    let mut c = Canvas::new(w, h, v.typography)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
-    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
-    {
-        let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
-        let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
-        let px = c.px();
-        for y in 0..h as usize {
-            let t = y as f32 / fh;
-            let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
-            for x in 0..w as usize {
-                let col = mix_rgb(l, r, x as f32 / fw);
-                let i = (y * w as usize + x) * 4;
-                px[i..i + 4].copy_from_slice(&[col.2, col.1, col.0, alpha]);
-            }
-        }
+    if v.ask_reset {
+        // It covers the menu wholly: the menu is not painted under it (#5116).
+        paint_reset(&mut c, v, geo, w, h);
+        return Some((w, h, c.finish()));
     }
+    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
+    background(c.px(), w, h, (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8);
     let line_t = geo.s(1.5).max(1.0);
     let tab_font = (TITLE_FACE, geo.px(27.0), 400);
     let heading_font = (HEAD_FACE, geo.px(35.0), 400);
     let label_font = (BODY_FACE, geo.px(24.0), 400);
-    let help_font = (BODY_FACE, geo.px(25.0), 400);
+    let help_font = (BODY_FACE, geo.px(if v.bindings { 22.0 } else { 25.0 }), 400);
     let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
     // The title and the tabs.
@@ -1644,7 +1889,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
     let mut counter = (0, 0);
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(ys).enumerate() {
-        if matches!(l, Line::Row { .. }) {
+        if matches!(l, Line::Row { .. } | Line::Binding { .. }) {
             counter.1 += 1;
             if i == v.picked {
                 counter.0 = counter.1;
@@ -1655,12 +1900,54 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             continue;
         }
         // A heading is not left at the foot without its first row.
-        if matches!(l, Line::Heading(_)) && ys.get(i + 1).is_some_and(|&(_, next)| next - scroll > bottom + 0.5) {
+        if matches!(l, Line::Heading(_) | Line::Scene(_))
+            && v.lines.iter().enumerate().skip(i + 1).find(|(_, line)| matches!(line, Line::Row { .. } | Line::Binding { .. }))
+                .is_some_and(|(next, _)| ys[next].1 - scroll > bottom + 0.5) {
             continue;
         }
         let mid = geo.y((y0 + y1) / 2.0);
         match l {
-            Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE),
+            Line::Scene(title) => {
+                c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE);
+                c.rect(geo.x(lx0), geo.y(y1 - 4.0), geo.x(lx1), geo.y(y1 - 2.0), PINK, 0.7, true);
+            }
+            Line::Binding { label, value, changed, button, capturing } => {
+                let picked = i == v.picked;
+                let ink = if picked { INK } else { WHITE };
+                if picked {
+                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
+                } else {
+                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
+                }
+                if *changed {
+                    if picked { c.rect(geo.x(44.0), mid - geo.s(19.0), geo.x(82.0), mid + geo.s(19.0), PLUM_BL, 1.0, true); }
+                    c.wrench(geo.x(63.0), mid, geo.s(27.0));
+                }
+                let label = c.fitted(label, label_font, geo.s(285.0));
+                c.text(geo.x(94.0), mid, &label, label_font, ink);
+                let value_font = (BODY_FACE, geo.px(22.0), 400);
+                let value = c.fitted(value, value_font, geo.s(335.0));
+                c.text_right(geo.x(722.0), mid, &value, value_font, ink);
+                for (j, (x0, x1, key)) in [(744.0, 846.0, "bindings.change"), (856.0, 958.0, "bindings.restore")].into_iter().enumerate() {
+                    if j == 1 && !changed { continue; }
+                    let selected = picked && *button == j;
+                    if selected { c.rect(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), INK, 1.0, true); }
+                    c.outline(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), line_t, ink, if selected { 1.0 } else { 0.55 });
+                    let word = t(key);
+                    let mut font = (BODY_FACE, geo.px(20.0), 400);
+                    let room = geo.s(x1 - x0 - 12.0);
+                    font.1 = ((font.1 as f32 * (room / c.width(word, font).max(1.0)).min(1.0)).floor() as u32).max(8);
+                    let word = c.fitted(word, font, room);
+                    let width = c.width(&word, font);
+                    c.text(geo.x((x0 + x1) / 2.0) - width / 2.0, mid, &word, font, if selected { WHITE } else { ink });
+                }
+                if *capturing { c.outline(geo.x(386.0), mid - geo.s(22.0), geo.x(728.0), mid + geo.s(22.0), line_t, ink, 0.7); }
+            }
+            Line::Heading(title) => {
+                let font = if v.bindings { help_strong } else { heading_font };
+                let title = c.fitted(title, font, geo.s(950.0 - lx0));
+                c.text(geo.x(lx0), geo.y(y0 + 35.0), &title, font, WHITE);
+            }
             Line::Row { label, value, values, control, dim, pending } => {
                 let picked = i == v.picked;
                 let ink = if picked { INK } else if *dim { DIM } else { WHITE };
@@ -1702,7 +1989,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // then the text 39 a line.
     let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
     let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
+    let help_title = c.fitted(&v.help_title, heading_font, geo.s(hx1 - hx0));
+    c.text(geo.x(hx0), geo.y(hy + 35.0), &help_title, heading_font, WHITE);
     c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
     hy += 109.0;
     let step = 39.0;
@@ -1727,6 +2015,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     if !v.notes.is_empty() {
+        if v.bindings {
+            hy += 22.0;
+            c.wrench(geo.x(hx0 + 14.0), geo.y(hy), geo.s(27.0));
+            c.text(geo.x(hx0 + 40.0), geo.y(hy), t("bindings.help.modified"), help_font, WHITE);
+            hy += 35.0;
+        }
         hy += 18.0;
         for note in &v.notes {
             // A line after a tab: plain help under the pink warning, in white.
@@ -1759,33 +2053,33 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.text(geo.x(33.0), mid, &note, f, PINK);
     }
 
-    // Reset the tab? Over all of it.
-    if v.ask_reset {
-        c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
-        let big = (HEAD_FACE, geo.px(80.0), 400);
-        let mut yy = 448.0;
-        for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
-            c.text(geo.x(480.0), geo.y(yy), &l, big, WHITE);
-            yy += 86.0;
-        }
-        let ly = yy - 86.0 + 53.0;
-        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8));
-        let mut ty = ly + 45.0;
-        for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
-            c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
-            ty += 39.0;
-        }
-        let mut right = geo.x(1884.0);
-        right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
-        right -= geo.s(36.0);
-        foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
-    }
     Some((w, h, c.finish()))
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn binding_buttons_select_only_visible_actions() {
+        assert_eq!(binding_button(0, false, RIGHT), 0);
+        assert_eq!(binding_button(0, true, RIGHT), 1);
+        assert_eq!(binding_button(1, true, LEFT), 0);
+        assert_eq!(binding_button(1, false, CONFIRM), 0);
+    }
+
+    #[test]
+    fn grouped_binding_tab_is_separate_from_device_settings() {
+        let state = State {
+            path: std::path::PathBuf::new(), file: super::super::file::File::parse(""),
+            opts: Vec::new(), menu: menu::Menu::default(), manager: None, live: false, applied: false,
+        };
+        let tabs = tabs(&state);
+        assert_eq!(tabs[2].name, "bindings.tab");
+        assert_eq!(rows(&tabs[2]).len(), super::super::bindings::ROWS.len());
+        assert!(tabs[2].sections.iter().any(|s| s.title == "bindings.scene.general"));
+        assert!(tabs[1].sections.iter().all(|s| s.items.iter().all(|i| !matches!(i, Item::Binding(_)))));
+    }
 
     #[test]
     fn untested_tabs() {
@@ -1795,6 +2089,19 @@ pub(super) mod tests {
         assert_eq!(untested_tab("texture_distance_hd_models"), 2);
         assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    #[test]
+    fn the_upscaler_mode_size_is_the_one_the_upscaler_gets() {
+        // A 1920x1080 output at native: every line of the output, not the
+        // 16-line multiple past it (1088) or below it (1072).
+        assert_eq!(upscaler_size((1920, 1080), 1.0), (1920, 1080));
+        assert_eq!(upscaler_size((1920, 1080), 0.5), (960, 544));
+        assert_eq!(upscaler_size((1920, 1080), 2.0 / 3.0), (1280, 720));
+        // Past the lighting's 4096 pixels a side the scale is held, as the
+        // render size holds it.
+        assert_eq!(upscaler_size((5120, 1440), 1.0), (4096, 1152));
+        assert_eq!(upscaler_size((3840, 2160), 1.0), (3840, 2160));
     }
 
     // The input store initializes once per process. Run the named test again
@@ -1933,6 +2240,28 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_upscaler_group_has_the_ray_reconstruction_row_after_the_sharpening() {
+        let tab = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.upscaling").expect("upscaling tab");
+        let rows = tab.1.iter().find(|(title, _)| *title == "look.section.upscaler").map(|(_, keys)| *keys).expect("upscaler group");
+        assert!(rows.ends_with(&["upscaler_sharpening", "ray_reconstruction"]), "{rows:?}");
+        assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == "ray_reconstruction"), "ray_reconstruction is no option");
+        // Its strings are in the catalog (every locale has every English key: `larp_core::i18n`).
+        for key in [
+            "setting.ray_reconstruction.label",
+            "setting.ray_reconstruction.about",
+            "status.rr_off",
+            "status.rr_no_rtx",
+            "status.rr_no_dlss",
+            "status.rr_no_runtime",
+            "status.rr_stopped",
+            "status.rr_on",
+            "status.rr_waiting",
+        ] {
+            assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
+        }
+    }
+
+    #[test]
     fn the_display_tab_has_the_weather_fix_row_and_it_is_an_option() {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
         let section = display.1.iter().find(|(title, _)| *title == "look.section.weather").map(|(_, keys)| *keys);
@@ -1972,8 +2301,9 @@ pub(super) mod tests {
     fn sample(ask_reset: bool) -> View {
         let lines = vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))];
         View {
+            bindings: false,
             layout: ListLayout::new(&lines, 1, 0.0),
-            chinese: false,
+            typography: Typography::Default,
             title: "LARP SETTINGS".into(),
             playtime: Some("Session 0:15   Total 2:30".into()),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
@@ -1999,6 +2329,262 @@ pub(super) mod tests {
                 no: "NO".into(),
             },
         }
+    }
+
+    fn russian_sample() -> View {
+        let typography = Typography::for_language("ru");
+        let lines = vec![
+            Line::Heading(typography.heading("Лимиты памяти")),
+            Line::Row {
+                label: "Лимит памяти для подгрузки".into(),
+                value: "Авто".into(),
+                values: vec!["Авто".into(), "4 ГБ".into(), "6 ГБ".into()],
+                control: Control::Choice,
+                dim: false,
+                pending: false,
+            },
+        ];
+        View {
+            bindings: false,
+            layout: ListLayout::new(&lines, 1, 0.0),
+            typography,
+            title: "НАСТРОЙКИ LARPCITY".into(),
+            playtime: Some("Сеанс 0:15   Всего 2:30".into()),
+            tabs: ["Экран", "Качество", "Кадры", "Масштабирование", "Текстуры", "Память", "Интерфейс"]
+                .map(String::from)
+                .to_vec(),
+            tab: 5,
+            lines,
+            picked: 1,
+            help_title: "Лимит памяти для подгрузки".into(),
+            help_text: "Лимит памяти под подгрузку текстур и геометрии. Меньший лимит экономит видеопамять. Слишком низкий может задержать подгрузку или скрыть часть деталей.".into(),
+            options: vec![("Авто".into(), true), ("4 ГБ".into(), false), ("6 ГБ".into(), false)],
+            choosing: None,
+            notes: Vec::new(),
+            foot_note: None,
+            pad: false,
+            ask_reset: false,
+            see: 20,
+            text: 1.0,
+            words: Words {
+                options: "Варианты".into(),
+                buttons: [
+                    ("Сбросить всё", 'Y'),
+                    ("Сбросить", 'X'),
+                    ("Сменить вкладку", 'T'),
+                    ("Выбрать", 'A'),
+                    ("Назад", 'B'),
+                ]
+                .map(|(w, k)| (w.to_owned(), k)),
+                reset_title: "Сбросить настройки по умолчанию?".into(),
+                reset_text: "Все настройки на этой вкладке будут сброшены к значениям по умолчанию.".into(),
+                yes: "Да".into(),
+                no: "Нет".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn russian_typography_paints_cyrillic() {
+        let heading = (HEAD_FACE, 24, 400);
+        let title = (TITLE_FACE, 37, 400);
+        let body = (BODY_FACE, 20, 400);
+        let ru = Typography::for_language("ru");
+        assert_eq!(ru, Typography::Russian);
+        assert_eq!(ru.heading("Ёмкость"), "Ёмкость");
+        assert_eq!(ru.font(title), (RUSSIAN_FACE, 37, 600));
+        assert_eq!(ru.font(heading), (RUSSIAN_FACE, 24, 600));
+        assert_eq!(ru.font(body), (RUSSIAN_FACE, 20, 400));
+        assert_eq!(Typography::for_language("en").heading("Settings"), "SETTINGS");
+        assert_eq!(Typography::for_language("en").font(heading), heading);
+        assert_eq!(Typography::for_language("zh-Hans").heading("显示"), "显示");
+        assert_eq!(Typography::for_language("zh-Hans").font(heading), (CHINESE_FACE, 24, 400));
+
+        let mut canvas = Canvas::new(240, 40, ru).unwrap();
+        canvas.px().fill(0);
+        let text = "Подгрузка ресурсов";
+        assert!(canvas.width(text, body) > 0.0);
+        canvas.text(0.0, 20.0, text, body, WHITE);
+        assert!(canvas.px().chunks_exact(4).any(|p| p[0] != 0));
+
+        let long_title = "Очень длинный заголовок настройки объёмного тумана и облаков в большом меню".repeat(2);
+        let fitted = canvas.fitted(&long_title, (HEAD_FACE, 35, 600), 220.0);
+        assert!(fitted.ends_with('…'));
+        assert!(canvas.width(&fitted, (HEAD_FACE, 35, 600)) <= 220.0);
+
+        let mut view = russian_sample();
+        view.help_title = long_title;
+        for scale in [1.0, 1.4] {
+            view.text = scale;
+            let (w, h, px) = paint(&view, 1280, 720).unwrap();
+            assert_eq!(px.len(), (w * h) as usize);
+            assert!(px.contains(&[255, 255, 255, 255]));
+        }
+    }
+
+    #[test]
+    fn russian_classic_labels_fit_value_column() {
+        fn unescape_json_str(s: &str, mut idx: usize) -> (String, usize) {
+            let mut out = String::new();
+            while idx < s.len() {
+                let ch = s[idx..].chars().next().unwrap();
+                idx += ch.len_utf8();
+                match ch {
+                    '"' => return (out, idx),
+                    '\\' => {
+                        let esc = s[idx..].chars().next().unwrap();
+                        idx += esc.len_utf8();
+                        match esc {
+                            '"' | '\\' | '/' => out.push(esc),
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            'u' => {
+                                if let Some(hex) = s.get(idx..idx + 4) {
+                                    idx += 4;
+                                    if let Ok(code) = u32::from_str_radix(hex, 16)
+                                        && let Some(u) = char::from_u32(code)
+                                    {
+                                        out.push(u);
+                                    }
+                                }
+                            }
+                            other => out.push(other),
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            (out, idx)
+        }
+
+        const CLASSIC_LABEL_LIMIT: usize = 32; // VALUE_AT (34) - LABEL_AT (2) in menu.rs
+        let ru_json = include_str!("../../../../locales/ru.json");
+        let messages_at = ru_json.find("\"messages\"").expect("messages object");
+        let mut idx = messages_at + ru_json[messages_at..].find('{').expect("{") + 1;
+        let mut labels = HashMap::new();
+        while idx < ru_json.len() {
+            let rest = &ru_json[idx..];
+            let trimmed = rest.trim_start();
+            idx += rest.len() - trimmed.len();
+            if ru_json.as_bytes().get(idx) == Some(&b'}') {
+                break;
+            }
+            if ru_json.as_bytes().get(idx) == Some(&b'"') {
+                let (key, next) = unescape_json_str(ru_json, idx + 1);
+                idx = next;
+                let after_colon = ru_json[idx..].find(':').expect(":");
+                idx += after_colon + 1;
+                let after_ws = &ru_json[idx..];
+                let ws_len = after_ws.len() - after_ws.trim_start().len();
+                idx += ws_len + 1;
+                let (val, next) = unescape_json_str(ru_json, idx);
+                idx = next;
+                if (key.starts_with("setting.") && key.ends_with(".label"))
+                    || matches!(
+                        key.as_str(),
+                        "look.menu_style.label" | "look.share.export.label" | "recommend.row.label" | "look.share.import.label"
+                    )
+                {
+                    labels.insert(key, val);
+                }
+            } else {
+                idx += ru_json[idx..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+
+        for def in crate::settings::SETTINGS {
+            let key = format!("setting.{}.label", def.key);
+            let label = labels.get(&key).unwrap_or_else(|| panic!("missing {key}"));
+            let width = larp_core::i18n::display_width(label);
+            assert!(width < CLASSIC_LABEL_LIMIT, "{key} ({label:?}) is {width} columns >= {CLASSIC_LABEL_LIMIT}");
+        }
+        for (key, label) in &labels {
+            let width = larp_core::i18n::display_width(label);
+            assert!(width < CLASSIC_LABEL_LIMIT, "{key} ({label:?}) is {width} columns >= {CLASSIC_LABEL_LIMIT}");
+        }
+        assert!(larp_core::i18n::display_width("Транспорт с высокой детализацией") >= CLASSIC_LABEL_LIMIT);
+        assert!(larp_core::i18n::display_width("Полное разрешение тумана и облаков") >= CLASSIC_LABEL_LIMIT);
+    }
+
+    /// #5116: the faster painting paints what the pixel at a time did.
+    #[test]
+    fn background_rows_are_the_gradient_at_every_pixel() {
+        for (w, h) in [(64, 36), (300, 701), (1280, 720)] {
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            background(&mut px, w, h, 204);
+            let (fw, fh) = ((w - 1) as f32, (h - 1) as f32);
+            for y in 0..h {
+                let t = y as f32 / fh;
+                let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
+                for x in 0..w {
+                    let col = mix_rgb(l, r, x as f32 / fw);
+                    let i = ((y * w + x) * 4) as usize;
+                    assert_eq!(px[i..i + 4], [col.2, col.1, col.0, 204], "{w}x{h} at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rect_fills_as_each_pixel_put() {
+        let (w, h) = (40, 24);
+        // Whole and part pixels at the edges, opaque and see-through, solid or not, and off
+        // the canvas.
+        let rects = [
+            (0.0, 0.0, 40.0, 24.0, 1.0),
+            (2.3, 1.6, 30.7, 20.2, 1.0),
+            (-5.5, 3.0, 12.25, 9.75, 1.0),
+            (4.0, 4.0, 4.6, 30.0, 1.0),
+            (1.5, 2.5, 38.5, 21.5, 0.6),
+            (10.0, 10.0, 20.0, 12.0, 1.7),
+        ];
+        for solid in [false, true] {
+            for (x0, y0, x1, y1, a) in rects {
+                let start: Vec<u8> = (0..w * h * 4).map(|i| (i * 37 % 251) as u8).collect();
+                let mut c = Canvas::new(w as u32, h as u32, Typography::Default).unwrap();
+                c.px().copy_from_slice(&start);
+                c.rect(x0, y0, x1, y1, PINK, a, solid);
+                let mut want = start.clone();
+                for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
+                    let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
+                    for x in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
+                        let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
+                        let (a, i) = ((a * cx * cy).min(1.0), ((y * w + x) * 4) as usize);
+                        if a <= 0.0 {
+                            continue;
+                        }
+                        let p = &mut want[i..i + 4];
+                        (p[0], p[1], p[2]) = (mix(p[0], PINK.2, a), mix(p[1], PINK.1, a), mix(p[2], PINK.0, a));
+                        if solid {
+                            let old = if p[3] == 0 { 255.0 } else { f32::from(p[3]) };
+                            p[3] = (old + (255.0 - old) * a).round().clamp(1.0, 255.0) as u8;
+                        }
+                    }
+                }
+                assert!(c.px() == want.as_slice(), "rect {x0},{y0} to {x1},{y1} at {a}, solid {solid}");
+            }
+        }
+    }
+
+    #[test]
+    fn finish_gives_rgba_with_gdi_letters_solid() {
+        let mut c = Canvas::new(3, 1, Typography::Default).unwrap();
+        c.px().copy_from_slice(&[1, 2, 3, 0, 10, 20, 30, 204, 7, 8, 9, 255]);
+        assert_eq!(c.finish(), [[3, 2, 1, 255], [30, 20, 10, 204], [9, 8, 7, 255]]);
+        // The same pixels one byte off a word: the byte path gives the same.
+        let mut bytes = vec![0u8; 13];
+        bytes[1..].copy_from_slice(&[1, 2, 3, 0, 10, 20, 30, 204, 7, 8, 9, 255]);
+        let off = &bytes[1..];
+        assert_ne!(off.as_ptr() as usize % 4, 0, "the slice is meant to be off a word");
+        assert_eq!(to_rgba(off), [[3, 2, 1, 255], [30, 20, 10, 204], [9, 8, 7, 255]]);
+    }
+
+    #[test]
+    fn the_reset_question_paints_over_all_of_the_menu() {
+        // What it covers is not painted under it: it is opaque everywhere.
+        let (_, _, px) = paint(&sample(true), 640, 360).unwrap();
+        assert!(px.iter().all(|p| p[3] == 255));
     }
 
     #[test]
@@ -2055,6 +2641,66 @@ pub(super) mod tests {
         assert!(px.iter().any(|p| p[3] == 204));
     }
 
+    fn binding_sample(capturing: bool) -> View {
+        let mut v = sample(false);
+        v.bindings = true;
+        v.typography = Typography::for_language(larp_core::i18n::language());
+        v.title = t("look.title").into();
+        v.tabs = ["look.tab.display", "look.tab.controls", "bindings.tab", "look.tab.hud"].map(|key| t(key).into()).to_vec();
+        v.tab = 2;
+        v.lines = vec![Line::Scene(t("bindings.scene.onfoot").into()), Line::Heading(t("bindings.category.movement").into())];
+        for r in super::super::bindings::ROWS.iter().filter(|r| r.scene == "bindings.scene.onfoot") {
+            v.lines.push(Line::Binding {
+                label: t(r.label).into(), value: if capturing && r.double_tap { String::new() } else { r.display_with(|i| if r.double_tap { "K".into() } else { crate::modules::gameinput::actions::binding_default(i).into() }) },
+                changed: r.double_tap, button: 0, capturing: capturing && r.double_tap,
+            });
+        }
+        v.picked = 6;
+        v.layout = ListLayout::new(&v.lines, v.picked, 0.0);
+        v.help_title = t("bindings.action.sprint").into();
+        v.help_text = format!("{} / {}", t("bindings.scene.onfoot"), t("bindings.category.movement"));
+        v.options.clear();
+        v.notes = ["bindings.help.navigate", "bindings.help.change", "bindings.help.restore", "bindings.help.cancel", "bindings.help.sprint"]
+            .map(|key| format!("\t{}", t(key))).to_vec();
+        v.foot_note = capturing.then(|| t("bindings.listening").into());
+        v.words.buttons[0] = (t("bindings.foot.rows").into(), 'U');
+        v.words.buttons[1] = (t("bindings.foot.buttons").into(), 'L');
+        v
+    }
+
+    #[test]
+    fn paints_binding_rows_with_modified_and_capture_states() {
+        for capture in [false, true] {
+            for text in [1.0, 1.4] {
+                let mut v = binding_sample(capture);
+                v.text = text;
+                for (w, h) in [(1280, 720), (1920, 1080)] {
+                    let (_, _, pixels) = paint(&v, w, h).expect("binding page");
+                    assert_eq!(pixels.len(), (w * h) as usize);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "writes binding UI previews outside the repository"]
+    fn binding_pictures() {
+        let dir = std::env::temp_dir().join("larp-binding-shots");
+        std::fs::create_dir_all(&dir).unwrap();
+        larp_core::i18n::initialize(None);
+        for capture in [false, true] {
+            for scale in [1.0, 1.4] {
+                let mut v = binding_sample(capture);
+                v.text = scale;
+                let (_, _, px) = paint(&v, 1920, 1080).unwrap();
+                let mut ppm = b"P6\n1920 1080\n255\n".to_vec();
+                for p in px { ppm.extend_from_slice(&p[..3]); }
+                let name = format!("bindings-{}-{}-{scale}.ppm", larp_core::i18n::language(), if capture { "capture" } else { "changed" });
+                std::fs::write(std::path::Path::new(&dir).join(name), ppm).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn the_tab_shown_is_solid_on_a_see_through_background() {
         let mut v = sample(false);
@@ -2064,12 +2710,49 @@ pub(super) mod tests {
         assert_eq!(px[(80 * w + 84) as usize], [255; 4]);
     }
 
+    /// How long a painting takes at the window sizes players use (#5116: at 4K it was the
+    /// most of a present), and a checksum of each picture, so a faster painting can be
+    /// shown to paint the same pixels. `cargo test --release -p larp-hle paint_times -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement; run in release with --nocapture"]
+    fn paint_times() {
+        use std::hash::{Hash, Hasher};
+        for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160), (3440, 1440)] {
+            for ask in [false, true] {
+                let v = sample(ask);
+                let mut times: Vec<f64> = (0..15)
+                    .map(|_| {
+                        let at = std::time::Instant::now();
+                        std::hint::black_box(paint(&v, w, h));
+                        at.elapsed().as_secs_f64() * 1000.0
+                    })
+                    .collect();
+                times.sort_by(f64::total_cmp);
+                let (_, _, px) = paint(&v, w, h).unwrap();
+                let mut sum = std::collections::hash_map::DefaultHasher::new();
+                px.hash(&mut sum);
+                println!("{w}x{h} ask_reset={ask}: median {:.2} ms, best {:.2} ms, checksum {:016x}", times[7], times[0], sum.finish());
+            }
+        }
+    }
+
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.
     #[test]
     #[ignore = "writes a picture; run with LARP_MENU_SHOT"]
     fn look_picture() {
         let Some(path) = std::env::var_os("LARP_MENU_SHOT") else { return };
-        let (w, h, px) = paint(&sample(false), 1920, 1080).unwrap();
+        save_picture(&sample(false), path);
+    }
+
+    #[test]
+    #[ignore = "writes a picture; run with LARP_MENU_SHOT"]
+    fn look_picture_russian() {
+        let Some(path) = std::env::var_os("LARP_MENU_SHOT") else { return };
+        save_picture(&russian_sample(), path);
+    }
+
+    fn save_picture(view: &View, path: std::ffi::OsString) {
+        let (w, h, px) = paint(view, 1920, 1080).unwrap();
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for p in px {
             ppm.extend_from_slice(&p[..3]);

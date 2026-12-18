@@ -10,20 +10,24 @@ use std::path::{Path, PathBuf};
 /// translation/replacement, or pipeline blob naming (either runtime-only or
 /// captured directly by `translation_settings()` / `Parts`).
 const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
+    ("affinity", "runtime CPU placement of background pipeline workers"),
     ("askwhy", "stall diagnostics and GPU hang wait reporting"),
     ("barriers", "runtime resource state transition emission on command lists"),
     ("bufobj", "buffer allocation and GPU address placement, not PSO descriptions"),
     ("capture", "runtime frame capture triggers and PIX/RenderDoc markers"),
     ("cardzones", "VRAM heap allocation zone counters and logging"),
+    ("commit_pressure", "runtime Windows system-commit headroom sampler for mip and texture-heap trimming"),
     ("constcheck", "diagnostics-only constant buffer content validation"),
     ("copyback", "runtime GPU-to-CPU staging readbacks"),
     ("copystat", "allocation/copy statistics counters"),
+    ("cullfirst", "runtime-only classification of dependent culling shader pipelines and their skip guard"),
     ("dlss", "upscaler dispatch runtime state, not shader/PSO naming"),
+    ("drivercache", "runtime-only NVIDIA DXCache working-set trimming; memory only, not PSO descriptions"),
     ("finals", "present/final-target tracking and shutdown checks"),
     ("frame", "frame counters, pacing, and present hooks"),
     ("heapfeed", "runtime descriptor copy batching into GPU heaps"),
     ("heaps", "descriptor heap allocation pools, not descriptor limits in translation"),
-    ("host", "calls `set_host_max_wave` once at init (captured via `host_uses_wave32()` in `translation_settings()`) and exposes adapter/driver/capability queries (`nvidia_driver_version()`, `is_nvidia_blackwell()`, `mesh_shaders()`, `depth_bounds()`, `is_amd()`, `native_16bit_ops()`) captured directly in `Parts`"),
+    ("host", "calls `set_host_max_wave` once at init (captured via `host_uses_wave32()` in `translation_settings()`) and `set_host_native16` (captured via `native_f16()` there) and exposes adapter/driver/capability queries (`nvidia_driver_version()`, `is_nvidia_blackwell()`, `mesh_shaders()`, `depth_bounds()`, `is_amd()`, `native_16bit_ops()`) captured directly in `Parts`"),
     ("hostmem", "host-visible upload memory allocator"),
     ("hud_layout", "UI HUD overlay layout metadata"),
     ("hudless", "HUD-less frame capture output routing"),
@@ -31,6 +35,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("loopreport", "diagnostics shader loop-limit telemetry buffer and readback"),
     ("made", "runtime created-resource tracking table"),
     ("memory", "title physical/virtual memory mapping bookkeeping"),
+    ("mesh_rest", "runtime-only rest pipeline bound after mesh draws on Intel; a separate PSO, not part of title pipeline blob identity"),
     ("mips", "streaming mip residency feedback tracking"),
     ("object", "D3D12 COM resource handle wrappers and lifetimes"),
     ("overlay", "debug overlay UI drawing and metrics"),
@@ -41,11 +46,13 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("pickwatch", "diagnostics-only shader/view pick watchpoints"),
     ("pieces", "buffer sub-piece placement tracking"),
     ("pix", "PIX marker emission and DLL detection (also hashed via `dir`)"),
+    ("placedrt", "optional placed render-target heap allocation; resource descriptions are unchanged"),
     ("poolheap", "pooled heap sub-allocator"),
     ("query", "timestamp/occlusion query heap management"),
     ("queue", "command queue submission wrapper"),
     ("regions", "memory region alias tracking"),
     ("residency", "MakeResident / Evict paging manager"),
+    ("rr", "ray reconstruction's G-buffer bind capture and guide conversion at the upscaler dispatch, not shader/PSO naming"),
     ("safecopy", "diagnostics-only safe buffer copy helpers"),
     ("shadow", "title address shadow table bookkeeping"),
     ("shows", "diagnostics-only descriptor inspection formatting"),
@@ -62,6 +69,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("vmcalls", "console VM/guest ABI helper wrappers"),
     ("watch", "diagnostics-only resource watchpoints"),
     ("vramtrace", "diagnostics of the card's memory in use around creations, not their descriptions"),
+    ("wcheap", "write-combined heap ownership and release notifications, not pipeline descriptions"),
 ];
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -570,10 +578,13 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         ("set_view_heap_limit", "view_heap_limit"),
         ("set_view_title_limit", "view_title_limit"),
         ("set_host_max_wave", "host_uses_wave32"),
+        ("set_host_native16", "native_f16"),
         ("set_host_nvidia", "host_nvidia"),
         ("set_host_amd", "bvh_fences_enabled"),
         ("set_single_return", "single_return"),
         ("set_ps_keep_waterfall_default", "ps_keep_waterfall_enabled"),
+        ("set_emulate_barycentrics", "barycentrics_emulated"),
+        ("set_host_intel", "host_is_intel"),
     ]);
     let manifest_text = std::fs::read_to_string(src.join("pipeline/manifest.rs")).unwrap();
     let manifest_code = strip_comments_and_strings(&manifest_text);
@@ -581,20 +592,28 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         .split_once("fn translation_settings()")
         .map(|(_, rest)| rest)
         .expect("translation_settings() in manifest.rs");
-    let (settings, settings_for) = settings
-        .split_once("\nfn translation_settings_for(")
-        .expect("translation_settings_for() in manifest.rs");
-    let (settings_for, _) = settings_for
-        .split_once("\nfn ")
-        .expect("function after translation_settings_for() in manifest.rs");
+    let (settings, _) = settings.split_once("\nfn ").expect("function after translation_settings()");
+    assert!(settings.contains("crate::shader_cache::settings_digest()"));
+
+    let cache_text = std::fs::read_to_string(src.join("shader_cache.rs")).unwrap();
+    let cache_code = strip_comments_and_strings(&cache_text);
+    let (_, hash) = cache_code.split_once("fn hash_settings(").expect("hash_settings() in shader_cache.rs");
+    let (hash, _) = hash.split_once("\nfn ").expect("function after hash_settings()");
+    let (_, capture) = cache_code
+        .split_once("fn with_current_settings<")
+        .expect("with_current_settings() in shader_cache.rs");
+    let (capture, _) = capture
+        .split_once("\npub(crate) fn settings_digest(")
+        .expect("settings_digest() in shader_cache.rs");
 
     for setter in &setters {
         let getter = expected_getters
             .get(setter.as_str())
             .unwrap_or_else(|| panic!("untracked `larp_shader::emit::{setter}` call in larp-gpu"));
         assert!(
-            settings.contains(getter) || settings_for.contains(getter),
-            "`translation_settings()` must hash `{getter}` for `{setter}`"
+            capture.contains(&format!("larp_shader::emit::{getter}()"))
+                && hash.contains(&format!("settings.{getter}")),
+            "shared translation settings must capture and hash `{getter}` for `{setter}`"
         );
     }
     assert!(

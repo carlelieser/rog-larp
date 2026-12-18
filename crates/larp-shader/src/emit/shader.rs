@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, FxHashMap, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
 #[cfg(test)]
@@ -107,10 +107,16 @@ pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
 /// that says its bytes lie in title memory the card reads in place, in the
 /// form of [`CONSTANTS_IN_HEAP`]: the view's first byte is at the offset in
 /// the dword's low 28 bits, in units of 16 bytes, of the raw view at heap
-/// slot [`heap_view_slot`]. The view has no end there: a read past its
-/// bytes reads what lies after them in the title's memory. At no entry of
+/// slot [`heap_view_slot`], and [`BYTES_PLACE`] steps of 4 bytes into that
+/// unit. The view has no end there: a read past its bytes reads what lies
+/// after them in the title's memory. At no entry of
 /// [`super::HostShader::slot_views`].
 pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
+
+/// The bits of a [`BYTES_IN_HEAP`] dword that say how many steps of 4 bytes
+/// into its first 16-byte unit the view's bytes begin. Clear in a
+/// [`CONSTANTS_IN_HEAP`] dword: constants begin on 16 bytes.
+pub const BYTES_PLACE: u32 = 0x3000_0000;
 
 /// The most bytes the view at [`heap_view_slot`] may show: a list's dword
 /// names an offset in 28 bits of 16 bytes ([`CONSTANTS_IN_HEAP`]), and the
@@ -227,6 +233,7 @@ pub const USER_ZERO: u32 = 0x10a;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    pub const MIN_PRECISION: u64 = 1 << 5;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
@@ -342,6 +349,8 @@ pub(crate) struct Shader {
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
+    // A definition in one arm need not dominate a sample in another.
+    sampler_handles: FxHashMap<(usize, u32, bool), V>,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
@@ -440,6 +449,7 @@ impl Shader {
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
+            sampler_handles: FxHashMap::default(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
@@ -460,12 +470,19 @@ impl Shader {
     /// then requires waves of 32 and declares half the console's threads, in one row (a
     /// width that is a multiple of the wave size, so the host fills its waves). A group of
     /// several console waves gets one dword of group memory, from which its host waves take
-    /// their console wave's number behind a group barrier of `mode` in the entry block.
+    /// their console wave's number behind a group barrier of `mode` in the entry block, and
+    /// can have no other group memory. A group of one console wave may have it: that group is
+    /// one host wave, which holds all of the wave's lanes.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let no_memory = self.lds_dwords == 0 && self.lds.is_none();
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 && (no_memory || g == 64) => g,
+            _ => {
+                return Err(
+                    "lane pairs: not a compute program of whole 64-lane waves, with group memory only in one wave",
+                );
+            }
         };
         let counter = if group > 64 {
             self.lds_dwords = 1;
@@ -731,6 +748,11 @@ impl Shader {
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+        let comparison = self.cmp_samplers >> n & 1 != 0;
+        let key = (block, n, comparison);
+        if let Some(&handle) = self.sampler_handles.get(&key) {
+            return handle;
+        }
         let bind = [
             self.m.i32(n),
             self.m.i32(n),
@@ -747,12 +769,10 @@ impl Shader {
             217,
             &[bind, i, f],
         );
-        let cmp = if self.cmp_samplers >> n & 1 != 0 {
-            0x8000
-        } else {
-            0
-        };
-        self.annotate(block, h, 14 | cmp, 0)
+        let cmp = if comparison { 0x8000 } else { 0 };
+        let handle = self.annotate(block, h, 14 | cmp, 0);
+        self.sampler_handles.insert(key, handle);
+        handle
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
@@ -917,6 +937,44 @@ impl Shader {
         self.m.narrow_f16(block, v)
     }
 
+    /// On waves of 32 (NVIDIA, Intel): a mesh shader of 64, 96 or 128 lanes
+    /// whose lanes never meet (no LDS, barriers, quad or wave exchanges but
+    /// `waveReadLaneFirst`, no memory writes) runs as one wave of 32 that
+    /// takes the lanes 32 at a time ([`super::bitcode::Module::fold_mesh_wave32`]),
+    /// each pass the lanes one wave of the group had. A group then holds one
+    /// wave, not four: on an RTX 4080 at the marina, -0.8 ms a frame on main
+    /// (-0.3 ms with other open performance changes applied).
+    pub(crate) fn try_fold_mesh_wave32(&mut self) -> bool {
+        // On an Intel host only; every other host keeps the mesh program's own group.
+        if !super::host_uses_wave32() || !super::host_is_intel() {
+            return false;
+        }
+        let Some(mesh) = self.mesh else {
+            return false;
+        };
+        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+            return false;
+        }
+        if self.wave_size.is_some_and(|w| w != 32) {
+            return false;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return false;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return false;
+        }
+        let passes = threads / 32;
+        if self.m.fold_mesh_wave32(passes, self.t.i32) {
+            self.threads = Some([32, 1, 1]);
+            #[cfg(test)]
+            MESH_FOLDS.set(MESH_FOLDS.get() + 1);
+            true
+        } else {
+            false
+        }
+    }
+
     /// The finished container.
     pub fn finish(self) -> Vec<u8> {
         self.finish_with_exits(None).0
@@ -930,11 +988,12 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.optimise(passes);
+            self.m.optimise_shader(passes, self.mesh.is_some(), super::shader_d2());
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::MIN_PRECISION | flags::NATIVE_16BIT, used.native_16bit),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -944,6 +1003,13 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+            if used.native_16bit {
+                self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+            }
+        } else if self.m.usage().native_16bit {
+            self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+        } else {
+            self.flags &= !(flags::MIN_PRECISION | flags::NATIVE_16BIT);
         }
         #[cfg(test)]
         LISTING.with(|l| l.replace(self.m.listing()));
@@ -954,6 +1020,13 @@ impl Shader {
         let moved = self.m.join_exits(pixel && defer, single);
         if moved != 0 {
             larp_tracy::message!("LARP_DEFER_DISCARDS moved {} discard calls", moved);
+        }
+        // After the clean-up passes and before the metadata and PSV0, which
+        // name the group size the fold may change. The fold removes the last
+        // call of a declaration the clean-up kept (the thread index in the
+        // group), which the validator refuses unused.
+        if self.try_fold_mesh_wave32() {
+            self.m.drop_unused_functions();
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1301,6 +1374,9 @@ impl Shader {
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
         }
+        if self.flags & flags::NATIVE_16BIT != 0 {
+            features |= 0x4_0000;
+        }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
         }
@@ -1413,6 +1489,22 @@ impl Shader {
 mod tests {
     use super::*;
     use crate::emit::lower::{heap_first_lane_for, with_lane_pairs};
+
+    #[test]
+    fn micro_sampler_reuse_is_local_to_block_index_and_comparison_kind() {
+        let mut s = Shader::new(true);
+        let e = s.entry;
+        let other = s.m.new_block();
+        let a = s.sampler_handle(e, 2);
+        let b = s.sampler_handle(e, 3);
+        assert_ne!(a, b);
+        assert_ne!(s.sampler_handle(other, 2), a);
+        assert_eq!(s.sampler_handle(e, 2), a);
+        s.cmp_samplers |= 1 << 2;
+        let cmp = s.sampler_handle(e, 2);
+        assert_ne!(a, cmp);
+        assert_eq!(s.sampler_handle(e, 2), cmp);
+    }
 
     /// Pure decision table for `LARP_HEAP_FIRST_LANE`: the rule with the AMD
     /// Windows defaults off (the table) and on (after it); asked for, as asked.
@@ -1651,4 +1743,212 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let out = f();
     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many mesh shaders [`Shader::try_fold_mesh_wave32`] folded on this thread, for tests.
+    pub(crate) static MESH_FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod mesh_fold_tests {
+    use super::*;
+    use super::super::bitcode::Term;
+
+    #[test]
+    fn a_mesh_whose_lanes_never_meet_folds_to_one_wave_of_32() {
+        use super::super::lower::TEST_HOST_WAVE32;
+        struct ResetWave(Option<bool>);
+        impl Drop for ResetWave {
+            fn drop(&mut self) {
+                TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _guard = ResetWave(TEST_HOST_WAVE32.replace(Some(true)));
+        struct ResetIntel(Option<bool>);
+        impl Drop for ResetIntel {
+            fn drop(&mut self) {
+                super::super::lower::TEST_HOST_INTEL.set(self.0);
+            }
+        }
+        let _intel = ResetIntel(super::super::lower::TEST_HOST_INTEL.replace(Some(true)));
+
+        let make_mesh = |out_rows: u32, with_lds: bool, with_barrier: bool, with_quad: bool, with_uav_store: bool| {
+            let mut s = Shader::new(false);
+            s.threads = Some([128, 1, 1]);
+            s.mesh = Some(Mesh {
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+            });
+            for row in 0..out_rows {
+                s.outputs.push(SigElement {
+                    name: if row == 0 { "SV_Position".into() } else { "TEXCOORD".into() },
+                    index: if row == 0 { 0 } else { row - 1 },
+                    kind: if row == 0 { 3 } else { 0 },
+                    comp: 9,
+                    interp: 0,
+                    row: Some(row),
+                    col: 0,
+                    cols: 4,
+                    usage: 0xF,
+                    half: false,
+                });
+            }
+            if with_lds {
+                s.lds_dwords = 16;
+                let _ = s.lds();
+            }
+            let b = s.entry;
+            let void = s.t.void;
+            let i32t = s.t.i32;
+            let c128 = s.m.i32(128);
+            s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[c128, c128]);
+            let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            if with_barrier {
+                let m9 = s.m.i32(9);
+                s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[m9]);
+            }
+            if with_quad {
+                let lane0 = s.m.i32(0);
+                let _ = s.op(b, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[tid, lane0]);
+            }
+            if with_uav_store {
+                let uav = s.root_uav_handle(0);
+                let zero = s.m.i32(0);
+                let undef = s.m.undef(i32t);
+                let mask = s.m.i8(1);
+                let align = s.m.i32(4);
+                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, undef, tid, undef, undef, undef, mask, align]);
+            }
+            let z = s.m.i32(0);
+            let zero_f = s.m.f32(0);
+            for col in 0..4u8 {
+                let col = s.m.i8(col);
+                let args = [z, z, col, zero_f, tid];
+                s.op(b, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &args);
+            }
+            s.op(b, "emitIndices", Attr::NoUnwind, void, 169, &[tid, z, z, z]);
+            s.m.terminate(b, Term::Ret);
+            s
+        };
+        // Every row the 32 lanes write over their passes: each of the 128 exactly once,
+        // as the vertex of its SV_Position and as its primitive.
+        let rows_written = |s: &Shader| {
+            let mut vertices = Vec::new();
+            let mut primitives = Vec::new();
+            for lane in 0..32 {
+                for (code, row) in s.m.mesh_rows_of_lane(lane) {
+                    if code == 171 {
+                        vertices.push(row);
+                    } else {
+                        primitives.push(row);
+                    }
+                }
+            }
+            vertices.sort_unstable();
+            vertices.dedup();
+            primitives.sort_unstable();
+            (vertices, primitives)
+        };
+        let validate = |dxil: Vec<u8>, what: &str| {
+            use super::super::validator::Validator;
+            if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+                let mut copy = dxil;
+                v.validate(&mut copy)
+                    .unwrap_or_else(|e| panic!("{what}: DXIL validation failed: {e:?}"));
+            }
+        };
+
+        // 0. Waves of 32 on a host other than Intel's (NVIDIA): left as it is.
+        super::super::lower::TEST_HOST_INTEL.set(Some(false));
+        let mut s_other = make_mesh(1, false, false, false, false);
+        assert!(!s_other.try_fold_mesh_wave32());
+        assert_eq!(s_other.threads, Some([128, 1, 1]));
+        super::super::lower::TEST_HOST_INTEL.set(Some(true));
+
+        // 1. Waves of 64 (AMD): left as it is.
+        TEST_HOST_WAVE32.set(Some(false));
+        let mut s_wave64 = make_mesh(1, false, false, false, false);
+        assert!(!s_wave64.try_fold_mesh_wave32());
+        assert_eq!(s_wave64.threads, Some([128, 1, 1]));
+        TEST_HOST_WAVE32.set(Some(true));
+
+        // 2. Waves of 32: folds, whatever its outputs' size.
+        for rows in [1, 9, 16] {
+            let mut s = make_mesh(rows, false, false, false, false);
+            assert!(s.try_fold_mesh_wave32(), "{rows} rows");
+            assert_eq!(s.threads, Some([32, 1, 1]));
+            let (counts_b0, counts_all, flat_calls, reached) = s.m.mesh_fold_summary();
+            assert_eq!((counts_b0, counts_all), (1, 1), "setMeshOutputCounts once, in block 0");
+            assert_eq!(flat_calls, 1, "flattenedThreadIdInGroup once, in block 0");
+            assert!(reached >= 4, "entry, loop header, body, latch, exit");
+            let (vertices, primitives) = rows_written(&s);
+            let all: Vec<i64> = (0..128).collect();
+            assert_eq!(vertices, all, "{rows} rows: each pass writes its own 32 vertices");
+            assert_eq!(primitives, all, "{rows} rows: each primitive exactly once");
+            let dxil = s.finish();
+            assert!(!dxil.is_empty());
+            validate(dxil, "folded");
+        }
+
+        // The control: unfolded, one lane writes only its own row.
+        let unfolded = make_mesh(1, false, false, false, false);
+        let five = vec![(171, 5), (171, 5), (171, 5), (171, 5), (169, 5)];
+        assert_eq!(unfolded.m.mesh_rows_of_lane(5), five);
+        validate(unfolded.finish(), "unfolded");
+
+        // An early return beside waveReadLaneFirst: refused (the returning lane could start
+        // its next pass before the others reconverge). Without waveReadLaneFirst it folds.
+        let early_return = |read_first: bool| {
+            let mut s = make_mesh(1, false, false, false, false);
+            let i32t = s.t.i32;
+            let entry = s.entry;
+            let tid = s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            if read_first {
+                let _ = s.op(entry, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[tid]);
+            }
+            // entry: if tid < 64 { early: ret } else { rest: ret }
+            assert!(matches!(s.m.term(entry), Some(Term::Ret)), "the fixture ends in Ret");
+            let rest = s.m.new_block();
+            let early = s.m.new_block();
+            let k64 = s.m.i32(64);
+            let low = s.m.cmp(entry, super::super::bitcode::pred::IULT, tid, k64);
+            s.m.terminate(entry, Term::CondBr(low, early, rest));
+            s.m.terminate(early, Term::Ret);
+            s.m.terminate(rest, Term::Ret);
+            s
+        };
+        let mut refused = early_return(true);
+        assert!(!refused.try_fold_mesh_wave32(), "early return + waveReadLaneFirst: no fold");
+        assert_eq!(refused.threads, Some([128, 1, 1]));
+        let mut folds = early_return(false);
+        assert!(folds.try_fold_mesh_wave32(), "an early return alone still folds");
+
+        // 3. Never folded: LDS, barrier, quad ops, UAV stores,
+        //    stateful RayQuery intrinsics, and WaveSize(64) declarations must all be rejected.
+        let mut bad_rayquery = make_mesh(1, false, false, false, false);
+        {
+            let b = bad_rayquery.entry;
+            let i32t = bad_rayquery.t.i32;
+            let zero = bad_rayquery.m.i32(0);
+            // Insert allocateRayQuery (178, Effect::Writes) before Ret.
+            let _ = bad_rayquery.op(b, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[zero]);
+        }
+        let mut bad_wave64 = make_mesh(1, false, false, false, false);
+        bad_wave64.wave_size = Some(64);
+
+        for (label, mut bad) in [
+            ("lds", make_mesh(1, true, false, false, false)),
+            ("barrier", make_mesh(1, false, true, false, false)),
+            ("quad", make_mesh(1, false, false, true, false)),
+            ("uav_store", make_mesh(1, false, false, false, true)),
+            ("allocateRayQuery", bad_rayquery),
+            ("wave_size_64", bad_wave64),
+        ] {
+            assert!(!bad.try_fold_mesh_wave32(), "{label} mesh must NEVER fold to LS=32");
+            assert_eq!(bad.threads, Some([128, 1, 1]), "{label} must preserve threads=[128,1,1]");
+        }
+    }
 }

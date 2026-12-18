@@ -36,10 +36,15 @@ macro_rules! eprintln {
 }
 
 mod submitzones;
+mod ahead;
 pub mod framewaits;
 mod adaptive;
 #[cfg(feature = "aftermath")]
 mod aftermath;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod affinity;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use affinity::set_preload_cores;
 mod allocators;
 mod askwhy;
 mod texheap;
@@ -49,7 +54,10 @@ mod pix;
 mod made;
 mod heaps;
 mod sparse;
+mod admission;
 pub mod cardmem;
+mod commit_pressure;
+mod drivercache;
 mod hostmem;
 mod vkqueue;
 mod poolheap;
@@ -121,12 +129,14 @@ mod host;
 pub mod norays;
 pub mod nvapi;
 mod indirect;
+mod mesh_rest;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
 pub mod overlay;
 mod output_mode;
+mod cullfirst;
 pub mod pipeline;
 mod primitive;
 pub mod query;
@@ -139,6 +149,7 @@ mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+pub mod rr;
 mod rt;
 mod sampler;
 mod sessionwatch;
@@ -159,6 +170,7 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
+pub mod nvheap;
 pub mod tdr;
 mod texture;
 mod titleviews;
@@ -171,17 +183,20 @@ mod vramtrace;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+mod work_queue;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, alt_enter, device_removed, dispatch_presenter_message, erase_background,
-    is_title_window, log_removal_context, on_alt_enter, on_every_report, on_failure,
-    on_frame_thread, on_presenter_message, on_report, on_wine, presentation_hwnd, set_borderless,
+    WindowMessageHandler, alt_enter, apply_host_native16, device_removed, dispatch_presenter_message,
+    erase_background, forget_title_window, is_noted_title_window, is_title_window, log_removal_context,
+    native16_env_override, note_title_window, on_alt_enter, on_every_report, on_failure, on_frame_thread,
+    on_presenter_message, on_report, on_wine, presentation_hwnd, probe_device_native16, set_borderless,
     window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
+pub use drivercache::shutdown as shutdown_driver_cache_trim;
 pub use titleviews::title_memory_view;
 
 #[doc(hidden)]

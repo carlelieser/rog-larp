@@ -38,6 +38,7 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod own_log;
 mod pieces;
 mod recommend;
 mod run;
@@ -60,6 +61,73 @@ fn open_shader_replacements() -> Result<()> {
     larp_gpu::shader_replace::open(built).map_err(anyhow::Error::msg)
 }
 
+// Verified against bundled libmimalloc-sys-0.1.49 v3 (`mimalloc/v3/include/mimalloc.h`);
+// requires mimalloc v3 (not `v2`, where `_mi_option_last == 38`).
+const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: std::ffi::c_int = 40;
+const PURGE_DELAY_MS: std::ffi::c_long = 200;
+
+unsafe extern "C" {
+    fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+    #[cfg(test)]
+    fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+}
+
+static MIMALLOC_TUNED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+fn ensure_mimalloc_tuned() {
+    if MIMALLOC_TUNED.load(std::sync::atomic::Ordering::Acquire) == 2 {
+        return;
+    }
+    init_mimalloc_tuning();
+}
+
+#[cold]
+fn init_mimalloc_tuning() {
+    use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
+    if MIMALLOC_TUNED.compare_exchange(0, 1, AcqRel, Acquire).is_ok() {
+        // SAFETY: `mi_option_set_default` does not allocate and preserves explicit `MIMALLOC_*` env overrides.
+        unsafe {
+            mi_option_set_default(MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS);
+            mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        }
+        MIMALLOC_TUNED.store(2, Release);
+    } else {
+        while MIMALLOC_TUNED.load(Acquire) != 2 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+struct TunedMiMalloc;
+
+// SAFETY: `ensure_mimalloc_tuned` completes before delegating to `mimalloc::MiMalloc`, whose `GlobalAlloc` contract is preserved.
+unsafe impl std::alloc::GlobalAlloc for TunedMiMalloc {
+    #[inline]
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        ensure_mimalloc_tuned();
+        unsafe { mimalloc::MiMalloc.alloc(layout) }
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        ensure_mimalloc_tuned();
+        unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        ensure_mimalloc_tuned();
+        unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) }
+    }
+}
+
 /// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
 /// bundles it with its default features), whose per-thread heaps keep the
 /// translation workers and the recording threads from queueing on the
@@ -72,13 +140,12 @@ fn open_shader_replacements() -> Result<()> {
 /// no fixed address, only a hint from 2 TiB up that falls back to an
 /// address the OS picks when that range is taken, so its blocks normally
 /// lie above 2^40 as the system heap's do: the same exposure, not a
-/// guarantee. Freed pages are scheduled for decommit once
-/// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
-/// is checked while the allocator runs or collects, so idle time alone
-/// does not promise the memory back.
+/// guarantee. `TunedMiMalloc` sets defaults `MI_OPTION_PURGE_DELAY = 200` ms
+/// and `MI_OPTION_PAGE_COMMIT_ON_DEMAND = 1` before the first allocation
+/// (while preserving explicit `MIMALLOC_*` environment overrides).
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static HEAP: TunedMiMalloc = TunedMiMalloc;
 
 /// In diagnostics builds every block of ours is counted on its way to
 /// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
@@ -87,7 +154,7 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// included), leave their allocator uncounted and those counters at zero.
 #[cfg(feature = "diagnostics")]
 #[global_allocator]
-static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+static HEAP: larp_gpu::Counting<TunedMiMalloc> = larp_gpu::Counting(TunedMiMalloc);
 
 #[derive(Parser)]
 #[command(
@@ -205,8 +272,13 @@ enum Command {
         title_args: Vec<String>,
     },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
-    /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
-    Config,
+    /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`), resolved without creating
+    /// directories.
+    Config {
+        /// Print only this resolved path, alone on one line, for scripts.
+        #[arg(long, value_enum, value_name = "KEY")]
+        get: Option<ConfigKey>,
+    },
     /// Show the settings that work best on this PC (card, memory, processor,
     /// display) beside what is set now, each with its reason. Changes nothing
     /// unless `--apply` is given.
@@ -298,12 +370,73 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelaunchState {
+    Ready,
+    Unconfirmed { disabled_zone_trace: bool },
+}
+
+fn prepare_relaunch(
+    is_run: bool,
+    wait_previous: impl FnOnce() -> bool,
+    disable_zone_trace: impl FnOnce() -> bool,
+) -> RelaunchState {
+    if !is_run || wait_previous() {
+        return RelaunchState::Ready;
+    }
+    let disabled_zone_trace = disable_zone_trace();
+    RelaunchState::Unconfirmed {
+        disabled_zone_trace,
+    }
+}
+
 fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let is_run = matches!(cli.command, Command::Run { .. });
+    // Wait for any relaunched predecessor before `own_log::keep()` or trace/log
+    // startup so the child cannot race on `logs\play.log` or truncate a shared
+    // `LARP_ZONE_TRACE` file; if exit is not confirmed, drop `LARP_ZONE_TRACE`.
+    let relaunch_state = prepare_relaunch(
+        is_run,
+        larp_hle::modules::lifecycle::wait_for_previous,
+        || {
+            let had_trace = std::env::var_os("LARP_ZONE_TRACE").is_some();
+            // SAFETY: single-threaded startup before logging, Tracy, or title threads read the env.
+            unsafe { std::env::remove_var("LARP_ZONE_TRACE") };
+            had_trace
+        },
+    );
+    // Read first (it loads no Direct3D 12): a run started by itself (as Steam
+    // starts it), with no launcher to keep the log, keeps it in the package's
+    // logs\play.log as the launchers do, from its first line on.
+    if is_run {
+        own_log::keep();
+    }
     agility::choose();
     larp_core::logging::init();
+    if let RelaunchState::Unconfirmed { disabled_zone_trace } = relaunch_state {
+        if disabled_zone_trace {
+            tracing::warn!(
+                "relaunch: predecessor exit was not confirmed; disabling shared LARP_ZONE_TRACE output for this run"
+            );
+        } else {
+            tracing::warn!(
+                "relaunch: predecessor exit was not confirmed; continuing launch without waiting longer"
+            );
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    let _trace = {
+        struct Flush;
+        impl Drop for Flush {
+            fn drop(&mut self) {
+                larp_tracy::flush();
+            }
+        }
+        Flush
+    };
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -360,16 +493,31 @@ fn main() -> Result<()> {
             // consumed here, before the title: it forces Safe Mode once for
             // this exact executable. A marker from another build, or a
             // truncated/corrupt one, is cleared and does not.
-            let cache_dir = larp_core::Config::load()?.cache_dir;
+            let cache_dir = larp_core::Config::load()?.effective_cache_dir().to_path_buf();
             let marker = execute
                 .then(|| safe_mode::CrashMarker::new(&cache_dir, &exe))
                 .flatten();
-            let previous_crash = marker
+            let marker_asked = marker
                 .as_ref()
                 .is_some_and(safe_mode::CrashMarker::take_previous);
             let (env_safe, env_strict) = safe_mode::from_env();
-            let safe_requested = safe || safe_strict || env_safe || env_strict || previous_crash;
-            let strict_requested = safe_strict || env_strict;
+            // `LARP_SAFE_MODE=0` refuses the automatic Safe Mode the marker
+            // asks for (#6366): a run killed under Proton leaves the marker,
+            // and nothing could refuse the start that follows. The marker is
+            // consumed either way, so a refused start clears it.
+            let auto_refused = safe_mode::refuses_auto_from_env();
+            if marker_asked && auto_refused {
+                tracing::warn!(
+                    "safe mode: LARP_SAFE_MODE=0 refused the automatic Safe Mode request from the previous \
+                     crash marker; explicit safe-mode requests still apply"
+                );
+            }
+            let previous_crash = marker_asked && !auto_refused;
+            let safe_mode::Requests {
+                safe_requested,
+                strict_requested,
+                safe_asked,
+            } = safe_mode::requests(safe, safe_strict, env_safe, env_strict, previous_crash);
             let (console, stream_budget, card_budget) = if safe_requested {
                 let mut plan = safe_mode::plan(
                     safe_requested,
@@ -378,8 +526,13 @@ fn main() -> Result<()> {
                     safe_mode::Given { console, stream_budget, card_budget },
                 );
                 if previous_crash {
-                    plan = plan.from_previous_crash();
+                    plan = plan.from_previous_crash(safe_asked);
                 }
+                let optiscaler = fgtools::found()
+                    .optiscaler
+                    .as_ref()
+                    .and_then(|(dll, ini)| safe_mode::OptiScalerBeside::of(dll, ini.as_ref()));
+                plan = plan.with_optiscaler(optiscaler);
                 safe_mode::apply(&plan);
                 (plan.console, plan.stream_budget, plan.card_budget)
             } else {
@@ -405,16 +558,13 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             let read = nvprofile::startup_heap(own);
             #[cfg(not(windows))]
-            let read: Option<(Option<u32>, bool)> = None;
-            larp_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
+            let read: Option<larp_hle::settings::HeapRead> = None;
+            larp_hle::settings::shader_heap_is(read.clone(), own_exe.as_deref());
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(
-                    read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),
-                    own_exe.as_deref(),
-                );
+                advisor::check(read.as_ref(), own_exe.as_deref());
                 mods::load_all(host);
             }
             // Armed only for an executing run; `run` returning (Ok or Err)
@@ -427,6 +577,8 @@ fn main() -> Result<()> {
             if let Some(marker) = &marker {
                 marker.arm_for_run();
             }
+            #[cfg(feature = "diagnostics")]
+            larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(larp_tracy::flush));
             let result = run::run(
                 &exe,
                 unimplemented,
@@ -445,12 +597,12 @@ fn main() -> Result<()> {
         Command::Recommend { exe, apply } => {
             #[cfg(windows)]
             // The effective profile of this larp.exe by its full path, as at start (#4313).
-            let heap = nvprofile::startup_heap(nvprofile::own_path()).map(|(mb, _)| mb);
+            let heap = nvprofile::startup_heap(nvprofile::own_path());
             #[cfg(not(windows))]
             let heap = None;
             recommend::run(exe.as_deref(), apply, heap)
         }
-        Command::Config => show_config(),
+        Command::Config { get } => show_config(get),
         Command::ZipLogs { play_log } => ziplogs::run(play_log.as_deref()),
         Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
@@ -489,7 +641,16 @@ fn main() -> Result<()> {
                     allow_existing_profile,
                 };
                 let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
-                nvprofile::install(&opts, &names)
+                let installed = nvprofile::install(&opts, &names);
+                if let Err(error) = &installed
+                    && error.downcast_ref::<nvprofile::ExistingProfileRefused>().is_some()
+                {
+                    // Its own exit code, for the settings menu, which runs
+                    // this hidden and cannot read the message.
+                    eprintln!("Error: {error:?}");
+                    std::process::exit(larp_hle::settings::NV_PROFILE_EXISTING_PROFILE_EXIT as i32);
+                }
+                installed
             } else {
                 nvprofile::status(&exes)
             }
@@ -499,8 +660,63 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    use super::{
+        Cli, Command, ConfigKey, RelaunchState, config_get_path, describe_game_dir,
+        parse_budget_mb, prepare_relaunch, resolved_pipelines, title_profile_paths,
+    };
     use clap::Parser;
+
+    #[test]
+    fn relaunch_wait_disables_zone_trace_only_when_run_predecessor_is_unconfirmed() {
+        let mut waited = false;
+        let mut disabled = false;
+        assert_eq!(
+            prepare_relaunch(
+                false,
+                || {
+                    waited = true;
+                    false
+                },
+                || {
+                    disabled = true;
+                    true
+                },
+            ),
+            RelaunchState::Ready
+        );
+        assert!(!waited);
+        assert!(!disabled);
+
+        let mut disabled = false;
+        assert_eq!(
+            prepare_relaunch(
+                true,
+                || true,
+                || {
+                    disabled = true;
+                    true
+                },
+            ),
+            RelaunchState::Ready
+        );
+        assert!(!disabled);
+
+        assert_eq!(
+            prepare_relaunch(true, || false, || true),
+            RelaunchState::Unconfirmed {
+                disabled_zone_trace: true
+            }
+        );
+        assert_eq!(
+            prepare_relaunch(true, || false, || false),
+            RelaunchState::Unconfirmed {
+                disabled_zone_trace: false
+            }
+        );
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
@@ -672,6 +888,75 @@ mod tests {
     }
 
     #[test]
+    fn config_get_parses_all_keys_and_resolves_effective_fallback_paths() {
+        for (arg, expected) in [
+            ("cache_dir", ConfigKey::CacheDir),
+            ("data_dir", ConfigKey::DataDir),
+            ("pipelines", ConfigKey::Pipelines),
+        ] {
+            let parsed = Cli::try_parse_from(["larp", "config", "--get", arg]).unwrap();
+            assert!(matches!(parsed.command, Command::Config { get: Some(k) } if k == expected));
+        }
+        assert!(Cli::try_parse_from(["larp", "config", "--get", "cache"]).is_err());
+
+        let root = std::env::temp_dir().join(format!("larp-main-config-get-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let blocked = root.join("Game.larp-cache");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let fallback = root.join("user-cache");
+        let data_dir = root.join("data");
+        let cfg = larp_core::Config {
+            cache_dir: blocked.clone(),
+            cache_fallback: Some(fallback.clone()),
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            config_get_path(&cfg, ConfigKey::CacheDir, None, None, None),
+            fallback
+        );
+        assert_eq!(
+            config_get_path(&cfg, ConfigKey::DataDir, None, None, None),
+            data_dir
+        );
+        assert_eq!(
+            config_get_path(&cfg, ConfigKey::Pipelines, None, None, None),
+            fallback.join("pipelines")
+        );
+
+        let override_dir = root.join("custom-pso");
+        let override_str = override_dir.to_string_lossy().into_owned();
+        let ini_path = root.join("7952987A").join("settings.ini");
+        assert_eq!(
+            config_get_path(
+                &cfg,
+                ConfigKey::Pipelines,
+                None,
+                Some(override_str.as_str()),
+                Some(&ini_path),
+            ),
+            override_dir
+        );
+        assert!(!override_dir.exists(), "config --get must not create override dir");
+
+        let blocked_str = blocked.to_string_lossy().into_owned();
+        let (dir, _, rejected) = resolved_pipelines(
+            &cfg,
+            Some(OsStr::new(&blocked_str)),
+            None,
+            None,
+        );
+        assert_eq!(dir, fallback.join("pipelines"));
+        assert_eq!(rejected, Some(blocked));
+        assert!(!fallback.exists(), "config --get must not create fallback dir");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn config_distinguishes_a_game_file_from_its_directory() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
@@ -756,6 +1041,38 @@ fn describe_game_dir(path: Option<&std::path::Path>) -> String {
     }
 }
 
+/// A path `larp config --get` prints on its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
+enum ConfigKey {
+    #[value(name = "cache_dir")]
+    CacheDir,
+    #[value(name = "data_dir")]
+    DataDir,
+    #[value(name = "pipelines")]
+    Pipelines,
+}
+
+fn config_get_path(
+    cfg: &larp_core::Config,
+    key: ConfigKey,
+    env: Option<&std::ffi::OsStr>,
+    setting: Option<&str>,
+    settings: Option<&Path>,
+) -> PathBuf {
+    match key {
+        ConfigKey::CacheDir => cfg.effective_cache_dir().to_path_buf(),
+        ConfigKey::DataDir => cfg.data_dir.clone(),
+        ConfigKey::Pipelines => resolved_pipelines(cfg, env, setting, settings).0,
+    }
+}
+
+pub(crate) fn title_settings_file(cfg: &larp_core::Config) -> Option<PathBuf> {
+    let game = cfg.game_dir.as_deref()?;
+    let manifest = std::fs::read_to_string(game.join("MicrosoftGame.config")).ok()?;
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    Some(cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"))
+}
+
 fn title_profile_paths(
     data_dir: &Path,
     manifest: &str,
@@ -772,14 +1089,31 @@ fn title_profile_paths(
     })
 }
 
-fn show_config() -> Result<()> {
+fn show_config(get: Option<ConfigKey>) -> Result<()> {
     let cfg = larp_core::Config::load()?;
+    if let Some(key) = get {
+        let path = match key {
+            ConfigKey::Pipelines => {
+                let settings = title_settings_file(&cfg);
+                let setting = settings
+                    .as_deref()
+                    .and_then(|s| larp_hle::settings::layer_value(s, "pipeline_cache_dir"));
+                let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
+                config_get_path(&cfg, key, env.as_deref(), setting.as_deref(), settings.as_deref())
+            }
+            _ => config_get_path(&cfg, key, None, None, None),
+        };
+        println!("{}", path.display());
+        return Ok(());
+    }
+
+    let effective_cache = cfg.effective_cache_dir();
     let game = describe_game_dir(cfg.game_dir.as_deref());
     let tag = larp_core::i18n::language();
     let lang_name = larp_core::i18n::language_name(tag).unwrap_or(tag);
     println!("language    : {tag} ({lang_name})");
     println!("game_dir    : {game}");
-    println!("cache_dir   : {}", cfg.cache_dir.display());
+    println!("cache_dir   : {}", effective_cache.display());
     println!("data_dir    : {}", cfg.data_dir.display());
     let title_paths = cfg
         .game_dir
@@ -799,16 +1133,21 @@ fn show_config() -> Result<()> {
     // The pipeline folder as `larp run` picks it (`run::pipelines_dir`),
     // shown without making it. Its settings file is the title's, named by
     // the game folder's manifest.
-    let settings = cfg.game_dir.as_deref().and_then(|game| {
-        let manifest = std::fs::read_to_string(game.join("MicrosoftGame.config")).ok()?;
-        let title = larp_hle::runtime::Title::from_manifest(&manifest);
-        Some(cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"))
-    });
-    let setting = settings.as_deref().and_then(|s| larp_hle::settings::layer_value(s, "pipeline_cache_dir"));
+    let settings = title_settings_file(&cfg);
+    let setting = settings
+        .as_deref()
+        .and_then(|s| larp_hle::settings::layer_value(s, "pipeline_cache_dir"));
     let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
-    let (pipelines, from) = pipelines_shown(&cfg.cache_dir, env.as_deref(), setting.as_deref(), settings.as_deref());
+    let (pipelines, from, rejected_override) =
+        resolved_pipelines(&cfg, env.as_deref(), setting.as_deref(), settings.as_deref());
     println!("pipelines   : {}  ({from})", pipelines.display());
-    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir, &pipelines]) {
+    for p in cfg
+        .game_dir
+        .as_deref()
+        .into_iter()
+        .chain([effective_cache, cfg.data_dir.as_path(), pipelines.as_path()])
+        .chain(rejected_override.as_deref())
+    {
         if let Err(e) = larp_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
         }
@@ -816,13 +1155,38 @@ fn show_config() -> Result<()> {
     Ok(())
 }
 
+/// Resolves the effective pipeline folder (`larp run`'s `pipelines_dir`),
+/// probing without creating directories and falling back to the effective
+/// cache's `pipelines` when an override is unusable.
+pub(crate) fn resolved_pipelines(
+    cfg: &larp_core::Config,
+    env: Option<&std::ffi::OsStr>,
+    setting: Option<&str>,
+    settings: Option<&std::path::Path>,
+) -> (PathBuf, String, Option<PathBuf>) {
+    let default_pipelines = cfg.effective_cache_subdir("pipelines");
+    let (_, from) = pipelines_shown(&default_pipelines, env, setting, settings);
+    match larp_core::config::pipelines_override(env, setting) {
+        Some((override_dir, _)) => match larp_core::config::cache_dir_usable(&override_dir) {
+            Ok(usable) => (usable, from, None),
+            Err(err) => (
+                default_pipelines,
+                format!(
+                    "the cache's pipelines folder, fallback because {} is unusable ({err:#})",
+                    override_dir.display()
+                ),
+                Some(override_dir),
+            ),
+        },
+        None => (default_pipelines, from, None),
+    }
+}
+
 /// The pipeline folder `larp run` uses and what chose it
 /// (`larp_core::config::pipelines_override`: the environment's, then the
-/// title's settings file `settings`, else the cache's `pipelines`). A
-/// folder `larp run` cannot make or finds inside the source tree is said
-/// there, and the cache's is used.
+/// title's settings file `settings`, else `default_pipelines`).
 fn pipelines_shown(
-    cache_dir: &std::path::Path,
+    default_pipelines: &std::path::Path,
     env: Option<&std::ffi::OsStr>,
     setting: Option<&str>,
     settings: Option<&std::path::Path>,
@@ -834,7 +1198,7 @@ fn pipelines_shown(
             dir,
             format!("from pipeline_cache_dir in {}", settings.map_or("settings.ini".into(), |s| s.display().to_string())),
         ),
-        None => (cache_dir.join("pipelines"), "the cache's pipelines folder, the default".to_owned()),
+        None => (default_pipelines.to_path_buf(), "the cache's pipelines folder, the default".to_owned()),
     }
 }
 
@@ -843,15 +1207,15 @@ fn pipelines_shown(
 fn config_shows_the_pipeline_folder_run_uses() {
     use std::ffi::OsStr;
     use std::path::Path;
-    let cache = Path::new(r"D:\cache");
+    let default_pipelines = Path::new(r"D:\cache\pipelines");
     let ini = Path::new(r"D:\data\7952987A\settings.ini");
-    let (dir, from) = pipelines_shown(cache, Some(OsStr::new(r"E:\pc")), Some(r"F:\pc"), Some(ini));
-    assert_eq!((dir.as_path(), from.as_str()), (Path::new(r"E:\pc"), "from LARP_PIPELINE_CACHE_DIR"));
-    let (dir, from) = pipelines_shown(cache, Some(OsStr::new("")), Some(r"F:\pc"), Some(ini));
+    let (dir, from) = pipelines_shown(default_pipelines, Some(OsStr::new(r"D:\pc")), Some(r"F:\pc"), Some(ini));
+    assert_eq!((dir.as_path(), from.as_str()), (Path::new(r"D:\pc"), "from LARP_PIPELINE_CACHE_DIR"));
+    let (dir, from) = pipelines_shown(default_pipelines, Some(OsStr::new("")), Some(r"F:\pc"), Some(ini));
     assert_eq!(dir, Path::new(r"F:\pc"));
     assert_eq!(from, r"from pipeline_cache_dir in D:\data\7952987A\settings.ini");
-    let (dir, from) = pipelines_shown(cache, None, None, Some(ini));
-    assert_eq!((dir, from.as_str()), (cache.join("pipelines"), "the cache's pipelines folder, the default"));
+    let (dir, from) = pipelines_shown(default_pipelines, None, None, Some(ini));
+    assert_eq!((dir, from.as_str()), (default_pipelines.to_path_buf(), "the cache's pipelines folder, the default"));
 }
 
 #[cfg(test)]
@@ -908,6 +1272,42 @@ mod view_limit_tests {
     fn view_limit_ignores_missing_or_invalid_values() {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(view_limit_from_env(value), None, "{value:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod mimalloc_tuning_tests {
+    use std::alloc::{GlobalAlloc, Layout};
+
+    use super::{
+        MI_OPTION_PAGE_COMMIT_ON_DEMAND, MI_OPTION_PURGE_DELAY, MIMALLOC_TUNED, PURGE_DELAY_MS, TunedMiMalloc,
+        ensure_mimalloc_tuned, mi_option_get,
+    };
+
+    #[test]
+    fn mimalloc_defaults_are_tuned_when_env_unset() {
+        ensure_mimalloc_tuned();
+        assert_eq!(MIMALLOC_TUNED.load(std::sync::atomic::Ordering::Acquire), 2);
+        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+            assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, PURGE_DELAY_MS);
+        }
+        if std::env::var_os("MIMALLOC_PAGE_COMMIT_ON_DEMAND").is_none() {
+            assert_eq!(unsafe { mi_option_get(MI_OPTION_PAGE_COMMIT_ON_DEMAND) }, 1);
+        }
+    }
+
+    #[test]
+    fn tuned_mimalloc_alloc_realloc_dealloc_roundtrip() {
+        let initial = Layout::from_size_align(64, 16).unwrap();
+        let grown = Layout::from_size_align(256, 16).unwrap();
+        unsafe {
+            let p = TunedMiMalloc.alloc_zeroed(initial);
+            assert!(!p.is_null());
+            assert!(std::slice::from_raw_parts(p, initial.size()).iter().all(|&b| b == 0));
+            let p2 = TunedMiMalloc.realloc(p, initial, grown.size());
+            assert!(!p2.is_null());
+            TunedMiMalloc.dealloc(p2, grown);
         }
     }
 }

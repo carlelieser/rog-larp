@@ -11,9 +11,9 @@ HOST = {
     "ms": r"fps, ([\d.]+) ms/frame",
     "prep": r"\(([\d.]+) ms preparing",
     "gpu_wait_ms": r"; ([\d.]+) ms on the GPU",
-    "gpu_busy_pct": r"the card about ([\d.]+)% busy",
+    "gpu_busy_pct": r"the card about ([\d.]+)% busy\b",
     "draws": r"(\d+) draws/frame",
-    "dropped": r"dropped per frame: ([\d.]+)",
+    "dropped": r"dropped per frame: (\d+(?:\.\d+)?)(?=[\s;]|$)",
 }
 CARD = {
     "gpu": r"graphics queue ([\d.]+) ms",
@@ -70,6 +70,7 @@ def log_encoding(path):
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_UNKNOWN_BUSY = "the card's busy share unknown (no card clock)"
 # A physical line starting a new known log line (after ANSI has been stripped).
 _NEW_LINE_RE = re.compile(
     r"(?:\d{4}-\d\d-\d\dT|\S+\.exe[ \t]+:[ \t]+|\+ (?:CategoryInfo|FullyQualifiedErrorId)|At line:"
@@ -80,6 +81,7 @@ _CONTINUATION_FRAGMENTS = (
     "times between presents over", "; change", "change from one to the next", "median", "95th percentile",
     "99th percentile", "longest", "shortest", "largest", "presents over",
     "ms/frame", "ms preparing", "draws/frame", "dropped per frame:",
+    "without a host pipeline", "indirect executions", "the card about", "the card's busy share",
     "per frame over", "graphics queue", "compute queue", "a submission not yet sent",
     "a submission sent and not begun", "behind a wait for the copy queue", "ray-tracing structure builds",
     "the card's own in use", "of a budget of", "the PC's shared with the card in use", "MB of",
@@ -110,6 +112,27 @@ def _relevant(line):
             or "copystat: memory:" in line)
 
 
+def _host_fields(line):
+    """Return a complete FPS record. Older reports omit preparation time."""
+    fields = {k: number(line, p) for k, p in HOST.items()}
+    if any(fields[k] is None for k in ("ms", "draws", "dropped")):
+        return None
+    if "preparing" in line:
+        if fields["prep"] is None:
+            return None
+        has_busy = fields["gpu_busy_pct"] is not None or _UNKNOWN_BUSY in line
+        # Abbreviated reports put the busy share directly after the count.
+        if has_busy and re.search(HOST["dropped"] + r"\s*;", line):
+            return fields
+        # A wrap can split the dropped count. Older hosts ended the line
+        # after indirect executions; a semicolon promises the busy share.
+        tail = re.search(HOST["dropped"] + r" without a host pipeline \(\d+ being made\), "
+                         r"\d+ indirect executions\s*(?P<busy>;|$)", line)
+        if not tail or (tail["busy"] and not has_busy):
+            return None
+    return fields
+
+
 def _incomplete(line):
     """Whether a relevant logical line is still missing a field its readers need, so its next chunk is owed."""
     if "times between presents over " in line:
@@ -127,8 +150,7 @@ def _incomplete(line):
         if any(number(line, p) is None for p in MEMORY.values()):
             return True
     if "dropped per frame:" in line or re.search(r"\bfps, [\d.]+ ms/frame\b", line):
-        required = (HOST["ms"], HOST["draws"], HOST["dropped"])
-        if any(number(line, p) is None for p in required):
+        if _host_fields(line) is None:
             return True
     if "copystat: memory:" in line:
         # Keep joining the detailed copystat record until its final card-buffer
@@ -137,7 +159,7 @@ def _incomplete(line):
     return False
 
 
-def _join_needs_space(previous, physical):
+def _join_needs_space(logical, previous, physical):
     """Whether a wrapped join lost the space between the chunks (a word wrap), versus a hard break inside a word.
 
     A Tee-Object break keeps every character, so a space adjacent to the break survives on one side and this
@@ -155,8 +177,13 @@ def _join_needs_space(previous, physical):
         return True
     if before.isdigit() and after.isalpha():
         return True
-    if previous.endswith("'s") and after.isalnum():
+    if logical.endswith("'s") and after.isalnum():
         return True
+    if "dropped per frame:" in logical and before.isalpha() and (after.isalnum() or after == "("):
+        # A second hard break can split the busy text even after a short
+        # continuation. Restore only word boundaries in the two host tails.
+        return logical.endswith((" without", " without a", " host", " pipeline", " being", " indirect",
+                                 " the", " card", " about", " busy", " share", " unknown", "(no"))
     if after == "(" and before.isalnum():
         match = re.search(r"[A-Za-z][A-Za-z-]*$", previous)
         return bool(match and (match.group(0).lower() in _WORD_ENDINGS or len(previous) < 79))
@@ -171,6 +198,7 @@ def _join_needs_space(previous, physical):
 def _joins(logical, previous, physical):
     return bool(physical.strip() and not _starts_new_line(physical) and _relevant(logical)
                 and (len(previous) >= 79 or _incomplete(logical)
+                     or (logical.rstrip().endswith(" indirect executions") and physical.lstrip().startswith(";"))
                      or any(fragment in physical for fragment in _CONTINUATION_FRAGMENTS)))
 
 
@@ -190,7 +218,7 @@ def _logical_lines(lines):
         if logical is None:
             logical, start = line, lineno
         elif _joins(logical, previous, line):
-            if _join_needs_space(previous, line):
+            if _join_needs_space(logical, previous, line):
                 logical += " "
             logical += line
         else:
@@ -227,6 +255,7 @@ def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0):
                 interval_change_p95_ms=number(changes, r"95th percentile ([\d.]+)"),
                 p50=number(timing, r"median ([\d.]+)"),
                 p95=number(timing, r"95th percentile ([\d.]+)"),
+                p99=number(timing, r"99th ([\d.]+)"),
                 worst=number(timing, r"longest ([\d.]+)"),
             )
             total = re.search(r"\btotal interval (\d+) us\b", line)
@@ -239,7 +268,11 @@ def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0):
                     yield row
                 row = None
                 continue
-            row.update({k: number(line, p) for k, p in HOST.items()})
+            fields = _host_fields(line)
+            if fields is None:
+                row = None
+                continue
+            row.update(fields)
         elif row and "card's time by what ran" in line:
             count = number(line, r"per frame over (\d+) frames")
             if count == row["frames"]:
@@ -295,6 +328,7 @@ def summarize(rows):
     present_frames = sum(r["frames"] for r in measured)
     gpu_times = window_values("gpu_wait_ms")
     gpu_busy = window_values("gpu_busy_pct")
+    p99s = [r["p99"] for r in rows if r.get("p99") is not None]
     memory = dict(
         peak_vram_used_mb=peak("vram_used_mb"),
         peak_vram_budget_percent=peak_percent("vram_used_mb", "vram_budget_mb"),
@@ -317,6 +351,7 @@ def summarize(rows):
         p95_window_gpu_busy_pct=window_percentile("gpu_busy_pct", 0.95),
         peak_window_gpu_busy_pct=max(gpu_busy, default=None),
         median_window_interval_change_p95_ms=statistics.median(changes) if changes else None,
+        median_window_p99=statistics.median(p99s) if p99s else None,
         worst=max(r["worst"] for r in rows),
         **metrics,
         **memory,

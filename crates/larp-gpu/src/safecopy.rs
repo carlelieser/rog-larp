@@ -231,6 +231,20 @@ fn install() {
     });
 }
 
+/// Returns `true` when `rip` lies inside the in-place copy routines whose
+/// page faults are intentionally caught and redirected by [`on_fault`].
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn is_fault_rip(rip: usize) -> bool {
+    let start = std::ptr::addr_of!(larp_read_in_place_small_start) as usize;
+    let end = std::ptr::addr_of!(larp_read_in_place_small_end) as usize;
+    (start..end).contains(&rip) || rip == std::ptr::addr_of!(larp_read_in_place_at) as usize
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn is_fault_rip(_rip: usize) -> bool {
+    false
+}
+
 /// Since the last frame-rate line, reads of title memory that went through
 /// the kernel, by why, as (reads, bytes): 0 into title memory (a title
 /// buffer copy), 1 unused, 2 the runtime was changing the
@@ -271,14 +285,17 @@ pub(crate) mod how {
     pub(crate) const HEAPS: u8 = 7;
     /// No read of title memory (nothing to copy, or a diagnostics copy
     /// mode).
+    #[cfg(feature = "diagnostics")]
     pub(crate) const NONE: u8 = 8;
     #[cfg(feature = "diagnostics")]
     pub(crate) const N: usize = 9;
 }
 
 /// Outside a step.
+#[cfg(feature = "diagnostics")]
 const NOT_STEP: u8 = u8::MAX;
 
+#[cfg(feature = "diagnostics")]
 thread_local! {
     /// In a copy or fill step: [`how::NONE`] until its first read says how
     /// it went; [`NOT_STEP`] outside one.
@@ -298,25 +315,33 @@ impl Step {
 }
 
 impl Drop for Step {
+    #[inline]
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
         STEP.with(|s| s.set(NOT_STEP));
     }
 }
 
 /// Reads of title memory on this thread are a copy or fill step's until
 /// what it returns is dropped.
+#[inline]
 pub(crate) fn step() -> Step {
+    #[cfg(feature = "diagnostics")]
     STEP.with(|s| s.set(how::NONE));
     Step(())
 }
 
 /// Notes how a read went, if it is a step's first.
+#[inline]
 pub(crate) fn step_read(how: u8) {
+    #[cfg(feature = "diagnostics")]
     STEP.with(|s| {
         if s.get() == how::NONE {
             s.set(how);
         }
     });
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = how;
 }
 
 /// Diagnostics: copy and fill steps since the last line, by producer

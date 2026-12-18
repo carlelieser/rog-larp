@@ -23,6 +23,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+/// The title's entry-point name from a shader container, including `_Wrapped`.
+pub(crate) fn entry_name(container: &[u8]) -> Option<&str> {
+    const END: &[u8] = b"_Wrapped";
+    let end = container.windows(END.len()).position(|w| w == END)? + END.len();
+    let start = container[..end]
+        .iter()
+        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        .map_or(0, |i| i + 1);
+    std::str::from_utf8(&container[start..end]).ok()
+}
+
 const PIPELINE_IIDS: [Iid; 4] = [
     guid(
         0x765a30f3,
@@ -60,11 +71,17 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// A program in the title's dependent depth/culling chain.
+    pub(crate) cull: bool,
     blake3: [u8; 32],
     container: Arc<[u8]>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Cached per-program rule & subsystem digest (`larp_shader::emit::rules_for`).
+    rules_digest: OnceLock<[u8; 32]>,
+    /// Cached per-shader replacement content digest (`crate::shader_replace::entry_identity`).
+    replace_identity: OnceLock<[u8; 32]>,
     /// The original translation retained once if a replacement's PSO is refused.
     unreplaced: OnceLock<Option<Translated>>,
     /// The original quad-mask translation, when that variant needs the same fallback.
@@ -84,7 +101,9 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the bytes of their host code in memory. Containers and
+/// translations are never let go; the host code is by [`evict_dxil`], and
+/// counted in again when [`Shader::dxil`] makes it again.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table keeps in memory: containers and their bytes,
@@ -107,33 +126,44 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 /// `full` was computed from these bytes, not from a pipeline's short recorded name.
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                blake3: *full.as_bytes(),
-                container: Arc::from(bytes),
-                translated: OnceLock::new(),
-                quad: OnceLock::new(),
-                unreplaced: OnceLock::new(),
-                unreplaced_quad: OnceLock::new(),
-                without_rays: (crate::norays::off() && stage == "compute")
-                    .then(|| crate::norays::role(bytes))
-                    .flatten(),
+    let shader = {
+        let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        shaders
+            .get_or_insert_with(HashMap::new)
+            .entry(*full.as_bytes())
+            .or_insert_with(|| {
+                KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                Arc::new(Shader {
+                    stage,
+                    hash: full.to_hex()[..16].to_owned(),
+                    cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
+                    blake3: *full.as_bytes(),
+                    container: Arc::from(bytes),
+                    translated: OnceLock::new(),
+                    quad: OnceLock::new(),
+                    rules_digest: OnceLock::new(),
+                    replace_identity: OnceLock::new(),
+                    unreplaced: OnceLock::new(),
+                    unreplaced_quad: OnceLock::new(),
+                    without_rays: (crate::norays::off() && stage == "compute")
+                        .then(|| crate::norays::role(bytes))
+                        .flatten(),
+                })
             })
-        })
-        .clone()
+            .clone()
+    };
+    warn_ignored_culling_skip_hash(&shader);
+    shader
 }
 
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
+    /// What draws read of the translation. Its `dxil` is always empty: the
+    /// code is in [`Translated::code`], read through [`Shader::dxil`].
     pub(crate) host: larp_shader::emit::HostShader,
+    /// The host code (DXIL), which [`evict_dxil`] may let go.
+    pub(crate) code: Code,
     pub(crate) used: Vec<larp_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -156,6 +186,171 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
 }
 
+/// A translation's host code (DXIL), kept apart from the rest of its
+/// [`Translated`] so that it can be let go: draws read only the rest, and
+/// the code is read only to make a host pipeline (`host.rs`) or a quad mask
+/// stage ([`quad_mask_stage`]). [`evict_dxil`] drops the bytes; the next
+/// reader translates again (a shader cache hit) and takes the bytes only if
+/// their BLAKE3 is the one taken here, so a pipeline's code and the name of
+/// its blob on disk are the same after an eviction as before.
+pub(crate) struct Code {
+    /// BLAKE3 of the code, computed lazily right before eviction so new
+    /// translations (and replaced shaders, which are never evicted) pay no
+    /// upfront hashing cost.
+    digest: OnceLock<[u8; 32]>,
+    len: usize,
+    /// A leaf lock: no other lock is taken, nothing is translated and
+    /// nothing is freed while it is held.
+    bytes: Mutex<Option<Arc<[u8]>>>,
+}
+
+impl Code {
+    /// Moves `host`'s code out, leaving its `dxil` empty.
+    pub(crate) fn take(host: &mut larp_shader::emit::HostShader) -> Self {
+        Self::from_bytes(std::mem::take(&mut host.dxil))
+    }
+
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        Self {
+            digest: OnceLock::new(),
+            len: bytes.len(),
+            bytes: Mutex::new(Some(bytes)),
+        }
+    }
+
+    /// The code's length in bytes, kept in memory or not.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The code if it is in memory.
+    fn resident(&self) -> Option<Arc<[u8]>> {
+        self.bytes.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Takes the code out of memory; the caller frees it with no lock held.
+    /// Records the BLAKE3 digest outside the leaf lock before dropping the
+    /// bytes so [`Code::get_or_reload`] can verify any future reload.
+    fn evict(&self) -> Option<Arc<[u8]>> {
+        if self.digest.get().is_none() {
+            let bytes = self.resident()?;
+            let _ = self.digest.get_or_init(|| *blake3::hash(&bytes).as_bytes());
+        }
+        self.bytes.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// The code, from memory, or else from `again` (a new translation of the
+    /// same program) if its digest is this one's; kept in memory again
+    /// then. The lock is not held while `again` runs: two readers can both
+    /// translate, and the second keeps the first one's bytes.
+    fn get_or_reload(&self, again: impl FnOnce() -> Result<Code, String>) -> Result<Arc<[u8]>, String> {
+        if let Some(bytes) = self.resident() {
+            return Ok(bytes);
+        }
+        let again = again()?;
+        let bytes = again.resident().expect("a new translation's code is in memory");
+        let expected = self.digest.get().expect("digest recorded before eviction");
+        if blake3::hash(&bytes).as_bytes() != expected {
+            return Err(format!(
+                "translated again it differs from the first translation ({} bytes then, {} bytes now)",
+                self.len, again.len
+            ));
+        }
+        let mut kept = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(first) = kept.as_ref() {
+            return Ok(Arc::clone(first));
+        }
+        *kept = Some(Arc::clone(&bytes));
+        drop(kept);
+        KEPT[3].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(bytes)
+    }
+}
+
+/// Translations whose code [`Shader::dxil`] made again after
+/// [`evict_dxil`], and those it could not: for the eviction line.
+static RELOADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Lets go of the host code (DXIL) of every translation in the shader table:
+/// once the startup warmup is done, and when the commit guard pauses
+/// retention (`make.rs`). A cold start translates every program it meets and
+/// kept all of their code for the whole run, though only making a host
+/// pipeline reads it again ([`Shader::dxil`]). A replacement's code is kept: it is made again by
+/// `crate::shader_replace::apply`, which counts and logs each time.
+/// Returns the translations let go and their bytes.
+///
+/// Lock order: [`SHADERS`] is held only to copy the table, and each
+/// [`Code`]'s lock only to take its bytes; neither is held while the other is
+/// taken, and the bytes are freed with neither held. A pipeline being made
+/// keeps its own reference to its stages' code, so it is unaffected.
+fn parse_release_shader_code(asked: Option<bool>) -> bool {
+    asked.unwrap_or(true)
+}
+
+/// Whether translated host shader code (DXIL) is released from memory after
+/// startup warmup and on commit-guard pauses (`LARP_RELEASE_SHADER_CODE=0`
+/// keeps it resident).
+pub(crate) fn release_shader_code() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_release_shader_code(larp_core::switch::asked("LARP_RELEASE_SHADER_CODE"));
+        if !on {
+            tracing::info!("shaders: host code of translations kept in memory (LARP_RELEASE_SHADER_CODE=0)");
+        }
+        on
+    })
+}
+
+pub(crate) fn evict_dxil() -> (usize, usize) {
+    if !release_shader_code() {
+        return (0, 0);
+    }
+    let shaders: Vec<Arc<Shader>> = SHADERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or_else(Vec::new, |shaders| shaders.values().cloned().collect());
+    let (slots, bytes) = evict_from(&shaders);
+    if slots > 0 {
+        use std::sync::atomic::Ordering::Relaxed;
+        tracing::info!(
+            translations = slots,
+            freed_mib = format_args!("{:.1}", bytes as f64 / f64::from(1u32 << 20)),
+            translated_again_since_start = RELOADS[0].load(Relaxed),
+            failed_since_start = RELOADS[1].load(Relaxed),
+            "shaders: host code of translations let go from memory; a pipeline that needs one translates it again \
+             from the shader cache"
+        );
+    }
+    (slots, bytes)
+}
+
+/// [`evict_dxil`] for `shaders`: every translation, quad mask variant and
+/// unreplaced translation they keep, a replacement's aside.
+fn evict_from(shaders: &[Arc<Shader>]) -> (usize, usize) {
+    let (mut slots, mut bytes) = (0, 0);
+    for shader in shaders {
+        for cell in [&shader.translated, &shader.quad, &shader.unreplaced, &shader.unreplaced_quad] {
+            let Some(Some(t)) = cell.get() else { continue };
+            if t.replaced {
+                continue;
+            }
+            if let Some(code) = t.code.evict() {
+                slots += 1;
+                bytes += code.len();
+                // Freed here, with no lock held.
+                drop(code);
+            }
+        }
+    }
+    // Statistics: saturating, a test's own shaders were never counted in.
+    let _ = KEPT[3].fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |kept| {
+        Some(kept.saturating_sub(bytes as u64))
+    });
+    (slots, bytes)
+}
+
 fn shader_save_dir() -> Option<&'static std::path::Path> {
     static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
@@ -168,6 +363,37 @@ fn shader_save_dir() -> Option<&'static std::path::Path> {
 }
 
 impl Shader {
+    /// Cached per-program rule & subsystem digest for warm-manifest scoping.
+    pub(crate) fn rules_digest(&self) -> &[u8; 32] {
+        self.rules_digest.get_or_init(|| {
+            let Ok(c) = larp_shader::dxbc::Container::parse(&self.container) else {
+                return [0; 32];
+            };
+            let hash64 = if c.raw.len() == self.container.len() {
+                u64::from_be_bytes(self.blake3[..8].try_into().expect("32-byte blake3"))
+            } else {
+                larp_shader::emit::container_hash(&c)
+            };
+            let (code, facts) = manifest::shader_facts(&self.blake3)
+                .filter(|&(code, _)| !larp_shader::emit::has_code_rule(code))
+                .unwrap_or_else(|| {
+                    let computed = larp_shader::emit::program_code_and_facts(&c);
+                    if larp_shader::emit::has_code_rule(computed.0) {
+                        manifest::evict_shader_facts(&self.blake3);
+                    } else {
+                        manifest::note_shader_facts(self.blake3, computed.0, computed.1);
+                    }
+                    computed
+                });
+            larp_shader::emit::rules_for_with_code(&c, hash64, code, facts)
+        })
+    }
+
+    /// Cached per-shader replacement identity for warm-manifest scoping.
+    pub(crate) fn replace_identity(&self) -> &[u8; 32] {
+        self.replace_identity.get_or_init(|| crate::shader_replace::entry_identity(self.stage, &self.hash))
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -175,7 +401,9 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, Some(&self.blake3), false);
+                let mut done = catch_translation(self.stage, &self.hash, false, || {
+                    translate(&self.container, Some(&self.blake3), false)
+                });
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -197,8 +425,10 @@ impl Shader {
                 if let Some(dir) = shader_save_dir() {
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    if let Ok(t) = &done
+                        && let Some(code) = t.code.resident()
+                    {
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &code[..]);
                     }
                 }
                 // Our own code for the program in place of the translation's, its bindings the
@@ -208,6 +438,11 @@ impl Shader {
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        // It put the replacement's code in `host`, where the
+                        // translation's was before `Code::take`.
+                        if t.replaced {
+                            t.code = Code::take(&mut t.host);
+                        }
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -233,7 +468,7 @@ impl Shader {
                         );
                     }
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.code.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -304,12 +539,14 @@ impl Shader {
         let cell = if quad { &self.unreplaced_quad } else { &self.unreplaced };
         timed(cell, || {
             let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, Some(&self.blake3), quad);
+            let done = catch_translation(self.stage, &self.hash, quad, || {
+                translate(&self.container, Some(&self.blake3), quad)
+            });
             drop(zone);
             match done {
                 Ok(t) => {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.code.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     Some(t)
                 }
                 Err(error) => {
@@ -318,6 +555,57 @@ impl Shader {
                 }
             }
         })
+    }
+
+    /// The host code (DXIL) of `t`, one of this shader's translations: its
+    /// quad mask variant (or unreplaced quad mask variant) with `quad`. Made
+    /// again if [`evict_dxil`] let it go. Only a translation without a
+    /// replacement is let go, and that is the cache's translation of the
+    /// program alone, so `quad` says all of what to make again; a wrong one
+    /// gives other code, refused by its digest. Hold the `Arc` for as long
+    /// as a pipeline description points at it.
+    pub(crate) fn dxil(&self, t: &Translated, quad: bool) -> Result<Arc<[u8]>, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut again = false;
+        let done = t.code.get_or_reload(|| {
+            again = true;
+            self.translate_again(quad)
+        });
+        match &done {
+            Ok(_) if again => {
+                RELOADS[0].fetch_add(1, Relaxed);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let failed = RELOADS[1].fetch_add(1, Relaxed) + 1;
+                tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    quad,
+                    failed_since_start = failed,
+                    %error,
+                    "shaders: the host code let go from memory could not be made again, the pipeline is refused"
+                );
+            }
+        }
+        done
+    }
+
+    /// The code of this shader's translation (`quad`: its quad mask variant)
+    /// made again for [`Shader::dxil`]; the shader cache has it.
+    fn translate_again(&self, quad: bool) -> Result<Code, String> {
+        if self.container.is_empty() {
+            return Err("a made stage has no console program to translate again".to_owned());
+        }
+        let zone = larp_tracy::zone!("shader translation (code let go)", "{} {}", self.stage, self.hash);
+        let done = catch_translation(self.stage, &self.hash, quad, || {
+            translate(&self.container, Some(&self.blake3), quad)
+        });
+        drop(zone);
+        // What the translation left for the debug line after a first one
+        // ([`Shader::translated`]); said then already.
+        let _ = larp_shader::emit::live_quads_fell_back();
+        done.map(|t| t.code)
     }
 
     #[cfg(test)]
@@ -336,10 +624,13 @@ impl Shader {
         Arc::new(Shader {
             stage,
             hash: hash.to_owned(),
+            cull: false,
             blake3: [0; 32],
             container: Arc::from([]),
             translated: cell,
             quad: OnceLock::new(),
+            rules_digest: OnceLock::new(),
+            replace_identity: OnceLock::new(),
             unreplaced: fallback,
             unreplaced_quad: OnceLock::new(),
             without_rays: None,
@@ -368,7 +659,9 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, Some(&self.blake3), true);
+                let done = catch_translation(self.stage, &self.hash, true, || {
+                    translate(&self.container, Some(&self.blake3), true)
+                });
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -382,6 +675,9 @@ impl Shader {
                         );
                         #[cfg(feature = "diagnostics")]
                         crate::draw::quad_variant_translated(first, stores);
+                        // Counted as the others are: `evict_dxil` takes its code out of the count.
+                        KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        KEPT[3].fetch_add(t.code.len() as u64, std::sync::atomic::Ordering::Relaxed);
                         Some(t)
                     }
                     Err(e) => {
@@ -408,7 +704,7 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+fn timed<T>(cell: &OnceLock<Option<T>>, init: impl FnOnce() -> Option<T>) -> Option<&T> {
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
@@ -438,7 +734,14 @@ fn quad_mask_source(first: &Shader, fallback: bool) -> Option<&Translated> {
 /// that the first stage will use.
 pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shader>> {
     let source = quad_mask_source(first, fallback)?;
-    let host = match larp_shader::emit::quad_mask_ps(&source.host.dxil) {
+    let first_code = match first.dxil(source, false) {
+        Ok(code) => code,
+        Err(e) => {
+            tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
+            return None;
+        }
+    };
+    let mut host = match larp_shader::emit::quad_mask_ps(&first_code) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -446,7 +749,9 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         }
     };
     let translated = OnceLock::new();
+    // (Not in the shader table: never let go, nothing to translate again.)
     let _ = translated.set(Some(Translated {
+        code: Code::take(&mut host),
         host,
         used: Vec::new(),
         stores: false,
@@ -459,6 +764,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
+        cull: false,
         // (not a program's hash: nothing is found by it)
         hash: format!(
             "{}-quad-mask{}",
@@ -469,6 +775,8 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
+        rules_digest: OnceLock::new(),
+        replace_identity: OnceLock::new(),
         unreplaced: OnceLock::new(),
         unreplaced_quad: OnceLock::new(),
         without_rays: None,
@@ -489,6 +797,21 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     Some(translated_from_meta(host, meta))
 }
 
+fn catch_translation<T>(
+    stage: &str,
+    hash: &str,
+    quad_masked: bool,
+    translate: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(translate)) {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::error!(stage, hash, quad_masked, "shader: translation panicked");
+            Err("shader translation panicked".to_owned())
+        }
+    }
+}
+
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
 fn translate(container: &[u8], full_hash: Option<&[u8; 32]>, quad_masked: bool) -> Result<Translated, String> {
@@ -503,10 +826,11 @@ fn translate(container: &[u8], full_hash: Option<&[u8; 32]>, quad_masked: bool) 
 }
 
 fn translated_from_meta(
-    host: larp_shader::emit::HostShader,
+    mut host: larp_shader::emit::HostShader,
     meta: crate::shader_cache::NativeMeta,
 ) -> Translated {
     Translated {
+        code: Code::take(&mut host),
         host,
         used: meta.used,
         stores: meta.stores,
@@ -662,19 +986,104 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+/// Whether a pipeline contains any shader in the dependent culling chain.
+pub(crate) fn requires_cull_wait(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|shader| shader.cull)
+}
+
+fn ignored_culling_skip_hash<'a>(shader: &'a Shader, hashes: &[String]) -> Option<&'a str> {
+    (shader.cull && hashes.contains(&shader.hash)).then_some(shader.hash.as_str())
+}
+
+fn skip_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
+    HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
-    });
-    if hashes.is_empty() {
+    })
+}
+
+fn warn_ignored_culling_skip_hash(shader: &Shader) {
+    static WARNED_CULL_SKIP: OnceLock<()> = OnceLock::new();
+    if let Some(hash) = ignored_culling_skip_hash(shader, skip_hashes()) {
+        WARNED_CULL_SKIP.get_or_init(|| {
+            tracing::warn!(
+                hash,
+                "pipelines: LARP_SKIP_PIPELINES entry is ignored for a dependent culling pipeline while LARP_CULL_FIRST is enabled; set LARP_CULL_FIRST=0 to allow diagnostic skipping (said once)"
+            );
+        });
+    }
+}
+
+fn skipped_shader_from<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Option<&'a str> {
+    if hashes.is_empty() || requires_cull_wait(shaders) {
         return None;
     }
     shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
+}
+
+fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    skipped_shader_from(shaders, skip_hashes())
+}
+
+#[cfg(test)]
+mod cullfirst_tests {
+    use super::*;
+
+    fn shader(hash: &str, cull: bool) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage: "compute",
+            hash: hash.to_owned(),
+            cull,
+            blake3: [0; 32],
+            container: Arc::from([]),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            rules_digest: OnceLock::new(),
+            replace_identity: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
+            without_rays: None,
+        })
+    }
+
+    #[test]
+    fn culling_chain_pipelines_cannot_be_skipped_by_hash() {
+        let shader = shader("0123456789abcdef", true);
+        let hashes = vec![shader.hash.clone()];
+        assert!(requires_cull_wait(std::slice::from_ref(&shader)));
+        assert_eq!(skipped_shader_from(&[shader], &hashes), None);
+    }
+
+    #[test]
+    fn unrelated_pipelines_keep_the_existing_hash_skip_behavior() {
+        let shader = shader("0123456789abcdef", false);
+        let hashes = vec![shader.hash.clone()];
+        assert!(!requires_cull_wait(std::slice::from_ref(&shader)));
+        assert_eq!(
+            skipped_shader_from(&[shader], &hashes),
+            Some("0123456789abcdef")
+        );
+    }
+
+    #[test]
+    fn culling_guard_identifies_only_matching_hashes_it_ignores() {
+        let culling = shader("0123456789abcdef", true);
+        let matching = vec![culling.hash.clone()];
+        assert_eq!(
+            ignored_culling_skip_hash(&culling, &matching),
+            Some("0123456789abcdef")
+        );
+
+        let unrelated = shader("0123456789abcdef", false);
+        assert_eq!(ignored_culling_skip_hash(&unrelated, &matching), None);
+
+        let other_hash = vec!["fedcba9876543210".to_owned()];
+        assert_eq!(ignored_culling_skip_hash(&culling, &other_hash), None);
+    }
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
@@ -990,6 +1399,13 @@ mod known;
 mod make;
 mod manifest;
 pub(crate) use manifest::PIPELINE_SOURCES;
+
+/// Whether a start with the variable `name` changed keeps the warm manifest
+/// of the starts before it: true for a variable that reaches no title
+/// pipeline's description.
+pub fn keeps_warm_manifest(name: &str) -> bool {
+    !manifest::affects_blobs(std::ffi::OsStr::new(name))
+}
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
@@ -1187,5 +1603,142 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn a_translation_panic_is_cached_as_a_failed_shader_once() {
+    let cell = OnceLock::new();
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+    let first = timed(&cell, || {
+        Some(
+            catch_translation("pixel", "panic-test", false, || {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                panic!("simulated shader translation panic");
+            })
+            .ok()?,
+        )
+    });
+    assert!(first.is_none());
+
+    let second = timed(&cell, || {
+        attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(())
+    });
+    assert!(second.is_none());
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[cfg(test)]
+mod dxil_eviction_tests {
+    use super::*;
+
+    fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
+        let mut host = larp_shader::emit::HostShader {
+            stage: larp_shader::HwStage::Ps,
+            dxil,
+            user_data: (0..3)
+                .map(|i| larp_shader::emit::UserData { index: i, root: larp_shader::RootType::Table, slot: 0, dword: i })
+                .collect(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![7],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        Translated {
+            code: Code::take(&mut host),
+            host,
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            depth_first: false,
+            diag: None,
+            replaced,
+        }
+    }
+
+    #[test]
+    fn release_shader_code_switch_defaults_on_and_disables_on_off_word() {
+        assert!(parse_release_shader_code(None));
+        assert!(parse_release_shader_code(Some(true)));
+        assert!(!parse_release_shader_code(Some(false)));
+    }
+
+    #[test]
+    fn eviction_lets_go_of_kept_code_and_keeps_what_draws_read() {
+        let a = Shader::for_test("pixel", "0000000000000001", translated(vec![1; 100], false), Some(translated(vec![2; 40], false)));
+        // A replacement's code is made again only by `shader_replace::apply`: kept.
+        let b = Shader::for_test("pixel", "0000000000000002", translated(vec![3; 30], true), None);
+        assert_eq!(evict_from(&[a.clone(), b.clone()]), (2, 140));
+
+        let t = a.translated().expect("translation set by for_test");
+        assert!(t.code.resident().is_none());
+        assert!(a.translate_unreplaced(false).expect("set by for_test").code.resident().is_none());
+        assert_eq!(t.code.len(), 100);
+        assert_eq!(t.host.user_data.len(), 3);
+        assert_eq!(t.host.root_srvs, [7]);
+        assert!(t.host.dxil.is_empty());
+        assert_eq!(&b.translated().expect("set by for_test").code.resident().expect("kept")[..], &[3; 30][..]);
+
+        // Nothing left to let go.
+        assert_eq!(evict_from(&[a, b]), (0, 0));
+    }
+
+    #[test]
+    fn code_let_go_is_made_again_once_when_its_digest_matches() {
+        let code = Code::from_bytes(vec![7; 64]);
+        // Digest is computed lazily on eviction, not upfront on construction.
+        assert!(code.digest.get().is_none());
+        assert!(code.evict().is_some());
+        assert!(code.digest.get().is_some());
+        let mut calls = 0;
+        let first = code
+            .get_or_reload(|| {
+                calls += 1;
+                Ok(Code::from_bytes(vec![7; 64]))
+            })
+            .expect("same digest");
+        assert_eq!(calls, 1);
+        assert_eq!(&first[..], &[7; 64][..]);
+        // Kept again: the next reader does not translate.
+        let second = code
+            .get_or_reload(|| unreachable!("the code is in memory again"))
+            .expect("kept");
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn code_made_again_with_another_digest_is_refused_and_not_kept() {
+        let code = Code::from_bytes(vec![7; 64]);
+        assert!(code.evict().is_some());
+        assert!(code.get_or_reload(|| Ok(Code::from_bytes(vec![8; 64]))).is_err());
+        assert!(code.resident().is_none(), "other bytes must never be kept");
+        assert!(code.get_or_reload(|| Err("does not translate".to_owned())).is_err());
+        assert!(code.resident().is_none());
+        // The right bytes are still taken afterwards.
+        assert_eq!(&code.get_or_reload(|| Ok(Code::from_bytes(vec![7; 64]))).expect("same digest")[..], &[7; 64][..]);
+    }
+
+    #[test]
+    fn shader_dxil_reads_memory_and_refuses_a_made_stage_let_go() {
+        let s = Shader::for_test("pixel", "0000000000000003", translated(vec![5; 16], false), None);
+        let t = s.translated().expect("set by for_test");
+        assert_eq!(&s.dxil(t, false).expect("in memory")[..], &[5; 16][..]);
+        // A stage with no console program cannot be translated again.
+        assert_eq!(evict_from(&[s.clone()]), (1, 16));
+        assert!(s.dxil(t, false).is_err());
+        assert!(t.code.resident().is_none());
     }
 }

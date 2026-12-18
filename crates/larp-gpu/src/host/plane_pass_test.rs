@@ -163,7 +163,7 @@ fn one_pass_writes_both_planes_as_the_copy_and_the_pass_do_on_hardware() {
             let [write, back] = crate::barriers::depth_written(&depth);
             crate::barriers::record_textures(&list.list, &[write]);
             list.own_use(plane, 0x80);
-            record_plane_pass(&list.list, &depth.texture, &plane.texture, None);
+            record_plane_pass(list, &depth.texture, &plane.texture, None);
             list.own_use(plane, 0x8);
             crate::barriers::record_textures(&list.list, &[back]);
         };
