@@ -2562,8 +2562,8 @@ mod host {
         matches!(vk, VK_RETURN | VK_PRIOR..=VK_DOWN | VK_INSERT | VK_DELETE)
     }
 
-    /// The scan code of the keypad's digit or decimal key `vk` with Num Lock on: its
-    /// Set 1 make code, the same on every layout (the Win32 keyboard input table).
+    /// The scan code of the keypad's digit, decimal or divide key `vk` with Num Lock on:
+    /// its Set 1 make code, the same on every layout (the Win32 keyboard input table).
     fn keypad_scan(vk: u16) -> Option<u32> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse as keys;
         Some(match vk {
@@ -2578,6 +2578,7 @@ mod host {
             keys::VK_NUMPAD8 => 0x48,
             keys::VK_NUMPAD9 => 0x49,
             keys::VK_DECIMAL => 0x53,
+            keys::VK_DIVIDE => 0xE035,
             _ => return None,
         })
     }
