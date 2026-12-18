@@ -434,7 +434,12 @@ mod tests {
                 !read_done.load(Ordering::SeqCst),
                 "the read returned while the list was locked"
             );
-            writer.unlock().unwrap();
+            // Released as `append_to` releases it. std unlocks twice, for a handle that
+            // holds both kinds of lock, and takes "not locked" from the second: Wine
+            // answers that one with a lock violation, the lock released all the same.
+            // Closing the file releases it at the latest.
+            let _ = writer.unlock();
+            drop(writer);
             assert_eq!(
                 reader.join().unwrap(),
                 (0..=LINES).map(w).collect::<Vec<_>>()
