@@ -4834,7 +4834,12 @@ mod worker_upload_tests {
                 eprintln!("skipped: no host GPU here");
                 return;
             };
-            let size = crate::texevents::handle_shape(&DESC, 0).expect("a shape").layout().size;
+            let shape = crate::texevents::handle_shape(&DESC, 0).expect("a shape");
+            let size = shape.layout().size;
+            // The first texture made publishes the textures' allocator (`crate::texheap`). A
+            // thread that asks while another makes it has no texture yet and leaves its upload
+            // to the drain: made here first, so that every thread below sends its own.
+            make_ahead(&Hosted::for_handle(&shape).expect("a host texture's record"));
             let all = title_bytes(size + 8 * 64);
             let mut loaded = Vec::new();
             std::thread::scope(|s| {

@@ -2693,9 +2693,12 @@ mod tests {
         check("host wave capability", probe(&[], "32", "0"), false);
         // A host that could run native 16-bit code keeps its translations until it is asked for.
         check("native16 host, not asked for", probe(&[], "64", "1"), true);
-        let opt = |mask, native16| probe(&[("LARP_SHADER_OPT", mask)], "64", native16);
-        check("native16 in use", opt("1151", "1"), false);
-        assert_ne!(opt("1151", "1"), opt("1151", "0"), "native 16-bit code and its fallback");
+        // The masks of `larp_shader`'s `opt`: the default passes (127 and ZEROS, 8192), those
+        // with NATIVE_F16 (1024), and those without LOADS (16).
+        let (default, with_native16, no_loads_mask) = ("8319", "9343", "8303");
+        let opt = |mask: &str, native16| probe(&[("LARP_SHADER_OPT", mask)], "64", native16);
+        check("native16 in use", opt(with_native16, "1"), false);
+        assert_ne!(opt(with_native16, "1"), opt(with_native16, "0"), "native 16-bit code and its fallback");
         check("native16 switch", probe(&[("LARP_HOST_NATIVE16", "0")], "64", "0"), true);
         for (key, value, changes) in [
             ("LARP_SHADER_OPT", "0", true),
@@ -2714,7 +2717,7 @@ mod tests {
         );
 
         let d2 = "LARP_SHADER_D2";
-        check("default passes", opt("127", "0"), true);
+        check("default passes", opt(default, "0"), true);
         for value in ["0", "off", "false", "no", "", "invalid"] {
             check(d2, probe(&[(d2, value)], "64", "0"), true);
         }
@@ -2723,10 +2726,10 @@ mod tests {
         for value in ["on", "true", "yes"] {
             assert_eq!(probe(&[(d2, value)], "64", "0"), on, "{d2}={value}");
         }
-        assert_eq!(probe(&[("LARP_SHADER_OPT", "127"), (d2, "1")], "64", "0"), on);
+        assert_eq!(probe(&[("LARP_SHADER_OPT", default), (d2, "1")], "64", "0"), on);
 
         // Keep every default pass except LOADS.
-        let no_loads = ("LARP_SHADER_OPT", "111");
+        let no_loads = ("LARP_SHADER_OPT", no_loads_mask);
         let without_loads = probe(&[no_loads], "64", "0");
         check("LOADS disabled", without_loads, false);
         for value in ["1", "on", "true", "0", "off", "false"] {
