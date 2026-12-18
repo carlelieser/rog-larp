@@ -2743,12 +2743,13 @@ mod host {
                 // SAFETY: plain layout query. The non-extended keypad scan
                 // alone cannot recover Num Lock, so check its VK above.
                 let vk = unsafe { MapVirtualKeyW(out[0].1, MAPVK_VSC_TO_VK_EX) };
-                // Wine normalizes the E0 1D and E0 38 reverse lookups to the left
-                // control and the left menu key; the exact right-hand scan codes
-                // are asserted above.
+                // Wine drops the E0 of the E0 1D, E0 38 and E0 35 reverse lookups:
+                // the left control, the left menu key and the main block's key at
+                // 0x35. The exact extended scan codes are asserted above.
                 let left = match extended {
                     VK_RCONTROL => Some(VK_LCONTROL),
                     VK_RMENU => Some(VK_LMENU),
+                    VK_DIVIDE => Some(slash),
                     _ => None,
                 };
                 if left.map(u32::from) != Some(vk) {
