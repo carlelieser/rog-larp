@@ -76,7 +76,11 @@ fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
 }
 
 fn resolve_inner(path: &Path, hops: &mut u32) -> Result<PathBuf, PolicyError> {
-    let absolute = if path.is_absolute() {
+    // A path with a root and no drive (`\\dir`, `/dir`) is left to the system as it is, as
+    // every call that later opens it leaves it: Windows reads it on the current drive,
+    // and Wine reads `/dir` as the host's own path, which is not on the current drive.
+    // Joined to the current folder here it named another place than the one opened.
+    let absolute = if path.is_absolute() || path.has_root() {
         path.to_path_buf()
     } else {
         std::env::current_dir()
