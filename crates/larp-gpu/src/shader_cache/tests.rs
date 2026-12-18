@@ -99,6 +99,8 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         barycentrics_emulated: false,
         host_is_intel: false,
         intel_forms: 0,
+        zero_sign_dropped: false,
+        host_rounds_points: false,
         extra_switches: &EMPTY_SWITCHES,
     }
 }
@@ -1663,6 +1665,8 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });
     check(SettingsKeyInputs { host_is_intel: true, ..base.settings });
     check(SettingsKeyInputs { intel_forms: 1, ..base.settings });
+    check(SettingsKeyInputs { zero_sign_dropped: true, ..base.settings });
+    check(SettingsKeyInputs { host_rounds_points: true, ..base.settings });
 }
 
 #[allow(dead_code)]

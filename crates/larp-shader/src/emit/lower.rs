@@ -6251,6 +6251,43 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.replace(bits)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`zero_sign_dropped`], whatever the host.
+    pub(super) static TEST_ZERO_SIGN_DROPPED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_rounds_points`], whatever the host.
+    pub(super) static TEST_HOST_ROUNDS_POINTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host's own point samples round the scaled coordinate to the nearest 1/256
+/// of a texel, as the console's do: an AMD card under Wine (seen on RADV, a Ryzen Z1's
+/// 1002:15bf, where the move of `by_hash::ROUNDED_POINT_SAMPLES` on top of it read the
+/// texel after an edge from 1/256 of a texel below it). AMD's Windows driver is not
+/// measured, and keeps the move.
+pub fn host_rounds_points() -> bool {
+    #[cfg(test)]
+    if let Some(rounds) = TEST_HOST_ROUNDS_POINTS.get() {
+        return rounds;
+    }
+    host_is_amd() && super::on_wine()
+}
+
+/// Whether the host may give a zero the other sign than the arithmetic written: under
+/// Wine, where a shader reaches the card as SPIR-V of vkd3d-proton's, which does not ask
+/// the driver to keep a zero's sign. Mesa then takes `x == 0 || y == 0 ? 0 : x * y` for
+/// `x * y` where it proves both finite (seen on RADV: -3 × 0 gave -0).
+pub fn zero_sign_dropped() -> bool {
+    #[cfg(test)]
+    if let Some(dropped) = TEST_ZERO_SIGN_DROPPED.get() {
+        return dropped;
+    }
+    super::on_wine()
+}
+
 /// What an instruction under a guard made ([`Lower::plains`]).
 #[derive(Clone, Copy)]
 struct Plain {
@@ -10517,6 +10554,12 @@ impl<'a> Lower<'a> {
         // NVIDIA host float fast-path (default ON on NVIDIA): with one never-zero
         // factor, only the other one's compare is left. Finite factors are not enough
         // to drop a compare: `-3 * 0` is -0 where the legacy product is +0.
+        // A host that may drop a zero's sign ([`zero_sign_dropped`]) makes a plain product
+        // of the select below where it proves both factors finite, and -3 × 0 is then -0:
+        // there the product's bits are masked instead, which no rule of floats rewrites.
+        // A factor of bits it can tell nothing of ([`bitcode::Module::is_opaque_f32`])
+        // keeps the select, which Mesa makes one `v_mul_legacy_f32` of.
+        let masked = zero_sign_dropped() && !self.s.m.is_opaque_f32(a) && !self.s.m.is_opaque_f32(b);
         if host_float_bits() & 2 != 0 {
             let asked = if nonzero_a {
                 Some(b)
@@ -10528,14 +10571,29 @@ impl<'a> Lower<'a> {
             if let Some(asked) = asked {
                 let zero = self.s.m.f32(0);
                 let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-                return self.s.m.select(c, z, zero, m);
+                return self.zero_where(z, m, masked);
             }
         }
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
-        self.s.m.select(c, z, zero, m)
+        self.zero_where(z, m, masked)
+    }
+
+    /// +0 where `z` holds and the float `m` elsewhere: a select, or with `masked` the same
+    /// bits by an integer mask of `m`'s (see [`Self::legacy_mul`]).
+    fn zero_where(&mut self, z: V, m: V, masked: bool) -> V {
+        let c = self.cur;
+        if !masked {
+            let zero = self.s.m.f32(0);
+            return self.s.m.select(c, z, zero, m);
+        }
+        let (none, all) = (self.s.m.i32(0), self.s.m.i32(u32::MAX));
+        let keep = self.s.m.select(c, z, none, all);
+        let bits = self.s.m.cast(c, Cast::Bitcast, m, self.s.t.i32);
+        let kept = self.s.m.bin(c, Bin::And, bits, keep);
+        self.s.m.cast(c, Cast::Bitcast, kept, self.s.t.f32)
     }
 
     // ---- lane booleans ----
@@ -19684,9 +19742,11 @@ impl<'a> Lower<'a> {
             // before. Every other program truncates as the host does: the grid of the console's own
             // part is not measured. Unnormalised coordinates, implicit levels, cubes, gathers,
             // samplers with a linear mip filter, and samplers from the heap or chosen by control
-            // flow are left alone.
+            // flow are left alone. So is every sample on a host that rounds as the console does
+            // ([`host_rounds_points`]).
             if op == 62
                 && super::by_hash::current_lowering().rounded_points
+                && !host_rounds_points()
                 && !*unorm
                 && kind != 5
                 && let Source::Constant(w) = ss
@@ -22864,6 +22924,14 @@ pub(in crate::emit) mod int_image_load_tests {
     fn only_rounding_point_samplers_move_both_coordinates() {
         use super::super::by_hash::{Lowering, enter_lowering};
 
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::TEST_HOST_ROUNDS_POINTS.set(None);
+            }
+        }
+        let _reset = Reset;
+        super::TEST_HOST_ROUNDS_POINTS.set(Some(false));
         let divisions = |listed: bool, word0, word2| {
             let lowering = Lowering { rounded_points: listed, ..Lowering::default() };
             let _lowering = enter_lowering(lowering);
@@ -22890,6 +22958,8 @@ pub(in crate::emit) mod int_image_load_tests {
         assert_eq!(divisions(true, clamp, 1 << 20), 0, "linear magnification");
         assert_eq!(divisions(true, clamp, 1 << 22), 0, "linear minification");
         assert_eq!(divisions(true, clamp, 2 << 26), 0, "linear mip filter");
+        super::TEST_HOST_ROUNDS_POINTS.set(Some(true));
+        assert_eq!(divisions(true, clamp, 0), 0, "a host that rounds as the console does");
     }
 
     /// The program's user data and DXIL, lowered with user-data rows adding the host's zero

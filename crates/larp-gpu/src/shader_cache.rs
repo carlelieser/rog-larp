@@ -93,6 +93,10 @@ struct SettingsKeyInputs<'a> {
     host_is_intel: bool,
     /// The forms for an Intel card under Windows (`larp_shader::emit::intel_forms`): 0 where none is on.
     intel_forms: u8,
+    /// Whether the host may drop a zero's sign (`larp_shader::emit::zero_sign_dropped`).
+    zero_sign_dropped: bool,
+    /// Whether the host's point samples round as the console's (`larp_shader::emit::host_rounds_points`).
+    host_rounds_points: bool,
     extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
 }
 
@@ -212,6 +216,12 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.intel_forms != 0 {
         hash_tagged(hash, b"opt", b"intel_forms", &[settings.intel_forms]);
     }
+    if settings.zero_sign_dropped {
+        hash_tagged(hash, b"opt", b"zero_sign_dropped", &[1]);
+    }
+    if settings.host_rounds_points {
+        hash_tagged(hash, b"opt", b"host_rounds_points", &[1]);
+    }
 
     for (&name, value) in settings.extra_switches {
         hash_tagged(hash, b"switch", name.as_bytes(), value.as_slice());
@@ -272,6 +282,8 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         barycentrics_emulated: larp_shader::emit::barycentrics_emulated(),
         host_is_intel: larp_shader::emit::host_is_intel(),
         intel_forms: larp_shader::emit::intel_forms(),
+        zero_sign_dropped: larp_shader::emit::zero_sign_dropped(),
+        host_rounds_points: larp_shader::emit::host_rounds_points(),
         extra_switches: &extra_switches,
     };
     f(&settings)

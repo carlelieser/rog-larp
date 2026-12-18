@@ -164,7 +164,7 @@ pub use lower::{
     coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_nvidia,
     host_is_intel, host_uses_wave32, intel_forms, ps_keep_waterfall_enabled, set_emulate_barycentrics, set_host_amd, set_host_intel,
     set_host_max_wave, host_native16, set_host_native16,
-    set_host_nvidia, set_ps_keep_waterfall_default, table_atomics, lds_wave_fence_on,
+    set_host_nvidia, set_ps_keep_waterfall_default, table_atomics, lds_wave_fence_on, zero_sign_dropped, host_rounds_points,
 };
 pub use rect::rect_list_gs;
 pub use shader::{

@@ -1857,6 +1857,29 @@ impl Module {
         None
     }
 
+    /// Whether `v` (an `f32` value) is bits no compiler can tell anything of: read from
+    /// memory or a resource, as a float or as an integer taken for one, whatever its sign
+    /// is then made. Any other value a host's compiler may prove finite, by rules of its
+    /// own: a conversion from an integer, a constant, a clamp, a select of those.
+    pub fn is_opaque_f32(&self, v: V) -> bool {
+        let V::Inst(idx) = v else { return false };
+        match &self.insts[idx as usize].op {
+            Op::Load(_) => true,
+            Op::Extract(agg, _) => {
+                matches!(*agg, V::Inst(j) if matches!(self.insts[j as usize].op, Op::Call(..)))
+                    && !self.is_sample_cmp_call(*agg)
+            }
+            Op::Cast(Cast::Bitcast, inner) => self.is_opaque_f32(*inner),
+            Op::Call(f, args) => {
+                self.funcs[*f as usize].name == "dx.op.unary.f32"
+                    && args.len() == 2
+                    && self.int_value(args[0]) == Some(6) // FAbs
+                    && self.is_opaque_f32(args[1])
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `v` (an `f32` value) is provably finite (never `±Inf` or `NaN`).
     pub fn is_provably_finite_f32(&self, v: V, depth: u32) -> bool {
         let mut visiting = Vec::new();

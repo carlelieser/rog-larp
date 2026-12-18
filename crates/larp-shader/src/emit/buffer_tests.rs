@@ -638,7 +638,36 @@ pub(super) mod gpu {
     /// against concurrent shader-lowering tests in this module.
     static VIEW_LIMIT_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+    /// The hardware device every test here shares, once one was made. A device per
+    /// [`run_cases`] is some hundreds in a run, and under Wine the test program was ended
+    /// without a word after about a hundred and fifty (vkd3d-proton on RADV).
+    static HARDWARE: std::sync::Mutex<Option<ID3D12Device>> = std::sync::Mutex::new(None);
+
     pub(in crate::emit) fn device(warp: bool) -> Result<Host, String> {
+        if warp {
+            return new_device(true);
+        }
+        let mut kept = HARDWARE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(device) = kept.as_ref() {
+            return Ok(Host { device: device.clone() });
+        }
+        let host = new_device(false)?;
+        *kept = Some(host.device.clone());
+        Ok(host)
+    }
+
+    /// The vendor of the hardware device's adapter, where there is one.
+    fn hardware_vendor() -> Option<u32> {
+        let host = device(false).ok()?;
+        // SAFETY: plain DXGI queries on a live device's adapter.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let adapter = factory.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()).ok()?;
+            Some(adapter.GetDesc1().ok()?.VendorId)
+        }
+    }
+
+    fn new_device(warp: bool) -> Result<Host, String> {
         let err = |e: windows::core::Error| e.message().to_string();
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
@@ -1276,10 +1305,15 @@ pub(super) mod gpu {
         impl Drop for Restore {
             fn drop(&mut self) {
                 set_test_lowering(self.0);
+                crate::emit::lower::TEST_HOST_ROUNDS_POINTS.set(None);
             }
         }
         let listed = Lowering { rounded_points: true, ..Lowering::default() };
         let _restore = Restore(set_test_lowering(Some(listed)));
+        // The program is made for the card it runs on, as a title's is: without the move on
+        // one that rounds by itself (`lower::host_rounds_points`).
+        let rounds = crate::emit::on_wine() && hardware_vendor() == Some(0x1002);
+        crate::emit::lower::TEST_HOST_ROUNDS_POINTS.set(Some(rounds));
         // A 1D row in a 2D texture. Its mips have widths 80, 40 and 20.
         let typed = Typed {
             slot: 1,
@@ -6488,6 +6522,35 @@ pub(super) mod gpu {
                 }
             }
         }
+    }
+
+    /// On a host that may drop a zero's sign, `v_mul_legacy_f32` masks its product's bits
+    /// where the host could prove both factors finite (two conversions from integers), and
+    /// keeps its select where a factor is a register's raw bits, as on every other host.
+    #[test]
+    fn legacy_mul_masks_its_product_only_where_the_host_could_drop_a_zeros_sign() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::emit::lower::TEST_ZERO_SIGN_DROPPED.set(None);
+            }
+        }
+        let _reset = Reset;
+        let built = |dropped: bool, body: &[u32]| {
+            crate::emit::lower::TEST_ZERO_SIGN_DROPPED.set(Some(dropped));
+            host_float_tests::with_float_bits(0, || build_valu_cs(body).dxil)
+        };
+        let finite_both = [
+            vop1(0x005, 3, 256 + 1),
+            vop1(0x005, 4, 256 + 2),
+            host_float_tests::vop2(0x07, 0, 4, 256 + 3), // v_mul_legacy_f32 v0, v3, v4
+        ];
+        let finite_one = [
+            vop1(0x005, 3, 256 + 1),
+            host_float_tests::vop2(0x07, 0, 2, 256 + 3), // v_mul_legacy_f32 v0, v3, v2
+        ];
+        assert_ne!(built(false, &finite_both), built(true, &finite_both), "two finite factors keep the select");
+        assert_eq!(built(false, &finite_one), built(true, &finite_one), "a raw factor lost the select");
     }
 
     #[test]
