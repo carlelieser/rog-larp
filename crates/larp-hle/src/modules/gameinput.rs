@@ -2562,6 +2562,26 @@ mod host {
         matches!(vk, VK_RETURN | VK_PRIOR..=VK_DOWN | VK_INSERT | VK_DELETE)
     }
 
+    /// The scan code of the keypad's digit or decimal key `vk` with Num Lock on: its
+    /// Set 1 make code, the same on every layout (the Win32 keyboard input table).
+    fn keypad_scan(vk: u16) -> Option<u32> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse as keys;
+        Some(match vk {
+            keys::VK_NUMPAD0 => 0x52,
+            keys::VK_NUMPAD1 => 0x4F,
+            keys::VK_NUMPAD2 => 0x50,
+            keys::VK_NUMPAD3 => 0x51,
+            keys::VK_NUMPAD4 => 0x4B,
+            keys::VK_NUMPAD5 => 0x4C,
+            keys::VK_NUMPAD6 => 0x4D,
+            keys::VK_NUMPAD7 => 0x47,
+            keys::VK_NUMPAD8 => 0x48,
+            keys::VK_NUMPAD9 => 0x49,
+            keys::VK_DECIMAL => 0x53,
+            _ => return None,
+        })
+    }
+
     #[derive(Clone, Copy)]
     struct KeySides {
         plain: bool,
@@ -2630,6 +2650,9 @@ mod host {
             for vk in held {
                 // SAFETY: plain layout query.
                 let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+                // Windows gives the keypad's digits these codes on every layout; Wine's
+                // layouts give them none, or another key's.
+                let scan = keypad_scan(u16::from(vk)).unwrap_or(scan);
                 let key = |scan_code| KeyState {
                     scan_code,
                     virtual_key: vk,
@@ -2719,9 +2742,15 @@ mod host {
                 // SAFETY: plain layout query. The non-extended keypad scan
                 // alone cannot recover Num Lock, so check its VK above.
                 let vk = unsafe { MapVirtualKeyW(out[0].1, MAPVK_VSC_TO_VK_EX) };
-                // Wine normalizes the E0 1D reverse lookup to left control;
-                // the exact right-control scan code is asserted above.
-                if extended != VK_RCONTROL || vk != u32::from(VK_LCONTROL) {
+                // Wine normalizes the E0 1D and E0 38 reverse lookups to the left
+                // control and the left menu key; the exact right-hand scan codes
+                // are asserted above.
+                let left = match extended {
+                    VK_RCONTROL => Some(VK_LCONTROL),
+                    VK_RMENU => Some(VK_LMENU),
+                    _ => None,
+                };
+                if left.map(u32::from) != Some(vk) {
                     assert_eq!(vk, u32::from(extended));
                 }
             }
