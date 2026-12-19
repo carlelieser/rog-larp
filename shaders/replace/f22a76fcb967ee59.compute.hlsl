@@ -181,6 +181,11 @@
 // face) are two queries with opaque triangles, without a candidate loop: nearest_faces.hlsli, which says where they
 // differ from the walk. Their count, cap and flag above are those of the walk's loop, which is kept there for a ray
 // that meets an instance without culling.
+// One query object for every walk: each is traced, run and read to its end before the next is traced. The driver gives
+// each object its own state and traversal stack, so one costs less group memory and registers than several. The flags
+// that differ between the walks are passed to TraceRayInline.
+static RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rt_query;
+#define NEAREST_FACES_QUERY rt_query
 #include "nearest_faces.hlsli"
 
 static uint _587;
@@ -214,9 +219,6 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _48[512];
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1183;
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1492;
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1618;
 
 void comp_main()
 {
@@ -819,7 +821,7 @@ void comp_main()
                                     {
                                         RayDesc _10ident = {float3(_1174, _1175, _1172), 0.0f, float3(_460, _471, _476), _1180};
                                         // Site 1 (console entry 0x8b0): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xda; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                        _1183.TraceRayInline(_36, 16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _10ident);
+                                        rt_query.TraceRayInline(_36, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _10ident);
                                     }
                                     uint _1220;
                                     uint _1222;
@@ -837,7 +839,7 @@ void comp_main()
                                         bool _1225;
                                         if (_1214)
                                         {
-                                            bool _1224 = _1183.Proceed();
+                                            bool _1224 = rt_query.Proceed();
                                             _1225 = _1224;
                                         }
                                         else
@@ -855,16 +857,16 @@ void comp_main()
                                         _1218 += 1u;
                                         if (_cap <= _1218)
                                         {
-                                            _1183.Abort();
+                                            rt_query.Abort();
                                             _capped1 = true;
                                             _4433 = false;
                                             _3971 = true;
                                             break;
                                         }
-                                        float _1291 = _1183.CandidateTriangleRayT();
-                                        uint _1293 = _1183.CandidateInstanceID();
-                                        uint _1294 = _1183.CandidateInstanceContributionToHitGroupIndex();
-                                        uint _1295 = _1183.CandidateGeometryIndex();
+                                        float _1291 = rt_query.CandidateTriangleRayT();
+                                        uint _1293 = rt_query.CandidateInstanceID();
+                                        uint _1294 = rt_query.CandidateInstanceContributionToHitGroupIndex();
+                                        uint _1295 = rt_query.CandidateGeometryIndex();
                                         uint _1300 = (((_1295 << 8u) >> 8u) + (16777215u & _1294)) * 116u;
                                         uint _1315 = _1300 + shift_T4_260;
                                         uint _1325 = asuint(asfloat(heap_ByteAddressBuffer(view_T4_260).Load<uint>((min(((_1315 < shift_T4_260) ? _1300 : _1315), 2147483584u) >> 2u) * 4 + 0)));
@@ -946,7 +948,7 @@ void comp_main()
                                         }
                                         if (_1358 == 4294967295u)
                                         {
-                                            _1183.CommitNonOpaqueTriangleHit();
+                                            rt_query.CommitNonOpaqueTriangleHit();
                                         }
                                         _1220 = _1221;
                                         _1222 = _1223;
@@ -978,16 +980,16 @@ void comp_main()
                                         uint _1249;
                                         if (_1214)
                                         {
-                                            uint _1228 = _1183.CommittedStatus();
+                                            uint _1228 = rt_query.CommittedStatus();
 #ifndef LARP_COMMITTED_GUARD
-                                            float _1230 = _1183.CommittedRayT();
-                                            bool _1231 = _1183.CommittedTriangleFrontFace();
-                                            float2 _1232 = _1183.CommittedTriangleBarycentrics();
-                                            float2 _1234 = _1183.CommittedTriangleBarycentrics();
-                                            uint _1236 = _1183.CommittedInstanceContributionToHitGroupIndex();
-                                            uint _1237 = _1183.CommittedInstanceIndex();
-                                            uint _1238 = _1183.CommittedGeometryIndex();
-                                            uint _1240 = _1183.CommittedPrimitiveIndex();
+                                            float _1230 = rt_query.CommittedRayT();
+                                            bool _1231 = rt_query.CommittedTriangleFrontFace();
+                                            float2 _1232 = rt_query.CommittedTriangleBarycentrics();
+                                            float2 _1234 = rt_query.CommittedTriangleBarycentrics();
+                                            uint _1236 = rt_query.CommittedInstanceContributionToHitGroupIndex();
+                                            uint _1237 = rt_query.CommittedInstanceIndex();
+                                            uint _1238 = rt_query.CommittedGeometryIndex();
+                                            uint _1240 = rt_query.CommittedPrimitiveIndex();
 #else /* LARP_COMMITTED_GUARD */
                                             float _1230 = 0.0f;
                                             bool _1231 = false;
@@ -999,14 +1001,14 @@ void comp_main()
                                             uint _1240 = 0u;
                                             [branch] if (_1228 == 1u)
                                             {
-                                                _1230 = _1183.CommittedRayT();
-                                                _1231 = _1183.CommittedTriangleFrontFace();
-                                                _1232 = _1183.CommittedTriangleBarycentrics();
-                                                _1234 = _1183.CommittedTriangleBarycentrics();
-                                                _1236 = _1183.CommittedInstanceContributionToHitGroupIndex();
-                                                _1237 = _1183.CommittedInstanceIndex();
-                                                _1238 = _1183.CommittedGeometryIndex();
-                                                _1240 = _1183.CommittedPrimitiveIndex();
+                                                _1230 = rt_query.CommittedRayT();
+                                                _1231 = rt_query.CommittedTriangleFrontFace();
+                                                _1232 = rt_query.CommittedTriangleBarycentrics();
+                                                _1234 = rt_query.CommittedTriangleBarycentrics();
+                                                _1236 = rt_query.CommittedInstanceContributionToHitGroupIndex();
+                                                _1237 = rt_query.CommittedInstanceIndex();
+                                                _1238 = rt_query.CommittedGeometryIndex();
+                                                _1240 = rt_query.CommittedPrimitiveIndex();
                                             }
 #endif /* LARP_COMMITTED_GUARD */
                                             _1241 = _1228 == 1u;
@@ -1485,7 +1487,7 @@ void comp_main()
                                         {
                                             RayDesc _11ident = {float3(_1485, _1486, _1487), 0.0f, float3(_460, _471, _476), _1491};
                                             // Site 2 (console entry 0x1738): structure view 1, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xda; its candidate body runs in the Proceed() loop.
-                                            _1492.TraceRayInline(_37, 16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _11ident);
+                                            rt_query.TraceRayInline(_37, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _11ident);
                                         }
                                         uint _1528;
                                         uint _1530;
@@ -1517,7 +1519,7 @@ void comp_main()
                                             bool _1543;
                                             if (_1523)
                                             {
-                                                bool _1542 = _1492.Proceed();
+                                                bool _1542 = rt_query.Proceed();
                                                 _1543 = _1542;
                                             }
                                             else
@@ -1535,17 +1537,17 @@ void comp_main()
                                             _1526 += 1u;
                                             if (_cap <= _1526)
                                             {
-                                                _1492.Abort();
+                                                rt_query.Abort();
                                                 _4439 = false;
                                                 _3975 = true;
                                                 break;
                                             }
-                                            float _1817 = _1492.CandidateTriangleRayT();
+                                            float _1817 = rt_query.CandidateTriangleRayT();
                                             uint _1818 = asuint(_1817);
-                                            uint _1819 = _1492.CandidateInstanceID();
-                                            uint _1820 = _1492.CandidateInstanceContributionToHitGroupIndex();
-                                            uint _1821 = _1492.CandidateGeometryIndex();
-                                            uint _1823 = _1492.CandidatePrimitiveIndex();
+                                            uint _1819 = rt_query.CandidateInstanceID();
+                                            uint _1820 = rt_query.CandidateInstanceContributionToHitGroupIndex();
+                                            uint _1821 = rt_query.CandidateGeometryIndex();
+                                            uint _1823 = rt_query.CandidatePrimitiveIndex();
                                             uint _1826 = ((_1821 << 8u) >> 8u) + (16777215u & _1820);
                                             uint _1827 = _1826 * 116u;
                                             uint _1841 = _1827 + shift_T4_260;
@@ -1722,7 +1724,7 @@ void comp_main()
                                             _1531 = _1919 ? asuint(((_1922 & 2147483647u) == 0u) ? asfloat(_1922) : min(asfloat(_1530), _1817)) : _1530;
                                             if ((_1919 ? 0u : _1918) == 4294967295u)
                                             {
-                                                _1492.CommitNonOpaqueTriangleHit();
+                                                rt_query.CommitNonOpaqueTriangleHit();
                                             }
                                             _1528 = _1529;
                                             _1530 = _1531;
@@ -1762,16 +1764,16 @@ void comp_main()
                                             uint _1567;
                                             if (_1523)
                                             {
-                                                uint _1546 = _1492.CommittedStatus();
+                                                uint _1546 = rt_query.CommittedStatus();
 #ifndef LARP_COMMITTED_GUARD
-                                                float _1548 = _1492.CommittedRayT();
-                                                bool _1549 = _1492.CommittedTriangleFrontFace();
-                                                float2 _1550 = _1492.CommittedTriangleBarycentrics();
-                                                float2 _1552 = _1492.CommittedTriangleBarycentrics();
-                                                uint _1554 = _1492.CommittedInstanceContributionToHitGroupIndex();
-                                                uint _1555 = _1492.CommittedInstanceIndex();
-                                                uint _1556 = _1492.CommittedGeometryIndex();
-                                                uint _1558 = _1492.CommittedPrimitiveIndex();
+                                                float _1548 = rt_query.CommittedRayT();
+                                                bool _1549 = rt_query.CommittedTriangleFrontFace();
+                                                float2 _1550 = rt_query.CommittedTriangleBarycentrics();
+                                                float2 _1552 = rt_query.CommittedTriangleBarycentrics();
+                                                uint _1554 = rt_query.CommittedInstanceContributionToHitGroupIndex();
+                                                uint _1555 = rt_query.CommittedInstanceIndex();
+                                                uint _1556 = rt_query.CommittedGeometryIndex();
+                                                uint _1558 = rt_query.CommittedPrimitiveIndex();
 #else /* LARP_COMMITTED_GUARD */
                                                 float _1548 = 0.0f;
                                                 bool _1549 = false;
@@ -1783,14 +1785,14 @@ void comp_main()
                                                 uint _1558 = 0u;
                                                 [branch] if (_1546 == 1u)
                                                 {
-                                                    _1548 = _1492.CommittedRayT();
-                                                    _1549 = _1492.CommittedTriangleFrontFace();
-                                                    _1550 = _1492.CommittedTriangleBarycentrics();
-                                                    _1552 = _1492.CommittedTriangleBarycentrics();
-                                                    _1554 = _1492.CommittedInstanceContributionToHitGroupIndex();
-                                                    _1555 = _1492.CommittedInstanceIndex();
-                                                    _1556 = _1492.CommittedGeometryIndex();
-                                                    _1558 = _1492.CommittedPrimitiveIndex();
+                                                    _1548 = rt_query.CommittedRayT();
+                                                    _1549 = rt_query.CommittedTriangleFrontFace();
+                                                    _1550 = rt_query.CommittedTriangleBarycentrics();
+                                                    _1552 = rt_query.CommittedTriangleBarycentrics();
+                                                    _1554 = rt_query.CommittedInstanceContributionToHitGroupIndex();
+                                                    _1555 = rt_query.CommittedInstanceIndex();
+                                                    _1556 = rt_query.CommittedGeometryIndex();
+                                                    _1558 = rt_query.CommittedPrimitiveIndex();
                                                 }
 #endif /* LARP_COMMITTED_GUARD */
                                                 _1559 = _1546 == 1u;
@@ -1897,7 +1899,7 @@ void comp_main()
                                                     {
                                                         RayDesc _12ident = {float3(_1615, _1616, _1617), 0.0f, float3(_460, _471, _476), _1610};
                                                         // Site 3 (console entry 0x22e8): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xda; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                                        _1618.TraceRayInline(_36, 16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _12ident);
+                                                        rt_query.TraceRayInline(_36, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _12ident);
                                                     }
                                                     uint _1642;
                                                     uint _1644;
@@ -1919,7 +1921,7 @@ void comp_main()
                                                         bool _1650;
                                                         if (_1637)
                                                         {
-                                                            bool _1649 = _1618.Proceed();
+                                                            bool _1649 = rt_query.Proceed();
                                                             _1650 = _1649;
                                                         }
                                                         else
@@ -1937,16 +1939,16 @@ void comp_main()
                                                         _1640 += 1u;
                                                         if (_cap <= _1640)
                                                         {
-                                                            _1618.Abort();
+                                                            rt_query.Abort();
                                                             _4440 = false;
                                                             _3979 = true;
                                                             break;
                                                         }
-                                                        float _1747 = _1618.CandidateTriangleRayT();
+                                                        float _1747 = rt_query.CandidateTriangleRayT();
                                                         uint _1748 = asuint(_1747);
-                                                        uint _1749 = _1618.CandidateInstanceID();
-                                                        uint _1750 = _1618.CandidateInstanceContributionToHitGroupIndex();
-                                                        uint _1751 = _1618.CandidateGeometryIndex();
+                                                        uint _1749 = rt_query.CandidateInstanceID();
+                                                        uint _1750 = rt_query.CandidateInstanceContributionToHitGroupIndex();
+                                                        uint _1751 = rt_query.CandidateGeometryIndex();
                                                         uint _1756 = (((_1751 << 8u) >> 8u) + (16777215u & _1750)) * 116u;
                                                         uint _1770 = _1756 + shift_T4_260;
                                                         uint _1780 = asuint(asfloat(heap_ByteAddressBuffer(view_T4_260).Load<uint>((min(((_1770 < shift_T4_260) ? _1756 : _1770), 2147483584u) >> 2u) * 4 + 0)));
@@ -2017,7 +2019,7 @@ void comp_main()
                                                         _1643 = _1805 ? asuint(((_1808 & 2147483647u) == 0u) ? asfloat(_1808) : min(asfloat(_1642), _1747)) : _1642;
                                                         if ((_1805 ? 0u : _1804) == 4294967295u)
                                                         {
-                                                            _1618.CommitNonOpaqueTriangleHit();
+                                                            rt_query.CommitNonOpaqueTriangleHit();
                                                         }
                                                         _1642 = _1643;
                                                         _1644 = 1u;
@@ -2055,16 +2057,16 @@ void comp_main()
                                                         uint _1674;
                                                         if (_1637)
                                                         {
-                                                            uint _1653 = _1618.CommittedStatus();
+                                                            uint _1653 = rt_query.CommittedStatus();
 #ifndef LARP_COMMITTED_GUARD
-                                                            float _1655 = _1618.CommittedRayT();
-                                                            bool _1656 = _1618.CommittedTriangleFrontFace();
-                                                            float2 _1657 = _1618.CommittedTriangleBarycentrics();
-                                                            float2 _1659 = _1618.CommittedTriangleBarycentrics();
-                                                            uint _1661 = _1618.CommittedInstanceContributionToHitGroupIndex();
-                                                            uint _1662 = _1618.CommittedInstanceIndex();
-                                                            uint _1663 = _1618.CommittedGeometryIndex();
-                                                            uint _1665 = _1618.CommittedPrimitiveIndex();
+                                                            float _1655 = rt_query.CommittedRayT();
+                                                            bool _1656 = rt_query.CommittedTriangleFrontFace();
+                                                            float2 _1657 = rt_query.CommittedTriangleBarycentrics();
+                                                            float2 _1659 = rt_query.CommittedTriangleBarycentrics();
+                                                            uint _1661 = rt_query.CommittedInstanceContributionToHitGroupIndex();
+                                                            uint _1662 = rt_query.CommittedInstanceIndex();
+                                                            uint _1663 = rt_query.CommittedGeometryIndex();
+                                                            uint _1665 = rt_query.CommittedPrimitiveIndex();
 #else /* LARP_COMMITTED_GUARD */
                                                             float _1655 = 0.0f;
                                                             bool _1656 = false;
@@ -2076,14 +2078,14 @@ void comp_main()
                                                             uint _1665 = 0u;
                                                             [branch] if (_1653 == 1u)
                                                             {
-                                                                _1655 = _1618.CommittedRayT();
-                                                                _1656 = _1618.CommittedTriangleFrontFace();
-                                                                _1657 = _1618.CommittedTriangleBarycentrics();
-                                                                _1659 = _1618.CommittedTriangleBarycentrics();
-                                                                _1661 = _1618.CommittedInstanceContributionToHitGroupIndex();
-                                                                _1662 = _1618.CommittedInstanceIndex();
-                                                                _1663 = _1618.CommittedGeometryIndex();
-                                                                _1665 = _1618.CommittedPrimitiveIndex();
+                                                                _1655 = rt_query.CommittedRayT();
+                                                                _1656 = rt_query.CommittedTriangleFrontFace();
+                                                                _1657 = rt_query.CommittedTriangleBarycentrics();
+                                                                _1659 = rt_query.CommittedTriangleBarycentrics();
+                                                                _1661 = rt_query.CommittedInstanceContributionToHitGroupIndex();
+                                                                _1662 = rt_query.CommittedInstanceIndex();
+                                                                _1663 = rt_query.CommittedGeometryIndex();
+                                                                _1665 = rt_query.CommittedPrimitiveIndex();
                                                             }
 #endif /* LARP_COMMITTED_GUARD */
                                                             _1666 = _1653 == 1u;

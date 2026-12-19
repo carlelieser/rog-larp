@@ -21,6 +21,10 @@
 // walk's loop, with its count, its cap and its flag. (A winding turned by the instance is the same to the culling
 // and to CandidateTriangleFrontFace().)
 //
+// The query object: a program with other ray queries declares one for all of them and names it in NEAREST_FACES_QUERY
+// before the include (RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, no other flag: the calls here pass theirs). A call writes
+// over what it held. Without the name each call has its own.
+//
 // The committed reads stand under a [branch] only a hit enters, as an Intel card needs them (README "Builds for an
 // Intel card"): one form for every build.
 
@@ -51,54 +55,57 @@ NearestFaces no_faces()
 NearestFaces nearest_faces(RaytracingAccelerationStructure scene, RayDesc ray, uint cap)
 {
     NearestFaces f = no_faces();
+#ifndef NEAREST_FACES_QUERY
+#define NEAREST_FACES_QUERY q
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-    q.TraceRayInline(scene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES,
+#endif
+    NEAREST_FACES_QUERY.TraceRayInline(scene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES,
                      255u, ray);
-    q.Proceed();
+    NEAREST_FACES_QUERY.Proceed();
     bool front_first = false;
-    [branch] if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    [branch] if (NEAREST_FACES_QUERY.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
-        front_first = q.CommittedTriangleFrontFace();
+        front_first = NEAREST_FACES_QUERY.CommittedTriangleFrontFace();
         f.back = !front_first;
-        f.back_t = front_first ? 0.0f : q.CommittedRayT();
+        f.back_t = front_first ? 0.0f : NEAREST_FACES_QUERY.CommittedRayT();
     }
     [branch] if (f.back)
     {
-        q.TraceRayInline(scene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES,
+        NEAREST_FACES_QUERY.TraceRayInline(scene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES,
                          255u, ray);
-        q.Proceed();
-        [branch] if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        NEAREST_FACES_QUERY.Proceed();
+        [branch] if (NEAREST_FACES_QUERY.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
             // A back face here is one of an instance without culling, and it is the nearest back face: the fronts are
             // beyond it.
-            f.front_t = q.CommittedTriangleFrontFace() ? asuint(q.CommittedRayT()) : NO_FACE;
+            f.front_t = NEAREST_FACES_QUERY.CommittedTriangleFrontFace() ? asuint(NEAREST_FACES_QUERY.CommittedRayT()) : NO_FACE;
         }
     }
     [branch] if (front_first)
     {
-        q.TraceRayInline(scene, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, ray);
-        while (q.Proceed())
+        NEAREST_FACES_QUERY.TraceRayInline(scene, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, ray);
+        while (NEAREST_FACES_QUERY.Proceed())
         {
             f.passes += 1u;
             if (cap <= f.passes)
             {
                 f.capped = true;
-                q.Abort();
+                NEAREST_FACES_QUERY.Abort();
                 break;
             }
-            if (q.CandidateTriangleFrontFace())
+            if (NEAREST_FACES_QUERY.CandidateTriangleFrontFace())
             {
-                f.front_t = asuint(min(asfloat(f.front_t), q.CandidateTriangleRayT()));
+                f.front_t = asuint(min(asfloat(f.front_t), NEAREST_FACES_QUERY.CandidateTriangleRayT()));
             }
             else
             {
-                q.CommitNonOpaqueTriangleHit();
+                NEAREST_FACES_QUERY.CommitNonOpaqueTriangleHit();
             }
         }
-        [branch] if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        [branch] if (NEAREST_FACES_QUERY.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
             f.back = true;
-            f.back_t = q.CommittedRayT();
+            f.back_t = NEAREST_FACES_QUERY.CommittedRayT();
         }
     }
     return f;
