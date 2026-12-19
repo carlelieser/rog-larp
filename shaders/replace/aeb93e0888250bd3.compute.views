@@ -1,3 +1,4 @@
-# k  root parameter  dword: the structure views the substituted translation declares
-0 1 32
+# k  root parameter  dword  [positions]: the structure views the substituted translation declares; `positions`
+# for probe_shared_rays.hlsli
+0 1 32 positions
 1 1 48

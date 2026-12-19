@@ -204,6 +204,16 @@
 //   whether the order-dependent accumulator values (ties, v19's bit 31) differ visibly under a host traversal.
 
 #include "view_heap_layout.hlsli"
+// The inside / outside queries of a wall's faces (the bodies above that keep the nearest front t and commit a back
+// face) are two queries with opaque triangles, without a candidate loop: nearest_faces.hlsli, which says where they
+// differ from the walk. Their count, cap and flag above are those of the walk's loop, which is kept there for a ray
+// that meets an instance without culling.
+// One query object for every walk: each is traced, run and read to its end before the next is traced. The driver gives
+// each object its own state and traversal stack, so one costs less group memory and registers than several. The flags
+// that differ between the walks are passed to TraceRayInline.
+static RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rt_query;
+#define NEAREST_FACES_QUERY rt_query
+#include "nearest_faces.hlsli"
 
 static uint _583;
 
@@ -232,11 +242,6 @@ struct SPIRV_Cross_Input
     uint3 gl_WorkGroupID : SV_GroupID;
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
-
-groupshared uint _47[512];
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1116;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1416;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1606;
 
 void comp_main()
 {
@@ -806,14 +811,13 @@ void comp_main()
                                 uint _1106 = (0.0f <= asfloat(_918)) ? _918 : 1176256512u;
                                 float _1108 = mad(9.9999997473787516355514526367188e-05f, _457, _651);
                                 float _1109 = mad(9.9999997473787516355514526367188e-05f, _468, _654);
-                                _47[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                                 float _1113 = asfloat(_1106);
                                 bool _1147 = ((((((0.0f <= _1113) && (!(isnan(_1108) || isnan(_1108)))) && (!(isnan(_1109) || isnan(_1109)))) && (!(isnan(_1101) || isnan(_1101)))) && (!(isnan(_457) || isnan(_457)))) && (!(isnan(_468) || isnan(_468)))) && (!(isnan(_473) || isnan(_473)));
                                 if (_1147)
                                 {
                                     RayDesc _6ident = {float3(_1108, _1109, _1101), 0.0f, float3(_457, _468, _473), _1113};
                                     // Site 1 (console entry 0x8d0): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xda; its candidate body runs in the Proceed() loop.
-                                    _1116.TraceRayInline(_36, 16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _6ident);
+                                    rt_query.TraceRayInline(_36, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _6ident);
                                 }
                                 uint _1153;
                                 uint _1155;
@@ -846,7 +850,7 @@ void comp_main()
                                     bool _1168;
                                     if (_1147)
                                     {
-                                        bool _1167 = _1116.Proceed();
+                                        bool _1167 = rt_query.Proceed();
                                         _1168 = _1167;
                                     }
                                     else
@@ -864,18 +868,18 @@ void comp_main()
                                     _1151 += 1u;
                                     if (_cap <= _1151)
                                     {
-                                        _1116.Abort();
+                                        rt_query.Abort();
                                         _capped1 = true;
                                         _3587 = false;
                                         _3319 = true;
                                         break;
                                     }
-                                    float _1243 = _1116.CandidateTriangleRayT();
+                                    float _1243 = rt_query.CandidateTriangleRayT();
                                     uint _1244 = asuint(_1243);
-                                    uint _1245 = _1116.CandidateInstanceID();
-                                    uint _1246 = _1116.CandidateInstanceContributionToHitGroupIndex();
-                                    uint _1247 = _1116.CandidateGeometryIndex();
-                                    uint _1249 = _1116.CandidatePrimitiveIndex();
+                                    uint _1245 = rt_query.CandidateInstanceID();
+                                    uint _1246 = rt_query.CandidateInstanceContributionToHitGroupIndex();
+                                    uint _1247 = rt_query.CandidateGeometryIndex();
+                                    uint _1249 = rt_query.CandidatePrimitiveIndex();
                                     uint _1252 = ((_1247 << 8u) >> 8u) + (16777215u & _1246);
                                     uint _1253 = _1252 * 116u;
                                     uint _1268 = _1253 + shift_T4_260;
@@ -1052,7 +1056,7 @@ void comp_main()
                                     _1160 = _1350 ? asuint(((_1353 & 2147483647u) == 0u) ? asfloat(_1353) : min(asfloat(_1159), _1243)) : _1159;
                                     if ((_1350 ? 0u : _1349) == 4294967295u)
                                     {
-                                        _1116.CommitNonOpaqueTriangleHit();
+                                        rt_query.CommitNonOpaqueTriangleHit();
                                     }
                                     _1153 = _1154;
                                     _1155 = _1156;
@@ -1091,16 +1095,16 @@ void comp_main()
                                     uint _1192;
                                     if (_1147)
                                     {
-                                        uint _1171 = _1116.CommittedStatus();
+                                        uint _1171 = rt_query.CommittedStatus();
 #ifndef LARP_COMMITTED_GUARD
-                                        float _1173 = _1116.CommittedRayT();
-                                        bool _1174 = _1116.CommittedTriangleFrontFace();
-                                        float2 _1175 = _1116.CommittedTriangleBarycentrics();
-                                        float2 _1177 = _1116.CommittedTriangleBarycentrics();
-                                        uint _1179 = _1116.CommittedInstanceContributionToHitGroupIndex();
-                                        uint _1180 = _1116.CommittedInstanceIndex();
-                                        uint _1181 = _1116.CommittedGeometryIndex();
-                                        uint _1183 = _1116.CommittedPrimitiveIndex();
+                                        float _1173 = rt_query.CommittedRayT();
+                                        bool _1174 = rt_query.CommittedTriangleFrontFace();
+                                        float2 _1175 = rt_query.CommittedTriangleBarycentrics();
+                                        float2 _1177 = rt_query.CommittedTriangleBarycentrics();
+                                        uint _1179 = rt_query.CommittedInstanceContributionToHitGroupIndex();
+                                        uint _1180 = rt_query.CommittedInstanceIndex();
+                                        uint _1181 = rt_query.CommittedGeometryIndex();
+                                        uint _1183 = rt_query.CommittedPrimitiveIndex();
 #else /* LARP_COMMITTED_GUARD */
                                         float _1173 = 0.0f;
                                         bool _1174 = false;
@@ -1112,14 +1116,14 @@ void comp_main()
                                         uint _1183 = 0u;
                                         [branch] if (_1171 == 1u)
                                         {
-                                            _1173 = _1116.CommittedRayT();
-                                            _1174 = _1116.CommittedTriangleFrontFace();
-                                            _1175 = _1116.CommittedTriangleBarycentrics();
-                                            _1177 = _1116.CommittedTriangleBarycentrics();
-                                            _1179 = _1116.CommittedInstanceContributionToHitGroupIndex();
-                                            _1180 = _1116.CommittedInstanceIndex();
-                                            _1181 = _1116.CommittedGeometryIndex();
-                                            _1183 = _1116.CommittedPrimitiveIndex();
+                                            _1173 = rt_query.CommittedRayT();
+                                            _1174 = rt_query.CommittedTriangleFrontFace();
+                                            _1175 = rt_query.CommittedTriangleBarycentrics();
+                                            _1177 = rt_query.CommittedTriangleBarycentrics();
+                                            _1179 = rt_query.CommittedInstanceContributionToHitGroupIndex();
+                                            _1180 = rt_query.CommittedInstanceIndex();
+                                            _1181 = rt_query.CommittedGeometryIndex();
+                                            _1183 = rt_query.CommittedPrimitiveIndex();
                                         }
 #endif /* LARP_COMMITTED_GUARD */
                                         _1184 = _1171 == 1u;
@@ -1400,64 +1404,18 @@ void comp_main()
                         }
                         else
                         {
-                            _47[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                             bool _1445 = (((((!(isnan(_651) || isnan(_651))) && (!(isnan(_654) || isnan(_654)))) && (!(isnan(_657) || isnan(_657)))) && (!(isnan(_457) || isnan(_457)))) && (!(isnan(_468) || isnan(_468)))) && (!(isnan(_473) || isnan(_473)));
-                            if (_1445)
+                            NearestFaces faces1 = no_faces();
+                            if (_1445 && (_1378 || _1379))
                             {
                                 RayDesc _7ident = {float3(_651, _654, _657), 0.0f, float3(_457, _468, _473), 10000.0f};
-                                // Site 2 (console entry 0x1818): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                _1416.TraceRayInline(_37, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _7ident);
+                                // Site 2 (console entry 0x1818): structure view 1, mask 0xff. Two queries with opaque triangles for the walk (nearest_faces.hlsli).
+                                faces1 = nearest_faces(_37, _7ident, _cap);
                             }
-                            uint _1451;
-                            _1451 = 1176256512u;
-                            uint _1452;
-                            bool _3323;
-                            bool _3592;
-                            // s38, the walk's iteration count (0 at E), and v48, its cap flag.
-                            uint _1449 = 0u;
-                            bool _capped2 = false;
-                            for (;;)
-                            {
-                                bool _1454;
-                                if (_1445)
-                                {
-                                    bool _1453 = _1416.Proceed();
-                                    _1454 = _1453;
-                                }
-                                else
-                                {
-                                    _1454 = false;
-                                }
-                                bool _1457 = !(0u != uint(_1454));
-                                if (_1378 ? _1457 : (_1379 ? _1457 : true))
-                                {
-                                    _3592 = false;
-                                    _3323 = true;
-                                    break;
-                                }
-                                // The title's stop: a pass counted (0x19e4), the walk left where the count has reached the cap
-                                // (`s_cmp_le_u32 s32, s38` at 0x19ec) with its flag set (0x19f8-0x1a10).
-                                _1449 += 1u;
-                                if (_cap <= _1449)
-                                {
-                                    _1416.Abort();
-                                    _capped2 = true;
-                                    _3592 = false;
-                                    _3323 = true;
-                                    break;
-                                }
-                                float _1460 = _1416.CandidateTriangleRayT();
-                                bool _1461 = _1416.CandidateTriangleFrontFace();
-                                uint _1463 = _1461 ? 254u : 255u;
-                                uint _1466 = _1451 | asuint(_1460);
-                                bool _1472 = 254u == _1463;
-                                _1452 = (_475 && (_1378 ? _1472 : (_1379 && _1472))) ? asuint(((_1466 & 2147483647u) == 0u) ? asfloat(_1466) : min(asfloat(_1451), _1460)) : _1451;
-                                if (_1463 != 254u)
-                                {
-                                    _1416.CommitNonOpaqueTriangleHit();
-                                }
-                                _1451 = _1452;
-                            }
+                            uint _1451 = _475 ? faces1.front_t : NO_FACE;
+                            bool _3323 = true;
+                            bool _3592 = false;
+                            bool _capped2 = faces1.capped;
                             uint _3488;
                             uint _3490;
                             uint _3492;
@@ -1467,26 +1425,8 @@ void comp_main()
                             {
                                 bool _1481;
                                 float _1482;
-                                if (_1445)
-                                {
-                                    uint _1478 = _1416.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
-                                    float _1480 = _1416.CommittedRayT();
-#else /* LARP_COMMITTED_GUARD */
-                                    float _1480 = 0.0f;
-                                    [branch] if (_1478 == 1u)
-                                    {
-                                        _1480 = _1416.CommittedRayT();
-                                    }
-#endif /* LARP_COMMITTED_GUARD */
-                                    _1481 = _1478 == 1u;
-                                    _1482 = _1480;
-                                }
-                                else
-                                {
-                                    _1481 = false;
-                                    _1482 = 0.0f;
-                                }
+                                _1481 = faces1.back;
+                                _1482 = faces1.back_t;
                                 bool _1486 = 0u != uint(_1481);
                                 // A lane that hit or was capped takes the test (0x2034-0x2050).
                                 bool _1487 = (_1486 || _capped2) ? false : true;
@@ -1585,62 +1525,18 @@ void comp_main()
                             bool _3614;
                             if (_475)
                             {
-                                _47[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                                 bool _1635 = (((((!(isnan(_651) || isnan(_651))) && (!(isnan(_654) || isnan(_654)))) && (!(isnan(_657) || isnan(_657)))) && (!(isnan(_457) || isnan(_457)))) && (!(isnan(_468) || isnan(_468)))) && (!(isnan(_473) || isnan(_473)));
+                                NearestFaces faces2 = no_faces();
                                 if (_1635)
                                 {
                                     RayDesc _8ident = {float3(_651, _654, _657), 0.0f, float3(_457, _468, _473), 10000.0f};
-                                    // Site 3 (console entry 0x2200): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                    _1606.TraceRayInline(_37, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _8ident);
+                                    // Site 3 (console entry 0x2200): structure view 1, mask 0xff. Two queries with opaque triangles for the walk (nearest_faces.hlsli).
+                                    faces2 = nearest_faces(_37, _8ident, _cap);
                                 }
-                                uint _1640;
-                                _1640 = 1176256512u;
-                                uint _1641;
-                                bool _3327;
-                                bool _3595;
-                                // s24, the walk's iteration count (0 at E), and v50, its cap flag.
-                                uint _1638 = 0u;
-                                bool _capped3 = false;
-                                for (;;)
-                                {
-                                    bool _1643;
-                                    if (_1635)
-                                    {
-                                        bool _1642 = _1606.Proceed();
-                                        _1643 = _1642;
-                                    }
-                                    else
-                                    {
-                                        _1643 = false;
-                                    }
-                                    if (!(0u != uint(_1643)))
-                                    {
-                                        _3595 = false;
-                                        _3327 = true;
-                                        break;
-                                    }
-                                    // The title's stop: a pass counted (0x23bc), the walk left where the count has reached the cap
-                                    // (`s_cmp_le_u32 s32, s24` at 0x23c4) with its flag set (0x23d0-0x23e4).
-                                    _1638 += 1u;
-                                    if (_cap <= _1638)
-                                    {
-                                        _1606.Abort();
-                                        _capped3 = true;
-                                        _3595 = false;
-                                        _3327 = true;
-                                        break;
-                                    }
-                                    float _1718 = _1606.CandidateTriangleRayT();
-                                    bool _1719 = _1606.CandidateTriangleFrontFace();
-                                    uint _1721 = _1719 ? 254u : 255u;
-                                    uint _1724 = _1640 | asuint(_1718);
-                                    _1641 = (254u == _1721) ? asuint(((_1724 & 2147483647u) == 0u) ? asfloat(_1724) : min(asfloat(_1640), _1718)) : _1640;
-                                    if (_1721 != 254u)
-                                    {
-                                        _1606.CommitNonOpaqueTriangleHit();
-                                    }
-                                    _1640 = _1641;
-                                }
+                                uint _1640 = faces2.front_t;
+                                bool _3327 = true;
+                                bool _3595 = false;
+                                bool _capped3 = faces2.capped;
                                 uint _3483;
                                 uint _3485;
                                 bool _3613;
@@ -1648,26 +1544,8 @@ void comp_main()
                                 {
                                     bool _1649;
                                     float _1650;
-                                    if (_1635)
-                                    {
-                                        uint _1646 = _1606.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
-                                        float _1648 = _1606.CommittedRayT();
-#else /* LARP_COMMITTED_GUARD */
-                                        float _1648 = 0.0f;
-                                        [branch] if (_1646 == 1u)
-                                        {
-                                            _1648 = _1606.CommittedRayT();
-                                        }
-#endif /* LARP_COMMITTED_GUARD */
-                                        _1649 = _1646 == 1u;
-                                        _1650 = _1648;
-                                    }
-                                    else
-                                    {
-                                        _1649 = false;
-                                        _1650 = 0.0f;
-                                    }
+                                    _1649 = faces2.back;
+                                    _1650 = faces2.back_t;
                                     bool _1654 = 0u != uint(_1649);
                                     // A lane that hit or was capped takes the test (0x2984-0x2998).
                                     bool _1654c = _1654 || _capped3;

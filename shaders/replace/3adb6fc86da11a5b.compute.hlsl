@@ -69,6 +69,16 @@
 // - Which scene the two views are: the views file places them; what the title builds there is not read here.
 
 #include "view_heap_layout.hlsli"
+// The inside / outside queries of a wall's faces (the bodies above that keep the nearest front t and commit a back
+// face) are two queries with opaque triangles, without a candidate loop: nearest_faces.hlsli, which says where they
+// differ from the walk. Their count, cap and flag above are those of the walk's loop, which is kept there for a ray
+// that meets an instance without culling.
+// One query object for every walk: each is traced, run and read to its end before the next is traced. The driver gives
+// each object its own state and traversal stack, so one costs less group memory and registers than several. The flags
+// that differ between the walks are passed to TraceRayInline.
+static RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rt_query;
+#define NEAREST_FACES_QUERY rt_query
+#include "nearest_faces.hlsli"
 
 static uint _592;
 static bool _13229;
@@ -86,9 +96,6 @@ RaytracingAccelerationStructure scene0 : register(t248, space1);
 // The host top level of structure view 1 (table at root parameter 1, dword 48; sites 2, 3).
 RaytracingAccelerationStructure scene1 : register(t249, space1);
 // The queries of sites 1, 2 and 3.
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q1;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q2;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q3;
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -509,6 +516,9 @@ void comp_main()
                 uint _942 = min((_938 ? HEAP_VIEW_SLOT : _936), NULL_SLOT);
                 uint _954 = asuint(asfloat(uint3(_592, _592, heap_ByteAddressBuffer(_942).Load<uint>(((min(((_938 ? (_936 << 4u) : 0u) + 112u), 2147483584u) >> 2u) + 2u) * 4 + 0))).z);
                 uint _959 = min((((_113 + 608u) >> 5u) << 2u), 2147483584u);
+                // Read here once for the candidate loops: no candidate changes the list or the shift.
+                uint _959_slot = asuint(asfloat(table_lists.Load<uint>((_959 >> 2u) * 4 + 0)));
+                uint _959_shift = asuint(asfloat(view_shifts.Load<uint>((min((min(_959_slot, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                 uint _962 = (_664 >> 23u) & 255u;
                 bool _968 = _962 == 255u;
                 bool _969 = (_664 & 8388607u) == 0u;
@@ -743,7 +753,7 @@ void comp_main()
                                     {
                                         RayDesc _q1_ray = {float3(_1197, _1196, _1194), 0.0f, float3(_463, _474, _479), _q1_tmax};
                                         // site 1
-                                        _q1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _q1_ray);
+                                        rt_query.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _q1_ray);
                                     }
                                     // The body's accumulators, their values at E (0x7b0-0x878): v15 nearest bit-9 t, v24 its
                                     // instance, v26 least 0x1000 t, v31 0x800 instance + 1, v32 nearest 0x800 t, v35 nearest
@@ -762,7 +772,7 @@ void comp_main()
                                         bool _q1_more = false;
                                         if (_q1_traced)
                                         {
-                                            _q1_more = _q1.Proceed();
+                                            _q1_more = rt_query.Proceed();
                                         }
                                         if (!_q1_more)
                                         {
@@ -773,23 +783,23 @@ void comp_main()
                                         _q1_count += 1u;
                                         if (_954 <= _q1_count)
                                         {
-                                            _q1.Abort();
+                                            rt_query.Abort();
                                             break;
                                         }
                                         // The candidate body (console C 0x12a8, J 0x1594), every lane at its own candidate:
                                         // t v52; the instance's fields through s[30:31] and the triangle's through v25 are
                                         // the candidate's; both pointers are 1, so the test of a pointer 0 (0x12c8-0x12d4)
                                         // passes.
-                                        float _3745 = _q1.CandidateTriangleRayT();
+                                        float _3745 = rt_query.CandidateTriangleRayT();
                                         uint _3746 = asuint(_3745);
-                                        uint _3827 = _q1.CandidateInstanceContributionToHitGroupIndex(); // instance +52 (0x12d8)
+                                        uint _3827 = rt_query.CandidateInstanceContributionToHitGroupIndex(); // instance +52 (0x12d8)
                                         uint _3830 = 16777215u & asuint(asfloat(_3827));
                                         // instance +60 (0x130c) the base 0, triangle +48 >> 8 (0x133c): the geometry index.
-                                        uint _3929 = (_q1.CandidateGeometryIndex() << 8u) >> 8u;
+                                        uint _3929 = (rt_query.CandidateGeometryIndex() << 8u) >> 8u;
                                         uint _3931 = _3830 + _3929;
                                         uint _3932 = _3931 * 116u;
-                                        uint _3938 = asuint(asfloat(table_lists.Load<uint>((_959 >> 2u) * 4 + 0)));
-                                        uint _3946 = asuint(asfloat(view_shifts.Load<uint>((min((min(_3938, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                                        uint _3938 = _959_slot;
+                                        uint _3946 = _959_shift;
                                         uint _3947 = _3932 + _3946;
                                         uint _3950 = min(_3938, NULL_SLOT);
                                         uint _3957 = asuint(asfloat(heap_ByteAddressBuffer(_3950).Load<uint>((min(((_3947 < _3946) ? _3932 : _3947), 2147483584u) >> 2u) * 4 + 0)));
@@ -812,7 +822,7 @@ void comp_main()
                                                     bool _3971 = !(1u == (1u & (_3957 >> 9u)));
                                                     if (!((_3745 < asfloat(_2730)) ? _3971 : true))
                                                     {
-                                                        _2735 = 1023u & asuint(asfloat(_q1.CandidateInstanceID())); // instance +48 (0x13e0)
+                                                        _2735 = 1023u & asuint(asfloat(rt_query.CandidateInstanceID())); // instance +48 (0x13e0)
                                                         _2731 = _3746;
                                                     }
                                                     _4224 = _3971 ? 4294967295u : 0u;
@@ -828,7 +838,7 @@ void comp_main()
                                                         {
                                                             // instance +60 (0x1470) the base 0, triangle +52 / +56 by kind (0x14b8):
                                                             // the primitive index.
-                                                            uint _4142 = _q1.CandidatePrimitiveIndex();
+                                                            uint _4142 = rt_query.CandidatePrimitiveIndex();
                                                             _2759 = (((_4025 & 2147483648u) | _3931) | (2147450880u & (_4142 << 15u))) | 16384u;
                                                         }
                                                         _2757 = _3746;
@@ -839,7 +849,7 @@ void comp_main()
                                             {
                                                 if (_3745 < asfloat(_2750))
                                                 {
-                                                    _2749 = 1u + (1023u & asuint(asfloat(_q1.CandidateInstanceID()))); // instance +48 (0x1534)
+                                                    _2749 = 1u + (1023u & asuint(asfloat(rt_query.CandidateInstanceID()))); // instance +48 (0x1534)
                                                     _2751 = _3746;
                                                 }
                                             }
@@ -858,7 +868,7 @@ void comp_main()
                                         _2758 = _2759;
                                         if (_4240)
                                         {
-                                            _q1.CommitNonOpaqueTriangleHit();
+                                            rt_query.CommitNonOpaqueTriangleHit();
                                         }
                                     }
                                     {
@@ -871,25 +881,25 @@ void comp_main()
                                         float2 _q1_bary = 0.0f.xx;
                                         if (_q1_traced)
                                         {
-                                            _q1_hit = _q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                            _q1_hit = rt_query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 #ifndef LARP_COMMITTED_GUARD
-                                            _q1_t = _q1.CommittedRayT();
-                                            _q1_front = _q1.CommittedTriangleFrontFace();
-                                            _q1_bary = _q1.CommittedTriangleBarycentrics();
-                                            _q1_contribution = _q1_hit ? _q1.CommittedInstanceContributionToHitGroupIndex() : 0u;
-                                            _q1_instance_index = _q1_hit ? _q1.CommittedInstanceIndex() : 0u;
-                                            _q1_geometry = _q1_hit ? (_q1.CommittedGeometryIndex() << 8u) : 0u;
-                                            _q1_primitive = _q1_hit ? _q1.CommittedPrimitiveIndex() : 0u;
+                                            _q1_t = rt_query.CommittedRayT();
+                                            _q1_front = rt_query.CommittedTriangleFrontFace();
+                                            _q1_bary = rt_query.CommittedTriangleBarycentrics();
+                                            _q1_contribution = _q1_hit ? rt_query.CommittedInstanceContributionToHitGroupIndex() : 0u;
+                                            _q1_instance_index = _q1_hit ? rt_query.CommittedInstanceIndex() : 0u;
+                                            _q1_geometry = _q1_hit ? (rt_query.CommittedGeometryIndex() << 8u) : 0u;
+                                            _q1_primitive = _q1_hit ? rt_query.CommittedPrimitiveIndex() : 0u;
 #else /* LARP_COMMITTED_GUARD */
                                             [branch] if (_q1_hit)
                                             {
-                                                _q1_t = _q1.CommittedRayT();
-                                                _q1_front = _q1.CommittedTriangleFrontFace();
-                                                _q1_bary = _q1.CommittedTriangleBarycentrics();
-                                                _q1_contribution = _q1.CommittedInstanceContributionToHitGroupIndex();
-                                                _q1_instance_index = _q1.CommittedInstanceIndex();
-                                                _q1_geometry = (_q1.CommittedGeometryIndex() << 8u);
-                                                _q1_primitive = _q1.CommittedPrimitiveIndex();
+                                                _q1_t = rt_query.CommittedRayT();
+                                                _q1_front = rt_query.CommittedTriangleFrontFace();
+                                                _q1_bary = rt_query.CommittedTriangleBarycentrics();
+                                                _q1_contribution = rt_query.CommittedInstanceContributionToHitGroupIndex();
+                                                _q1_instance_index = rt_query.CommittedInstanceIndex();
+                                                _q1_geometry = (rt_query.CommittedGeometryIndex() << 8u);
+                                                _q1_primitive = rt_query.CommittedPrimitiveIndex();
                                             }
                                             else
                                             {
@@ -1313,67 +1323,23 @@ void comp_main()
                                 // Site 2 (console E 0x1b50, X 0x2720): structure view 1 (scene1), the ray at E: origin P (v10 v12 v13),
                                 // direction v7 v8 v9, t min 0, t max v26 10000.0.
                                 bool _q2_traced = (!isnan(_660)) && (!isnan(_663)) && (!isnan(_666)) && (!isnan(_463)) && (!isnan(_474)) && (!isnan(_479));
+                                // Two queries with opaque triangles for the walk (nearest_faces.hlsli).
+                                NearestFaces faces1 = no_faces();
                                 if (_q2_traced)
                                 {
                                     RayDesc _q2_ray = {float3(_660, _663, _666), 0.0f, float3(_463, _474, _479), 10000.0f};
                                     // site 2
-                                    _q2.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _q2_ray);
+                                    faces1 = nearest_faces(scene1, _q2_ray, _954);
                                 }
                                 // The body's accumulator v27, the nearest front face's t: 10000.0 at E.
-                                uint _6529 = 1176256512u;
-                                // v34, the walk's iteration count (0 at E).
-                                uint _q2_count = 0u;
-                                for (;;)
-                                {
-                                    bool _q2_more = false;
-                                    if (_q2_traced)
-                                    {
-                                        _q2_more = _q2.Proceed();
-                                    }
-                                    if (!_q2_more)
-                                    {
-                                        break;
-                                    }
-                                    // The title's stop: a pass counted (0x1b60, 0x226c), the walk left where the count has
-                                    // reached the cap s50 (`v_cmp_le_u32 s50, v34` at 0x2644).
-                                    _q2_count += 1u;
-                                    if (_954 <= _q2_count)
-                                    {
-                                        _q2.Abort();
-                                        break;
-                                    }
-                                    // The candidate body (console 0x2508-0x2538): every candidate (FORCE_NON_OPAQUE); its t, and the hit kind
-                                    // from the denominator's sign and the instance's winding, which the query's front face holds. A front face
-                                    // keeps the minimum in v27; a back face commits.
-                                    float _7510 = _q2.CandidateTriangleRayT();
-                                    uint _q2_kind = _q2.CandidateTriangleFrontFace() ? 254u : 255u;
-                                    uint _q2_or = _6529 | asuint(_7510);
-                                    if (254u == _q2_kind)
-                                    {
-                                        _6529 = asuint(((_q2_or & 2147483647u) == 0u) ? asfloat(_q2_or) : min(asfloat(_6529), _7510));
-                                    }
-                                    else
-                                    {
-                                        _q2.CommitNonOpaqueTriangleHit();
-                                    }
-                                }
+                                uint _6529 = faces1.front_t;
+                                // The walk's iteration count: 0 unless the ray took the walk's loop.
+                                uint _q2_count = faces1.passes;
                                 {
                                     // At X (0x2720): v32 the back-face triangle 1 on a hit, 0 on a miss; v26 its t, else 10000.0; v34 the
                                     // loop's count, which the cap test after X (0x2724) reads; v27.
-                                    bool _q2_hit = false;
-                                    float _q2_t = 0.0f;
-                                    if (_q2_traced)
-                                    {
-                                        _q2_hit = _q2.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-#ifndef LARP_COMMITTED_GUARD
-                                        _q2_t = _q2.CommittedRayT();
-#else /* LARP_COMMITTED_GUARD */
-                                        [branch] if (_q2_hit)
-                                        {
-                                            _q2_t = _q2.CommittedRayT();
-                                        }
-#endif /* LARP_COMMITTED_GUARD */
-                                    }
+                                    bool _q2_hit = faces1.back;
+                                    float _q2_t = faces1.back_t;
                                     _7758 = _q2_hit ? asuint(_q2_t) : 1176256512u;
                                     _7759 = _6529;
                                     _7761 = _q2_count;
@@ -1512,67 +1478,23 @@ void comp_main()
                                     // Site 3 (console E 0x28c0, X 0x3490): structure view 1 (scene1), the ray at E: origin P (v10 v12 v13),
                                     // direction v7 v8 v9, t min 0, t max v28 10000.0.
                                     bool _q3_traced = (!isnan(_660)) && (!isnan(_663)) && (!isnan(_666)) && (!isnan(_463)) && (!isnan(_474)) && (!isnan(_479));
+                                    // Two queries with opaque triangles for the walk (nearest_faces.hlsli).
+                                    NearestFaces faces2 = no_faces();
                                     if (_q3_traced)
                                     {
                                         RayDesc _q3_ray = {float3(_660, _663, _666), 0.0f, float3(_463, _474, _479), 10000.0f};
                                         // site 3
-                                        _q3.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _q3_ray);
+                                        faces2 = nearest_faces(scene1, _q3_ray, _954);
                                     }
                                     // The body's accumulator v29, the nearest front face's t: 10000.0 at E.
-                                    uint _9390 = 1176256512u;
-                                    // v35, the walk's iteration count (0 at E).
-                                    uint _q3_count = 0u;
-                                    for (;;)
-                                    {
-                                        bool _q3_more = false;
-                                        if (_q3_traced)
-                                        {
-                                            _q3_more = _q3.Proceed();
-                                        }
-                                        if (!_q3_more)
-                                        {
-                                            break;
-                                        }
-                                        // The title's stop: a pass counted (0x28d0, 0x2fdc), the walk left where the count
-                                        // has reached the cap s50 (`v_cmp_le_u32 s50, v35` at 0x33b4).
-                                        _q3_count += 1u;
-                                        if (_954 <= _q3_count)
-                                        {
-                                            _q3.Abort();
-                                            break;
-                                        }
-                                        // The candidate body (console 0x3278-0x32a8): every candidate (FORCE_NON_OPAQUE); its t, and the hit kind
-                                        // from the denominator's sign and the instance's winding, which the query's front face holds. A front face
-                                        // keeps the minimum in v29; a back face commits.
-                                        float _10371 = _q3.CandidateTriangleRayT();
-                                        uint _q3_kind = _q3.CandidateTriangleFrontFace() ? 254u : 255u;
-                                        uint _q3_or = _9390 | asuint(_10371);
-                                        if (254u == _q3_kind)
-                                        {
-                                            _9390 = asuint(((_q3_or & 2147483647u) == 0u) ? asfloat(_q3_or) : min(asfloat(_9390), _10371));
-                                        }
-                                        else
-                                        {
-                                            _q3.CommitNonOpaqueTriangleHit();
-                                        }
-                                    }
+                                    uint _9390 = faces2.front_t;
+                                    // The walk's iteration count: 0 unless the ray took the walk's loop.
+                                    uint _q3_count = faces2.passes;
                                     {
                                         // At X (0x3490): v36 the back-face triangle 1 on a hit, 0 on a miss; v28 its t, else 10000.0; v35 the
                                         // loop's count, which the cap test after X (0x3494) reads; v29.
-                                        bool _q3_hit = false;
-                                        float _q3_t = 0.0f;
-                                        if (_q3_traced)
-                                        {
-                                            _q3_hit = _q3.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-#ifndef LARP_COMMITTED_GUARD
-                                            _q3_t = _q3.CommittedRayT();
-#else /* LARP_COMMITTED_GUARD */
-                                            [branch] if (_q3_hit)
-                                            {
-                                                _q3_t = _q3.CommittedRayT();
-                                            }
-#endif /* LARP_COMMITTED_GUARD */
-                                        }
+                                        bool _q3_hit = faces2.back;
+                                        float _q3_t = faces2.back_t;
                                         _10619 = _q3_hit ? asuint(_q3_t) : 1176256512u;
                                         _10620 = _9390;
                                         _10621 = _q3_count;

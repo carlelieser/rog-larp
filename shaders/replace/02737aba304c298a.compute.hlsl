@@ -41,6 +41,8 @@
 // - The walk's group-shared stack (_46) and its lane-stack registers go with the walk; the program reads no title
 //   memory by address: memory_pages (t254) and memory_faults (u253) are not declared (README "Ray tracing": they
 //   stay bound), and no memory_copy_* read is left.
+// - The loop over the eight rays ends at the second ray that does not count (a miss or a front face), where the
+//   console traces all eight: at most six can count then, and the store is 0 unless more than six did.
 // - The stores are the translation's: one dword per thread to the view at slot 1 +0x20 (0x1000-0x1010).
 //
 // Not established: how often the console's cap of 0xfffe node tests is reached for this pass's rays (it would
@@ -379,7 +381,8 @@ void comp_main()
             uint _286 = _3472 ? _285 : (1u + _285);
             uint _284 = _3472 ? _283 : asuint((((_3453 | _283) & 2147483647u) == 0u) ? asfloat(_3453 & _283) : max(asfloat(_3453), asfloat(_283)));
             uint _280 = _279 + 1u;
-            if ((_282 == 8u) || (_280 >= 4096u))
+            // Of eight rays more than six must count: after two that did not, the thread stores 0.
+            if ((_282 == 8u) || ((_282 - _286) >= 2u) || (_280 >= 4096u))
             {
                 _3725 = false;
                 _3743 = _284;
