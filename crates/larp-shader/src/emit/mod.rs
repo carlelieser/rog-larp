@@ -271,7 +271,7 @@ pub fn join_edges() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `LARP_SHADER_OPT`:
-/// - unset: the established passes (`127`); handle hoisting is opt-in.
+/// - unset: the default passes (`8831`: 1 to 64, 512 and 8192).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -282,19 +282,17 @@ pub fn join_edges() -> bool {
 ///   over the blocks above it.
 ///   128 a heap handle of a uniform index, and what its index is made
 ///   from, made once in a block above the loops and branches that use it
-///   (opt-in; `255` enables it with every established pass).
+///   (opt-in: `8959` is the default with it).
 ///   256 loop-invariant instructions computed once, before their loop
-///   (opt-in; default `127` keeps it off, `383` enables it with the
-///   established passes).
-///   512 backward guarded-demand simplification (opt-in; default `127`
-///   keeps it off, `639` enables it with the established passes, `1023`
-///   enables all passes above).
+///   (opt-in: `9087` is the default with it).
+///   512 backward guarded-demand simplification.
 ///   1024 16-bit float code in SM 6.2 `half` where the host device passed
-///   the check at start ([`host_native16`]; opt-in: `1151` enables it with
-///   the established passes).
+///   the check at start ([`host_native16`]; opt-in: `9855` is the default
+///   with it).
 ///   2048 fold small pure diamonds to selects, 4096 sink cheap scalar
-///   operations to their uses (both opt-in). `8191` requests all passes,
-///   `7167` all except native FP16.
+///   operations to their uses (both opt-in), 8192 no select for the sign of
+///   a zero nothing reads. `16383` requests all passes, `15359` all except
+///   native FP16.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

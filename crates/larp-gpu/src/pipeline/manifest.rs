@@ -2693,9 +2693,9 @@ mod tests {
         check("host wave capability", probe(&[], "32", "0"), false);
         // A host that could run native 16-bit code keeps its translations until it is asked for.
         check("native16 host, not asked for", probe(&[], "64", "1"), true);
-        // The masks of `larp_shader`'s `opt`: the default passes (127 and ZEROS, 8192), those
-        // with NATIVE_F16 (1024), and those without LOADS (16).
-        let (default, with_native16, no_loads_mask) = ("8319", "9343", "8303");
+        // The masks of `larp_shader`'s `opt`: the default passes (127, GUARDED,
+        // 512, and ZEROS, 8192), those with NATIVE_F16 (1024), and those without LOADS (16).
+        let (default, with_native16, no_loads_mask) = ("8831", "9855", "8815");
         let opt = |mask: &str, native16| probe(&[("LARP_SHADER_OPT", mask)], "64", native16);
         check("native16 in use", opt(with_native16, "1"), false);
         assert_ne!(opt(with_native16, "1"), opt(with_native16, "0"), "native 16-bit code and its fallback");

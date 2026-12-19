@@ -94,7 +94,7 @@ pub const FIRST: u32 = 32;
 /// Uniform heap handles, and the pure instructions their index is made
 /// from, made once in a block above the loops and branches that use them.
 pub const HOIST: u32 = 128;
-/// Backward demand propagation of dominating branch/select/conjunction facts (opt-in).
+/// Backward demand propagation of dominating branch/select/conjunction facts.
 pub const GUARDED: u32 = 512;
 /// Native SM 6.2 16-bit float (`half`) lowering, where the host device's rounding was
 /// found to be the console's (opt-in; no pass over the module, so not in [`MODULE`]).
@@ -108,8 +108,8 @@ pub const ZEROS: u32 = 8192;
 /// All passes over the module. [`FIRST`] and [`NATIVE_F16`] run during lowering.
 pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM | GUARDED | DIAMONDS | SINK | ZEROS;
-/// Keep handle motion, LICM, guarded demand, native FP16, diamonds and sinking opt-in.
-pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FIRST | ZEROS;
+/// Keep handle motion, LICM, native FP16, diamonds and sinking opt-in.
+pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FIRST | GUARDED | ZEROS;
 /// Every recognized bit, including both lowering and module passes.
 pub const ALL: u32 = MODULE | FIRST | NATIVE_F16;
 
@@ -10599,11 +10599,11 @@ mod tests {
         assert_eq!(HOIST, 128);
         assert_eq!((DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | FIXED) & HOIST, 0);
         assert_eq!(MODULE & HOIST, HOIST);
-        assert_eq!(DEFAULT, 8319);
+        assert_eq!(DEFAULT, 8831);
         assert_eq!(ALL, 16383);
         assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), DEFAULT);
-        assert_eq!(crate::emit::parse_shader_opt(Some("8319")), DEFAULT);
+        assert_eq!(crate::emit::parse_shader_opt(Some("8831")), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("0x80")), HOIST);
 
         // The module `Shader::finish` optimises, by `LARP_SHADER_OPT`.
@@ -11810,16 +11810,16 @@ mod tests {
     }
 
     #[test]
-    fn guarded_demand_is_opt_in() {
+    fn guarded_demand_is_a_default_pass() {
         assert_eq!(GUARDED, 512);
-        assert_eq!(DEFAULT, 8319);
+        assert_eq!(DEFAULT, 8831);
         assert_eq!(MODULE, 15327);
         assert_eq!(ALL, 16383);
         assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")) & GUARDED, 0);
         assert_eq!(crate::emit::parse_shader_opt(Some("512")), GUARDED);
-        assert_eq!(crate::emit::parse_shader_opt(Some("8831")), DEFAULT | GUARDED);
+        assert_eq!(crate::emit::parse_shader_opt(Some("8319")), DEFAULT & !GUARDED);
         assert_eq!(crate::emit::parse_shader_opt(Some("2047")), ALL & !(DIAMONDS | SINK | ZEROS));
     }
 
@@ -12314,12 +12314,12 @@ mod tests {
     fn licm_bit_off_leaves_loops_as_main_does() {
         assert_eq!(LICM, 256);
         assert_eq!(MODULE, 15327);
-        assert_eq!(DEFAULT, 8319);
+        assert_eq!(DEFAULT, 8831);
         assert_eq!(ALL, 16383);
-        assert_eq!(ALL & !(HOIST | LICM | GUARDED | NATIVE_F16 | DIAMONDS | SINK), DEFAULT);
+        assert_eq!(ALL & !(HOIST | LICM | NATIVE_F16 | DIAMONDS | SINK), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")) & LICM, 0);
         assert_eq!(crate::emit::parse_shader_opt(Some("256")), LICM);
-        assert_eq!(crate::emit::parse_shader_opt(Some("8575")), DEFAULT | LICM);
+        assert_eq!(crate::emit::parse_shader_opt(Some("9087")), DEFAULT | LICM);
         assert_eq!(
             crate::emit::parse_shader_opt(Some("1023")),
             ALL & !(NATIVE_F16 | DIAMONDS | SINK | ZEROS)
