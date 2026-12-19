@@ -2604,13 +2604,14 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     uint px = (gid.x << 3u) + lx, py = (gid.y << 3u) + ly;
     uint w = uint(cbv_f(b2c0, 0x10u)), h = uint(cbv_f(b2c0, 0x14u));   // 0x54, 0x58
     bool live = !(w <= px || h <= py);                            // 0x5c-0x74
-    K = setup(lx, ly, gid);
+    P float u = (float(px) + 0.5f) * cbv_f(b2c0, 0x18u);          // as setup() makes K.u and K.v
+    P float v = (float(py) + 0.5f) * cbv_f(b2c0, 0x1cu);
     bool copy1 = false, copy2 = false;
     if (live) {
         Texture2D<float4> t160 = ResourceDescriptorHeap[sB_160];
         Texture2D<float4> t100 = ResourceDescriptorHeap[sB_100];
-        float4 g160 = t160.GatherRed(samp_a, float2(K.u, K.v));   // 0xbc
-        float4 g100 = t100.GatherRed(samp_a, float2(K.u, K.v));   // 0xc4
+        float4 g160 = t160.GatherRed(samp_a, float2(u, v));       // 0xbc
+        float4 g100 = t100.GatherRed(samp_a, float2(u, v));       // 0xc4
         P float m14 = fmax_c(fmax_c(fmax_c(g160.x, g160.y), g160.z), g160.w);
         P float m19 = fmax_c(fmax_c(fmax_c(g100.x, g100.y), g100.z), g100.w);
         if (!(m14 > m19)) {                                       // 0xec v_cmpx_ngt
@@ -2626,6 +2627,10 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
             copy2 = !dry160;
         }
     }
+    // A group without a lane for a copy ends here. setup() stays unconditional past this: its uniform
+    // values stay in scalar registers (and dxc 1.10 drops `if (c) K = setup()`: K then reads as 0).
+    if (!group_any(copy1 || copy2)) return;
+    K = setup(lx, ly, gid);
     run_copy(copy1, lx, ly);                                      // 0x1b4-0x570c
     run_copy(copy2, lx, ly);                                      // 0x571c-0xab40
 }
