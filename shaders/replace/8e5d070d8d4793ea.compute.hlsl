@@ -129,6 +129,11 @@
 //   this changes nothing those lanes write is not read.
 
 #include "view_heap_layout.hlsli"
+// The inside / outside queries of a wall's faces (the bodies above that keep the nearest front t and commit a back
+// face) are two queries with opaque triangles, without a candidate loop: nearest_faces.hlsli, which says where they
+// differ from the walk. Their count, cap and flag above are those of the walk's loop, which is kept there for a ray
+// that meets an instance without culling.
+#include "nearest_faces.hlsli"
 
 static uint _593;
 static bool _40157;
@@ -10998,8 +11003,6 @@ void comp_main()
                                             bool rq7_hit = false;
                                             uint rq7_n = 0u;  // the walk's iteration count (console v26): the candidates the loop ran
                                             float rq7_t = 0.0f;
-                                            float2 rq7_bary = float2(0.0f, 0.0f);
-                                            bool rq7_front = false;
                                             if (_31198 ? _33399 : (_33339 ? _33399 : true))
                                             {
                                                 _36111 = 1176256512u;
@@ -11035,36 +11038,15 @@ void comp_main()
                                                     if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                     {
                                                         RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                        RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                        rq.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, rq_ray);
-                                                        while (rq.Proceed())
-                                                        {
-                                                            // The title's stop (console 0xC954, v_cmp_le_u32 s69, v26; s69 = cb +0x1AC, _1133): a lane whose count has
-                                                            // reached the cap leaves the walk with its committed state.
-                                                            if (_1133 <= rq7_n)
-                                                            {
-                                                                rq.Abort();
-                                                                break;
-                                                            }
-                                                            rq7_n += 1u;
-                                                            float rq_ct = rq.CandidateTriangleRayT();
-                                                            if (rq.CandidateTriangleFrontFace())
-                                                            {
-                                                                // The walk's min, as the translation computes it (v_min_f32).
-                                                                uint rq_or = _33434 | asuint(rq_ct);
-                                                                _33434 = asuint(((rq_or & 2147483647u) == 0u) ? asfloat(rq_or) : min(asfloat(_33434), rq_ct));
-                                                            }
-                                                            else
-                                                            {
-                                                                rq.CommitNonOpaqueTriangleHit();
-                                                            }
-                                                        }
-                                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                        // Two queries with opaque triangles for the walk (nearest_faces.hlsli).
+                                                        // This walk tests its count before it counts the pass: it stops a pass after its cap.
+                                                        NearestFaces faces1 = nearest_faces(scene2, rq_ray, min(_1133, 4294967294u) + 1u);
+                                                        _33434 = faces1.front_t;
+                                                        rq7_n = faces1.passes;
+                                                        if (faces1.back)
                                                         {
                                                             rq7_hit = true;
-                                                            rq7_t = rq.CommittedRayT();
-                                                            rq7_bary = rq.CommittedTriangleBarycentrics();
-                                                            rq7_front = rq.CommittedTriangleFrontFace();
+                                                            rq7_t = faces1.back_t;
                                                         }
                                                     }
                                                 }

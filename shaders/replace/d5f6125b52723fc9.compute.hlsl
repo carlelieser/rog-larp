@@ -72,6 +72,11 @@
 // only in arms the candidate does not take (the compiled body does not depend on them).
 
 #include "view_heap_layout.hlsli"
+// The inside / outside queries of a wall's faces (the bodies above that keep the nearest front t and commit a back
+// face) are two queries with opaque triangles, without a candidate loop: nearest_faces.hlsli, which says where they
+// differ from the walk. Their count, cap and flag above are those of the walk's loop, which is kept there for a ray
+// that meets an instance without culling.
+#include "nearest_faces.hlsli"
 
 static uint _738;
 
@@ -3767,7 +3772,6 @@ void comp_main()
                         uint _11096 = _10903;
                         uint _11098 = _10904;
                         uint _11100 = _10905;
-                        bool _11102 = _10935;
                         bool _11104 = _10935;
                         uint _11106;
                         bool _11107;
@@ -3800,53 +3804,14 @@ void comp_main()
                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq4;
-                                rq4.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, rq_ray);
-                                uint rq4_passes = 0u;
-                                while (rq4.Proceed())
-                                {
-                                    // The walk's stop (console 0x316c-0x3194): the count + 1, then s_cmp_le_u32 cap (+0x78), count;
-                                    // at the cap the flag v47 is all ones and the walk leaves.
-                                    rq4_passes += 1u;
-                                    if (_1170 <= rq4_passes)
-                                    {
-                                        _11079 = 4294967295u;
-                                        rq4.Abort();
-                                        break;
-                                    }
-                                    if (rq4.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
-                                    {
-                                        continue;
-                                    }
-                                    uint _13067 = asuint(rq4.CandidateTriangleRayT());
-                                    bool _11102 = true;
-                                    bool _11489 = true;
-                                    bool _13031 = true;
-                                    bool _13068 = false;
-                                    bool _13071 = false;
-                                    bool _13077 = false;
-                                    float _13070 = asfloat(_13067);
-                                    // the walk's 1 / den and candidate pointer, read only where a candidate is opaque
-                                    uint _13038 = 0u;
-                                    uint _11039 = 0u;
-                                    bool _13089 = true;
-                                    uint _13094 = 0u;
-                                    uint _13106 = _11036 | _13067;
-                                    uint _13114 = _13089 ? (_13094 ^ (_13089 ? ((_11102 && (_11489 && (_13031 && (_13068 ? false : (_13071 ? false : (_13077 ? false : (_13089 && rq4.CandidateTriangleFrontFace()))))))) ? (_13089 ? 254u : _11039) : 255u) : _13038)) : _13038;
-                                    bool _13122 = _11102 && (_11489 && (_13031 && (_13068 ? false : (_13071 ? false : (_13077 ? false : (_13089 && (254u == _13114)))))));
-                                    _11037 = _13089 ? (_13122 ? (_13089 ? asuint(((_13106 & 2147483647u) == 0u) ? asfloat(_13106) : min(asfloat(_11036), _13070)) : _11039) : _11036) : _11036;
-                                    // J (the select after the minimum): a back face commits.
-                                    if (!_13122)
-                                    {
-                                        rq4.CommitNonOpaqueTriangleHit();
-                                    }
-                                    _11036 = _11037;
-                                }
-                                _11037 = _11036;
-                                if (rq4.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                // Two queries with opaque triangles for the walk (nearest_faces.hlsli).
+                                NearestFaces faces1 = nearest_faces(scene2, rq_ray, _1170);
+                                _11079 = faces1.capped ? 4294967295u : 0u;
+                                _11037 = faces1.front_t;
+                                if (faces1.back)
                                 {
                                     _11043 = 1u;
-                                    _11035 = asuint(rq4.CommittedRayT());
+                                    _11035 = asuint(faces1.back_t);
                                 }
                             }
                         }
@@ -4094,52 +4059,14 @@ void comp_main()
                                 if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                 {
                                     RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                                    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq5;
-                                    rq5.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, rq_ray);
-                                    uint rq5_passes = 0u;
-                                    while (rq5.Proceed())
-                                    {
-                                        // The walk's stop (console 0x3ab4-0x3adc): the count + 1, then s_cmp_le_u32 cap (+0x78), count;
-                                        // at the cap the flag v49 is all ones and the walk leaves.
-                                        rq5_passes += 1u;
-                                        if (_1170 <= rq5_passes)
-                                        {
-                                            _13528 = 4294967295u;
-                                            rq5.Abort();
-                                            break;
-                                        }
-                                        if (rq5.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
-                                        {
-                                            continue;
-                                        }
-                                        uint _15474 = asuint(rq5.CandidateTriangleRayT());
-                                        bool _13911 = true;
-                                        bool _15440 = true;
-                                        bool _15475 = false;
-                                        bool _15478 = false;
-                                        bool _15483 = false;
-                                        float _15477 = asfloat(_15474);
-                                        // the walk's 1 / den and candidate pointer, read only where a candidate is opaque
-                                        uint _15446 = 0u;
-                                        uint _13490 = 0u;
-                                        bool _15494 = true;
-                                        uint _15499 = 0u;
-                                        uint _15510 = _13487 | _15474;
-                                        uint _15518 = _15494 ? (_15499 ^ (_15494 ? ((_13911 && (_15440 && (_15475 ? false : (_15478 ? false : (_15483 ? false : (_15494 && rq5.CandidateTriangleFrontFace())))))) ? (_15494 ? 254u : _13490) : 255u) : _15446)) : _15446;
-                                        bool _15525 = _13911 && (_15440 && (_15475 ? false : (_15478 ? false : (_15483 ? false : (_15494 && (254u == _15518))))));
-                                        _13488 = _15494 ? (_15525 ? (_15494 ? asuint(((_15510 & 2147483647u) == 0u) ? asfloat(_15510) : min(asfloat(_13487), _15477)) : _13490) : _13487) : _13487;
-                                        // J (the select after the minimum): a back face commits.
-                                        if (!_15525)
-                                        {
-                                            rq5.CommitNonOpaqueTriangleHit();
-                                        }
-                                        _13487 = _13488;
-                                    }
-                                    _13488 = _13487;
-                                    if (rq5.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                    // Two queries with opaque triangles for the walk (nearest_faces.hlsli).
+                                    NearestFaces faces2 = nearest_faces(scene2, rq_ray, _1170);
+                                    _13528 = faces2.capped ? 4294967295u : 0u;
+                                    _13488 = faces2.front_t;
+                                    if (faces2.back)
                                     {
                                         _13494 = 1u;
-                                        _13486 = asuint(rq5.CommittedRayT());
+                                        _13486 = asuint(faces2.back_t);
                                     }
                                 }
                             }

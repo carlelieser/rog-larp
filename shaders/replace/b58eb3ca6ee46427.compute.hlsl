@@ -189,6 +189,11 @@
 //   reads the candidate instance's +52, +60 and +48 and its triangle's +48.
 
 #include "view_heap_layout.hlsli"
+// The inside / outside queries of a wall's faces (the bodies above that keep the nearest front t and commit a back
+// face) are two queries with opaque triangles, without a candidate loop: nearest_faces.hlsli, which says where they
+// differ from the walk. Their count, cap and flag above are those of the walk's loop, which is kept there for a ray
+// that meets an instance without culling.
+#include "nearest_faces.hlsli"
 #include "probe_shared_rays.hlsli"
 
 static uint _491;
@@ -234,7 +239,6 @@ static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES>
 static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _2912;
 static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _3431;
 static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _3569;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _5707;
 
 uint spvTextureSize(Texture1D<float4> Tex, uint Level, out uint Param)
 {
@@ -7602,78 +7606,22 @@ void comp_main()
                         float _5705 = asfloat(_5624);
                         float _5706 = asfloat(_5623);
                         bool _5736 = (((((!(isnan(_5701) || isnan(_5701))) && (!(isnan(_5702) || isnan(_5702)))) && (!(isnan(_5703) || isnan(_5703)))) && (!(isnan(_5704) || isnan(_5704)))) && (!(isnan(_5705) || isnan(_5705)))) && (!(isnan(_5706) || isnan(_5706)));
+                        NearestFaces faces1 = no_faces();
                         if (_5736)
                         {
                             RayDesc _23ident = {float3(_5701, _5702, _5703), 0.0f, float3(_5704, _5705, _5706), 10000.0f};
-                            // Site 7 (console entry 0x7050): structure view 2, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop.
-                            _5707.TraceRayInline(_54, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _23ident);
+                            // Site 7 (console entry 0x7050): structure view 2, mask 0xff. Two queries with opaque triangles for the walk (nearest_faces.hlsli).
+                            faces1 = nearest_faces(_54, _23ident, 4294967295u);
                         }
-                        uint _5741;
-                        _5741 = 1176256512u;
-                        uint _5742;
-                        uint site7_count = 0u;
-                        uint site7_cap = 0u;
-                        for (;;)
-                        {
-                            bool _5744;
-                            if (_5736)
-                            {
-                                bool _5743 = _5707.Proceed();
-                                _5744 = _5743;
-                            }
-                            else
-                            {
-                                _5744 = false;
-                            }
-                            if (!(0u != uint(_5744)))
-                            {
-                                break;
-                            }
-                            // The title's stop (console 0x720c-0x7214): the count reaching 0xffffffff ends the walk
-                            // with the cap flag all ones.
-                            site7_count = site7_count + 1u;
-                            if (site7_count == 4294967295u)
-                            {
-                                _5707.Abort();
-                                site7_cap = 4294967295u;
-                                break;
-                            }
-                            float _6872 = _5707.CandidateTriangleRayT();
-                            bool _6873 = _5707.CandidateTriangleFrontFace();
-                            uint _6875 = _6873 ? 254u : 255u;
-                            uint _6878 = _5741 | asuint(_6872);
-                            _5742 = (254u == _6875) ? asuint(((_6878 & 2147483647u) == 0u) ? asfloat(_6878) : min(asfloat(_5741), _6872)) : _5741;
-                            if (_6875 != 254u)
-                            {
-                                _5707.CommitNonOpaqueTriangleHit();
-                            }
-                            _5741 = _5742;
-                        }
+                        uint _5741 = faces1.front_t;
+                        uint site7_cap = faces1.capped ? 4294967295u : 0u;
                         uint _7968;
                         bool _9025;
                         {
                             bool _5750;
                             float _5751;
-                            if (_5736)
-                            {
-                                uint _5747 = _5707.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
-                                float _5749 = _5707.CommittedRayT();
-#else /* LARP_COMMITTED_GUARD */
-                                float _5749 = 0.0f;
-                                [branch] if (_5747 == 1u)
-                                {
-                                    _5749 = _5707.CommittedRayT();
-                                }
-#endif /* LARP_COMMITTED_GUARD */
-                                _5750 = _5747 == 1u;
-                                _5751 = _5749;
-                            }
-                            else
-                            {
-                                _5750 = false;
-                                _5751 = 0.0f;
-                            }
+                            _5750 = faces1.back;
+                            _5751 = faces1.back_t;
                             uint _5753 = uint(_5750);
                             uint _5781;
                             // The walk's cap flag counts as a hit (0x77d8, 0x77fc).

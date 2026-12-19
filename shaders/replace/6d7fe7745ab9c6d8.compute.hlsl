@@ -119,6 +119,11 @@
 //   the same in every lane once that descriptor is.
 
 #include "view_heap_layout.hlsli"
+// The inside / outside queries of a wall's faces (the bodies above that keep the nearest front t and commit a back
+// face) are two queries with opaque triangles, without a candidate loop: nearest_faces.hlsli, which says where they
+// differ from the walk. Their count, cap and flag above are those of the walk's loop, which is kept there for a ray
+// that meets an instance without culling.
+#include "nearest_faces.hlsli"
 
 static uint _31330;
 
@@ -11283,7 +11288,7 @@ void comp_main()
                                             uint _26385 = 0u;
                                             bool rq7_hit = false;
                                             float rq7_t = 0.0f;
-                                            // The pass count and the cap flag the stop in the loop below leaves (0 when the query runs no candidate).
+                                            // The pass count and the cap flag: 0 unless the ray takes the walk's loop (nearest_faces.hlsli).
                                             _26378 = 0u;
                                             _26731 = 0u;
                                             {
@@ -11293,35 +11298,15 @@ void comp_main()
                                                 if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                    rq.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, rq_ray);
-                                                    while (rq.Proceed())
-                                                    {
-                                                        // The title's stop (console 0xA4F4-0xA51C): a pass a candidate; at the cap (cb +0x1AC, _1013 <= the
-                                                        // count) the cap flag is all ones and the query ends.
-                                                        _26378 += 1u;
-                                                        if (_1013 <= _26378)
-                                                        {
-                                                            _26731 = 4294967295u;
-                                                            rq.Abort();
-                                                            break;
-                                                        }
-                                                        float rq_ct = rq.CandidateTriangleRayT();
-                                                        if (rq.CandidateTriangleFrontFace())
-                                                        {
-                                                            // The walk's min, as the translation computes v_min_f32 (0xA918-0xA978).
-                                                            uint rq_or = _26381 | asuint(rq_ct);
-                                                            _26381 = asuint(((rq_or & 2147483647u) == 0u) ? asfloat(rq_or) : min(asfloat(_26381), rq_ct));
-                                                        }
-                                                        else
-                                                        {
-                                                            rq.CommitNonOpaqueTriangleHit();
-                                                        }
-                                                    }
-                                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                    // Two queries with opaque triangles for the walk (nearest_faces.hlsli).
+                                                    NearestFaces faces1 = nearest_faces(scene2, rq_ray, _1013);
+                                                    _26381 = faces1.front_t;
+                                                    _26378 = faces1.passes;
+                                                    _26731 = faces1.capped ? 4294967295u : 0u;
+                                                    if (faces1.back)
                                                     {
                                                         rq7_hit = true;
-                                                        rq7_t = rq.CommittedRayT();
+                                                        rq7_t = faces1.back_t;
                                                     }
                                                 }
                                             }

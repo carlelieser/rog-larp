@@ -84,6 +84,11 @@
 //   and site 3's nearest front t depend on that order as the console's own do.
 
 #include "view_heap_layout.hlsli"
+// The inside / outside queries of a wall's faces (the bodies above that keep the nearest front t and commit a back
+// face) are two queries with opaque triangles, without a candidate loop: nearest_faces.hlsli, which says where they
+// differ from the walk. Their count, cap and flag above are those of the walk's loop, which is kept there for a ray
+// that meets an instance without culling.
+#include "nearest_faces.hlsli"
 
 static uint _591;
 static bool _19957;
@@ -5275,40 +5280,15 @@ void comp_main()
                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                rq.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, rq_ray);
-                                                while (rq.Proceed())
-                                                {
-                                                    // The title's stop (console 0x61B4, v_cmp_le_u32 s67, v31; s67 = cb +0x1AC, _1005): a lane whose count has
-                                                    // reached the cap leaves the walk with its committed state.
-                                                    if (_1005 <= rq3_n)
-                                                    {
-                                                        rq.Abort();
-                                                        break;
-                                                    }
-                                                    rq3_n += 1u;
-                                                    float rq_ct = rq.CandidateTriangleRayT();
-                                                    // The walk takes a candidate only in [0, the committed t); the query may offer one at it.
-                                                    float rq_ctmax = (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? rq.CommittedRayT() : rq_tmax;
-                                                    if (!((0.0f <= rq_ct) && (rq_ct < rq_ctmax)))
-                                                    {
-                                                        continue;
-                                                    }
-                                                    if (rq.CandidateTriangleFrontFace())
-                                                    {
-                                                        // The walk's min, as the translation computes it.
-                                                        uint rq_or = _14406 | asuint(rq_ct);
-                                                        _14406 = asuint(((rq_or & 2147483647u) == 0u) ? asfloat(rq_or) : min(asfloat(_14406), rq_ct));
-                                                    }
-                                                    else
-                                                    {
-                                                        rq.CommitNonOpaqueTriangleHit();
-                                                    }
-                                                }
-                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                // Two queries with opaque triangles for the walk (nearest_faces.hlsli).
+                                                // This walk tests its count before it counts the pass: it stops a pass after its cap.
+                                                NearestFaces faces1 = nearest_faces(scene1, rq_ray, min(_1005, 4294967294u) + 1u);
+                                                _14406 = faces1.front_t;
+                                                rq3_n = faces1.passes;
+                                                if (faces1.back)
                                                 {
                                                     rq3_hit = true;
-                                                    rq3_t = rq.CommittedRayT();
+                                                    rq3_t = faces1.back_t;
                                                 }
                                             }
                                             // At X: the committed t or t max, the nearest front t, the iteration count (the loop's), the triangle pointer

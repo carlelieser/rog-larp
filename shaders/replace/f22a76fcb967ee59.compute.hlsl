@@ -177,6 +177,11 @@
 //   kind v52, the bit v54 (0), triangle pointer v31.
 
 #include "view_heap_layout.hlsli"
+// The inside / outside queries of a wall's faces (the bodies above that keep the nearest front t and commit a back
+// face) are two queries with opaque triangles, without a candidate loop: nearest_faces.hlsli, which says where they
+// differ from the walk. Their count, cap and flag above are those of the walk's loop, which is kept there for a ray
+// that meets an instance without culling.
+#include "nearest_faces.hlsli"
 
 static uint _587;
 
@@ -212,8 +217,6 @@ groupshared uint _48[512];
 static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1183;
 static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1492;
 static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1618;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1984;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _2174;
 
 void comp_main()
 {
@@ -2599,62 +2602,17 @@ void comp_main()
                             {
                                 _48[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                                 bool _2013 = (((((!(isnan(_658) || isnan(_658))) && (!(isnan(_661) || isnan(_661)))) && (!(isnan(_664) || isnan(_664)))) && (!(isnan(_460) || isnan(_460)))) && (!(isnan(_471) || isnan(_471)))) && (!(isnan(_476) || isnan(_476)));
-                                if (_2013)
+                                NearestFaces faces1 = no_faces();
+                                if (_2013 && (_1946 || _1947))
                                 {
                                     RayDesc _13ident = {float3(_658, _661, _664), 0.0f, float3(_460, _471, _476), 10000.0f};
-                                    // Site 4 (console entry 0x2ff0): structure view 2, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                    _1984.TraceRayInline(_38, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _13ident);
+                                    // Site 4 (console entry 0x2ff0): structure view 2, mask 0xff. Two queries with opaque triangles for the walk (nearest_faces.hlsli).
+                                    faces1 = nearest_faces(_38, _13ident, _cap);
                                 }
-                                uint _2019;
-                                _2019 = 1176256512u;
-                                uint _2020;
-                                bool _3983;
-                                bool _4449;
-                                // s36, the walk's iteration count (0 at E), and v49, its cap flag.
-                                uint _2017 = 0u;
-                                bool _capped4 = false;
-                                for (;;)
-                                {
-                                    bool _2022;
-                                    if (_2013)
-                                    {
-                                        bool _2021 = _1984.Proceed();
-                                        _2022 = _2021;
-                                    }
-                                    else
-                                    {
-                                        _2022 = false;
-                                    }
-                                    bool _2025 = !(0u != uint(_2022));
-                                    if (_1946 ? _2025 : (_1947 ? _2025 : true))
-                                    {
-                                        _4449 = false;
-                                        _3983 = true;
-                                        break;
-                                    }
-                                    // The title's stop: a pass counted (0x31bc), the walk left where the count has reached the cap
-                                    // (`s_cmp_le_u32 s32, s36` at 0x31c4) with its flag set (0x31d0-0x31e8).
-                                    _2017 += 1u;
-                                    if (_cap <= _2017)
-                                    {
-                                        _1984.Abort();
-                                        _capped4 = true;
-                                        _4449 = false;
-                                        _3983 = true;
-                                        break;
-                                    }
-                                    float _2028 = _1984.CandidateTriangleRayT();
-                                    bool _2029 = _1984.CandidateTriangleFrontFace();
-                                    uint _2031 = _2029 ? 254u : 255u;
-                                    uint _2034 = _2019 | asuint(_2028);
-                                    bool _2040 = 254u == _2031;
-                                    _2020 = (_448 && (_1946 ? _2040 : (_1947 && _2040))) ? asuint(((_2034 & 2147483647u) == 0u) ? asfloat(_2034) : min(asfloat(_2019), _2028)) : _2019;
-                                    if (_2031 != 254u)
-                                    {
-                                        _1984.CommitNonOpaqueTriangleHit();
-                                    }
-                                    _2019 = _2020;
-                                }
+                                uint _2019 = _448 ? faces1.front_t : NO_FACE;
+                                bool _3983 = true;
+                                bool _4449 = false;
+                                bool _capped4 = faces1.capped;
                                 uint _4173;
                                 uint _4175;
                                 uint _4177;
@@ -2663,26 +2621,8 @@ void comp_main()
                                 {
                                     bool _2049;
                                     float _2050;
-                                    if (_2013)
-                                    {
-                                        uint _2046 = _1984.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
-                                        float _2048 = _1984.CommittedRayT();
-#else /* LARP_COMMITTED_GUARD */
-                                        float _2048 = 0.0f;
-                                        [branch] if (_2046 == 1u)
-                                        {
-                                            _2048 = _1984.CommittedRayT();
-                                        }
-#endif /* LARP_COMMITTED_GUARD */
-                                        _2049 = _2046 == 1u;
-                                        _2050 = _2048;
-                                    }
-                                    else
-                                    {
-                                        _2049 = false;
-                                        _2050 = 0.0f;
-                                    }
+                                    _2049 = faces1.back;
+                                    _2050 = faces1.back_t;
                                     bool _2054 = 0u != uint(_2049);
                                     // A lane that hit or was capped takes the test (0x381c-0x3838).
                                     bool _2055 = (_2054 || _capped4) ? false : true;
@@ -2780,60 +2720,17 @@ void comp_main()
                                 {
                                     _48[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                                     bool _2203 = (((((!(isnan(_658) || isnan(_658))) && (!(isnan(_661) || isnan(_661)))) && (!(isnan(_664) || isnan(_664)))) && (!(isnan(_460) || isnan(_460)))) && (!(isnan(_471) || isnan(_471)))) && (!(isnan(_476) || isnan(_476)));
+                                    NearestFaces faces2 = no_faces();
                                     if (_2203)
                                     {
                                         RayDesc _14ident = {float3(_658, _661, _664), 0.0f, float3(_460, _471, _476), 10000.0f};
-                                        // Site 5 (console entry 0x39f8): structure view 2, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                        _2174.TraceRayInline(_38, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _14ident);
+                                        // Site 5 (console entry 0x39f8): structure view 2, mask 0xff. Two queries with opaque triangles for the walk (nearest_faces.hlsli).
+                                        faces2 = nearest_faces(_38, _14ident, _cap);
                                     }
-                                    uint _2208;
-                                    _2208 = 1176256512u;
-                                    uint _2209;
-                                    bool _3987;
-                                    bool _4452;
-                                    // s23, the walk's iteration count (0 at E), and v51, its cap flag.
-                                    uint _2206 = 0u;
-                                    bool _capped5 = false;
-                                    for (;;)
-                                    {
-                                        bool _2211;
-                                        if (_2203)
-                                        {
-                                            bool _2210 = _2174.Proceed();
-                                            _2211 = _2210;
-                                        }
-                                        else
-                                        {
-                                            _2211 = false;
-                                        }
-                                        if (!(0u != uint(_2211)))
-                                        {
-                                            _4452 = false;
-                                            _3987 = true;
-                                            break;
-                                        }
-                                        // The title's stop: a pass counted (0x3bc4), the walk left where the count has reached the cap
-                                        // (`s_cmp_le_u32 s32, s23` at 0x3bcc) with its flag set (0x3be0-0x3c00).
-                                        _2206 += 1u;
-                                        if (_cap <= _2206)
-                                        {
-                                            _2174.Abort();
-                                            _capped5 = true;
-                                            _4452 = false;
-                                            _3987 = true;
-                                            break;
-                                        }
-                                        float _2286 = _2174.CandidateTriangleRayT();
-                                        bool _2287 = _2174.CandidateTriangleFrontFace();
-                                        uint _2289 = _2287 ? 254u : 255u;
-                                        uint _2292 = _2208 | asuint(_2286);
-                                        _2209 = (254u == _2289) ? asuint(((_2292 & 2147483647u) == 0u) ? asfloat(_2292) : min(asfloat(_2208), _2286)) : _2208;
-                                        if (_2289 != 254u)
-                                        {
-                                            _2174.CommitNonOpaqueTriangleHit();
-                                        }
-                                        _2208 = _2209;
-                                    }
+                                    uint _2208 = faces2.front_t;
+                                    bool _3987 = true;
+                                    bool _4452 = false;
+                                    bool _capped5 = faces2.capped;
                                     uint _4168;
                                     uint _4170;
                                     bool _4482;
@@ -2841,26 +2738,8 @@ void comp_main()
                                     {
                                         bool _2217;
                                         float _2218;
-                                        if (_2203)
-                                        {
-                                            uint _2214 = _2174.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
-                                            float _2216 = _2174.CommittedRayT();
-#else /* LARP_COMMITTED_GUARD */
-                                            float _2216 = 0.0f;
-                                            [branch] if (_2214 == 1u)
-                                            {
-                                                _2216 = _2174.CommittedRayT();
-                                            }
-#endif /* LARP_COMMITTED_GUARD */
-                                            _2217 = _2214 == 1u;
-                                            _2218 = _2216;
-                                        }
-                                        else
-                                        {
-                                            _2217 = false;
-                                            _2218 = 0.0f;
-                                        }
+                                        _2217 = faces2.back;
+                                        _2218 = faces2.back_t;
                                         bool _2222 = 0u != uint(_2217);
                                         // A lane that hit or was capped takes the test (0x4224-0x423c).
                                         bool _2222c = _2222 || _capped5;

@@ -113,6 +113,11 @@
 // - Site 3: only whether a triangle was committed and its t, with the front-face t the body kept.
 
 #include "view_heap_layout.hlsli"
+// The inside / outside queries of a wall's faces (the bodies above that keep the nearest front t and commit a back
+// face) are two queries with opaque triangles, without a candidate loop: nearest_faces.hlsli, which says where they
+// differ from the walk. Their count, cap and flag above are those of the walk's loop, which is kept there for a ray
+// that meets an instance without culling.
+#include "nearest_faces.hlsli"
 
 static uint _491;
 
@@ -150,7 +155,6 @@ struct SPIRV_Cross_Input
 groupshared uint _66[512];
 static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1010;
 static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1611;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _3611;
 
 uint spvTextureSize(Texture1D<float4> Tex, uint Level, out uint Param)
 {
@@ -3158,53 +3162,15 @@ void comp_main()
                     float _3609 = asfloat(_3529);
                     float _3610 = asfloat(_3528);
                     bool _3640 = (((((!(isnan(_3605) || isnan(_3605))) && (!(isnan(_3606) || isnan(_3606)))) && (!(isnan(_3607) || isnan(_3607)))) && (!(isnan(_3608) || isnan(_3608)))) && (!(isnan(_3609) || isnan(_3609)))) && (!(isnan(_3610) || isnan(_3610)));
+                    NearestFaces faces1 = no_faces();
                     if (_3640)
                     {
                         RayDesc _8ident = {float3(_3605, _3606, _3607), 0.0f, float3(_3608, _3609, _3610), 10000.0f};
-                        // Site 3 (console entry 0x38d0): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop.
-                        _3611.TraceRayInline(_53, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _8ident);
+                        // Site 3 (console entry 0x38d0): structure view 1, mask 0xff. Two queries with opaque triangles for the walk (nearest_faces.hlsli).
+                        faces1 = nearest_faces(_53, _8ident, 4294967295u);
                     }
-                    uint _3645;
-                    _3645 = 1176256512u;
-                    uint _3646;
-                    uint site3_count = 0u;
-                    uint site3_cap = 0u;
-                    for (;;)
-                    {
-                        bool _3648;
-                        if (_3640)
-                        {
-                            bool _3647 = _3611.Proceed();
-                            _3648 = _3647;
-                        }
-                        else
-                        {
-                            _3648 = false;
-                        }
-                        if (!(0u != uint(_3648)))
-                        {
-                            break;
-                        }
-                        // The title's stop (console 0x3a8c-0x3a94): the count reaching 0xffffffff ends the walk with
-                        // the cap flag all ones.
-                        site3_count = site3_count + 1u;
-                        if (site3_count == 4294967295u)
-                        {
-                            _3611.Abort();
-                            site3_cap = 4294967295u;
-                            break;
-                        }
-                        float _4768 = _3611.CandidateTriangleRayT();
-                        bool _4769 = _3611.CandidateTriangleFrontFace();
-                        uint _4771 = _4769 ? 254u : 255u;
-                        uint _4774 = _3645 | asuint(_4768);
-                        _3646 = (254u == _4771) ? asuint(((_4774 & 2147483647u) == 0u) ? asfloat(_4774) : min(asfloat(_3645), _4768)) : _3645;
-                        if (_4771 != 254u)
-                        {
-                            _3611.CommitNonOpaqueTriangleHit();
-                        }
-                        _3645 = _3646;
-                    }
+                    uint _3645 = faces1.front_t;
+                    uint site3_cap = faces1.capped ? 4294967295u : 0u;
                     uint _5451;
                     uint _5453;
                     uint _5455;
@@ -3212,26 +3178,8 @@ void comp_main()
                     {
                         bool _3654;
                         float _3655;
-                        if (_3640)
-                        {
-                            uint _3651 = _3611.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
-                            float _3653 = _3611.CommittedRayT();
-#else /* LARP_COMMITTED_GUARD */
-                            float _3653 = 0.0f;
-                            [branch] if (_3651 == 1u)
-                            {
-                                _3653 = _3611.CommittedRayT();
-                            }
-#endif /* LARP_COMMITTED_GUARD */
-                            _3654 = _3651 == 1u;
-                            _3655 = _3653;
-                        }
-                        else
-                        {
-                            _3654 = false;
-                            _3655 = 0.0f;
-                        }
+                        _3654 = faces1.back;
+                        _3655 = faces1.back_t;
                         uint _3657 = uint(_3654);
                         uint _3685;
                         // The walk's cap flag counts as a hit (0x4058, 0x407c).
