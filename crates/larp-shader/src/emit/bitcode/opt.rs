@@ -1420,7 +1420,30 @@ impl Module {
     /// that sign is all the two differ in. Seen is what reaches memory, an output or an
     /// integer, or a reciprocal; a compare, a sum or a texture coordinate takes both zeros
     /// for one, and a product in a legacy product of its own is +0 for either.
+    ///
+    /// A legacy product whose bits are masked ([`Self::masked_bits`]) becomes the select
+    /// again by the same rule: what a host then does to the select can only change that sign,
+    /// and a host with an instruction for it makes one of the two compares and the product. It
+    /// does too, seen or not, where no host can drop the select ([`Self::select_is_kept`]).
     fn drop_zero_signs(&mut self) -> bool {
+        let written: Vec<(u32, (V, V))> = self
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter_map(|&i| Some((i, self.masked_bits(i)?)))
+            .collect();
+        // Per product's bits under a mask: whether each read of them is a mask that gives +0
+        // for a zero factor, per factor.
+        let mut under: FxHashMap<V, [bool; 2]> =
+            written.iter().map(|&(_, (_, bits))| (bits, [true; 2])).collect();
+        // Every mask is a select while the readers are looked at. (the mask, as it was)
+        let masked: Vec<(u32, Op)> = written
+            .into_iter()
+            .map(|(i, (zero, bits))| {
+                let select = Op::Select(zero, self.i32(0), bits);
+                (i, std::mem::replace(&mut self.insts[i as usize].op, select))
+            })
+            .collect();
         let candidate = |m: &Self, i: u32| -> Option<Op> {
             let Op::Select(c, t, V::Inst(f)) = m.insts[i as usize].op else { return None };
             let Op::Bin(Bin::Mul, a, b) = m.insts[f as usize].op else { return None };
@@ -1440,18 +1463,41 @@ impl Module {
             .flat_map(|b| &b.body)
             .filter_map(|&i| candidate(self, i).map(|op| (i, op)))
             .collect();
-        if found.is_empty() {
+        if found.is_empty() && masked.is_empty() {
             return false;
         }
         // Where every read of a product is a select that gives +0 for a zero factor, per
         // factor: the products with a reader that is none.
         let mut bare = vec![[false; 2]; self.insts.len()];
         let live: Vec<u32> = self.blocks.iter().flat_map(|b| b.phis.iter().chain(&b.body)).copied().collect();
+        if !under.is_empty() {
+            for &u in &live {
+                let op = &self.insts[u as usize].op;
+                for_each_operand(op, |v| {
+                    let Some(all) = under.get_mut(&v) else { return };
+                    let asks = match (op, self.product_of_bits(v)) {
+                        (&Op::Select(c, t, f), Some((_, a, b)))
+                            if f == v && c != v && self.int_value(t) == Some(0) =>
+                        {
+                            [self.zero_asks(c, a), self.zero_asks(c, b)]
+                        }
+                        _ => [false; 2],
+                    };
+                    all[0] &= asks[0];
+                    all[1] &= asks[1];
+                });
+            }
+        }
         for &u in &live {
             let op = &self.insts[u as usize].op;
             for_each_operand(op, |v| {
                 let V::Inst(p) = v else { return };
                 let Op::Bin(Bin::Mul, a, b) = self.insts[p as usize].op else { return };
+                if let Some(all) = under.get(&V::Inst(u)) {
+                    bare[p as usize][0] |= !all[0];
+                    bare[p as usize][1] |= !all[1];
+                    return;
+                }
                 let masked = |x: V| {
                     matches!(*op, Op::Select(c, t, f) if f == v && t != v && c != v
                         && self.float_k(t).is_some_and(|k| k.to_bits() == 0)
@@ -1535,6 +1581,13 @@ impl Module {
             }
         }
         let mut changed = false;
+        for (i, mask) in masked {
+            if seen[i as usize] && !self.select_is_kept(i) {
+                self.insts[i as usize].op = mask;
+            } else {
+                changed = true;
+            }
+        }
         for (i, op) in found {
             if !seen[i as usize] {
                 self.insts[i as usize].op = op;
@@ -1542,6 +1595,131 @@ impl Module {
             }
         }
         changed
+    }
+
+    /// Whether no compiler can make the plain product of the legacy product `i` written as a
+    /// select. It may (Mesa does: `fmulz` of `nir_opt_algebraic.py`) where it proves both
+    /// factors finite, or one finite and no zero: not where a factor may be a NaN and the
+    /// other a NaN or a zero, as a proof of either would be wrong.
+    fn select_is_kept(&self, i: u32) -> bool {
+        const DEPTH: u32 = 8;
+        let Op::Select(_, _, bits) = self.insts[i as usize].op else { return false };
+        let Some((_, a, b)) = self.product_of_bits(bits) else { return false };
+        let (na, nb) = (self.may_be_nan(a, DEPTH), self.may_be_nan(b, DEPTH));
+        na && nb || na && self.may_be_zero(b) || nb && self.may_be_zero(a)
+    }
+
+    /// Whether some input of the program makes the f32 `v`, or the one whose bits the integer
+    /// `v` is, a NaN: bits read from memory may be any, and arithmetic hands a NaN on. `false`
+    /// where that is not plain.
+    fn may_be_nan(&self, v: V, depth: u32) -> bool {
+        if self.is_opaque_f32(v) {
+            return true;
+        }
+        let V::Inst(i) = v else { return false };
+        let Some(depth) = depth.checked_sub(1) else { return false };
+        let nan = |v: V| self.may_be_nan(v, depth);
+        let inst = &self.insts[i as usize];
+        let float = self.types[inst.ty.0 as usize] == TypeDef::Float;
+        match &inst.op {
+            // (`x - x` and `x / x` a compiler may fold)
+            Op::Bin(Bin::Add | Bin::Mul, a, b) if float => nan(*a) || nan(*b),
+            Op::Bin(Bin::Sub | Bin::SDiv, a, b) if float => a != b && (nan(*a) || nan(*b)),
+            Op::Phi(from) => from.iter().any(|&(x, _)| nan(x)),
+            // (an arm the condition asks about may be one only where it is none)
+            Op::Select(c, t, f) => {
+                let free = |x: V| {
+                    matches!(*c, V::Inst(c) if matches!(self.insts[c as usize].op, Op::Cmp(_, a, b) if a != x && b != x))
+                };
+                match self.masked_select(i) {
+                    Some(product) => nan(product),
+                    None => free(*t) && nan(*t) || free(*f) && nan(*f),
+                }
+            }
+            Op::Cast(Cast::Bitcast, x) => nan(*x),
+            Op::Bin(Bin::And, ..) => self.masked_bits(i).is_some_and(|(_, bits)| nan(bits)),
+            Op::Call(f, args) => {
+                let code = args.first().and_then(|&c| self.int_value(c)).unwrap_or(-1);
+                match (self.funcs[*f as usize].name.as_str(), code, args.as_slice()) {
+                    // |x|, cos, sin, exp, frc, log, sqrt, rsqrt, the roundings
+                    ("dx.op.unary.f32", 6 | 12 | 13 | 21..=29, &[_, x]) => nan(x),
+                    // the greater and the lesser give the other one for a NaN
+                    ("dx.op.binary.f32", 35 | 36, &[_, a, b]) => nan(a) && nan(b),
+                    ("dx.op.tertiary.f32", 46, &[_, a, b, c]) => nan(a) || nan(b) || nan(c),
+                    ("dx.op.legacyF16ToF32", _, &[_, x]) => self.is_word_of_memory(x),
+                    ("dx.op.loadInput.f32", ..) => true,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether some input of the program makes the f32 `v`, which is no NaN for any, a zero.
+    /// `false` where that is not plain.
+    fn may_be_zero(&self, v: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::UiToFp | Cast::SiToFp, x) => self.is_word_of_memory(*x),
+            // Saturate makes 0 of a NaN.
+            Op::Call(f, args) => {
+                self.funcs[*f as usize].name == "dx.op.unary.f32"
+                    && args.len() == 2
+                    && self.int_value(args[0]) == Some(7)
+                    && self.may_be_nan(args[1], 8)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the integer `v` is a word read from memory or a resource, or its low or high
+    /// half: any bits.
+    fn is_word_of_memory(&self, v: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::And, x, k) => self.int_value(k) == Some(0xFFFF) && self.is_word_of_memory(x),
+            Op::Bin(Bin::LShr, x, k) => self.int_value(k) == Some(16) && self.is_word_of_memory(x),
+            _ => self.is_opaque_f32(v),
+        }
+    }
+
+    /// The product of a legacy product written as a select, `zero ? +0 : a * b`, or the bits
+    /// of both.
+    fn masked_select(&self, i: u32) -> Option<V> {
+        let Op::Select(zero, none, product) = self.insts[i as usize].op else { return None };
+        let (_, a, b) = self.product_of_bits(product)?;
+        let none = self.int_value(none).or_else(|| self.float_k(none).map(|k| i64::from(k.to_bits())));
+        (none == Some(0) && self.asks_only(zero, a, b)).then_some(product)
+    }
+
+    /// The condition and the product's bits of a legacy product written as those bits under an
+    /// integer mask, `bits(a * b) & (zero ? 0 : !0)`, where `zero` asks whether a factor is a
+    /// zero (`Lower::zero_where`).
+    fn masked_bits(&self, i: u32) -> Option<(V, V)> {
+        let Op::Bin(Bin::And, x, y) = self.insts[i as usize].op else { return None };
+        [(x, y), (y, x)].into_iter().find_map(|(bits, mask)| {
+            let V::Inst(m) = mask else { return None };
+            let Op::Select(zero, none, all) = self.insts[m as usize].op else { return None };
+            let masks = self.int_value(none) == Some(0) && self.int_value(all).is_some_and(|k| k as u32 == u32::MAX);
+            let (_, a, b) = self.product_of_bits(bits)?;
+            (masks && self.asks_only(zero, a, b)).then_some((zero, bits))
+        })
+    }
+
+    /// The product `v` is, or is the bits of, and its factors.
+    fn product_of_bits(&self, v: V) -> Option<(V, V, V)> {
+        let V::Inst(i) = v else { return None };
+        match self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, p) if matches!(p, V::Inst(_)) => {
+                let V::Inst(q) = p else { return None };
+                let Op::Bin(Bin::Mul, a, b) = self.insts[q as usize].op else { return None };
+                (self.types[self.insts[q as usize].ty.0 as usize] == TypeDef::Float).then_some((p, a, b))
+            }
+            Op::Bin(Bin::Mul, a, b) if self.types[self.insts[i as usize].ty.0 as usize] == TypeDef::Float => {
+                Some((v, a, b))
+            }
+            _ => None,
+        }
     }
 
     /// Whether `c` holds wherever the f32 `x` is a zero: `x == 0`, or that or something.
@@ -9529,6 +9707,112 @@ mod tests {
             let body = &k.m.blocks[k.b].body;
             let selects = body.iter().filter(|&&i| matches!(k.m.insts[i as usize].op, Op::Select(..))).count();
             assert_eq!(selects, usize::from(stays), "{what}");
+            k.m.write();
+        }
+    }
+
+    /// [`Module::drop_zero_signs`]: a legacy product under an integer mask is a select again
+    /// where no reader tells -0 from +0, and where no host can prove that its factors let it
+    /// make the plain product of the select; else it keeps the mask.
+    #[test]
+    fn masked_legacy_products_are_selects_where_no_host_can_change_the_result() {
+        #[derive(Clone, Copy, Debug)]
+        enum Factor {
+            /// The bits of a word of a buffer.
+            Word,
+            /// That and 1 added: a NaN where the word is one.
+            WordPlusOne,
+            /// An integer's value: finite for any.
+            Number,
+            /// The greater of a word's bits and 2: 2 where the word is a NaN.
+            AtLeastTwo,
+            /// A word's bits, 2 where they are above it.
+            AtMostTwo,
+            /// A word's bits clamped to [0, 1]: 0 where the word is a NaN.
+            Saturated,
+            MinusThree,
+        }
+        use Factor::*;
+        fn make(k: &mut Kit, f: Factor, row: u32) -> V {
+            let (i32t, f32t) = (k.m.int(32), k.m.float());
+            let (z0, row) = (k.m.i32(0), k.m.i32(row));
+            let ret = k.m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+            let fty = k.m.func_ty(ret, vec![i32t, i32t]);
+            let load = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+            let two = k.m.f32(2f32.to_bits());
+            if let Number = f {
+                let i = k.m.call(k.b, k.reads, vec![z0, row]);
+                return k.m.cast(k.b, Cast::SiToFp, i, f32t);
+            }
+            if let MinusThree = f {
+                return k.m.f32((-3f32).to_bits());
+            }
+            let read = k.m.call(k.b, load, vec![z0, row]);
+            let word = k.m.extract(k.b, read, 0);
+            let word = k.m.cast(k.b, Cast::Bitcast, word, f32t);
+            match f {
+                WordPlusOne => {
+                    let one = k.m.f32(1f32.to_bits());
+                    k.m.bin(k.b, Bin::Add, word, one)
+                }
+                AtLeastTwo => {
+                    let fty = k.m.func_ty(f32t, vec![i32t, f32t, f32t]);
+                    let max = k.m.function("dx.op.binary.f32", fty, Some(Attr::ReadNone), false);
+                    let code = k.m.i32(35);
+                    k.m.call(k.b, max, vec![code, word, two])
+                }
+                AtMostTwo => {
+                    let above = k.m.cmp(k.b, pred::OGT, word, two);
+                    k.m.select(k.b, above, two, word)
+                }
+                Saturated => {
+                    let fty = k.m.func_ty(f32t, vec![i32t, f32t]);
+                    let sat = k.m.function("dx.op.unary.f32", fty, Some(Attr::ReadNone), false);
+                    let code = k.m.i32(7);
+                    k.m.call(k.b, sat, vec![code, word])
+                }
+                _ => word,
+            }
+        }
+        // (the factors, whether the product's bits are stored, whether the mask stays)
+        for (a, b, stored, stays) in [
+            (Number, Number, true, true),
+            (Number, Number, false, false),
+            (WordPlusOne, WordPlusOne, true, false),
+            (WordPlusOne, Number, true, true),
+            (WordPlusOne, Saturated, true, false),
+            (Saturated, Saturated, true, true),
+            (WordPlusOne, AtLeastTwo, true, true),
+            (WordPlusOne, AtMostTwo, true, true),
+            (WordPlusOne, MinusThree, true, true),
+            (WordPlusOne, MinusThree, false, false),
+        ] {
+            let mut k = kit();
+            let (i32t, f32t) = (k.m.int(32), k.m.float());
+            let (x, y) = (make(&mut k, a, 1), make(&mut k, b, 2));
+            let (z0, all, f0) = (k.m.i32(0), k.m.i32(u32::MAX), k.m.f32(0));
+            let product = k.m.bin(k.b, Bin::Mul, x, y);
+            let xz = k.m.cmp(k.b, pred::OEQ, x, f0);
+            let yz = k.m.cmp(k.b, pred::OEQ, y, f0);
+            let zero = k.m.bin(k.b, Bin::Or, xz, yz);
+            let keep = k.m.select(k.b, zero, z0, all);
+            let bits = k.m.cast(k.b, Cast::Bitcast, product, i32t);
+            let kept = k.m.bin(k.b, Bin::And, bits, keep);
+            let masked = k.m.cast(k.b, Cast::Bitcast, kept, f32t);
+            let out = if stored {
+                k.m.cast(k.b, Cast::Bitcast, masked, i32t)
+            } else {
+                let two = k.m.f32(2f32.to_bits());
+                let above = k.m.cmp(k.b, pred::OGT, masked, two);
+                k.m.cast(k.b, Cast::ZExt, above, i32t)
+            };
+            k.m.call(k.b, k.writes, vec![out, z0]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(DEFAULT);
+            let body = &k.m.blocks[k.b].body;
+            let has = |f: &dyn Fn(&Op) -> bool| body.iter().any(|&i| f(&k.m.insts[i as usize].op));
+            assert_eq!(has(&|op| matches!(op, Op::Bin(Bin::And, ..))), stays, "{a:?} * {b:?}, stored {stored}");
+            assert!(has(&|op| matches!(op, Op::Bin(Bin::Mul, ..))), "{a:?} * {b:?}: no product");
             k.m.write();
         }
     }
