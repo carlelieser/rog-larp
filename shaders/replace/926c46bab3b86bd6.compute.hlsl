@@ -2304,6 +2304,9 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
         o160[uint2(px, py)] = 0.0f;                               // 0x1d4
     }
 
+    // A group without a lane for a copy ends here. setup() stays unconditional past this: its uniform
+    // values stay in scalar registers (and dxc 1.10 drops `if (c) K = setup()`: K then reads as 0).
+    if (!meet_any(path != 0u)) return;
     K = setup(lx, ly, gid);
     // The four copies are the same code (the listing's instructions, register names aside), run in this order.
     [loop] for (uint c = 1u; c <= 4u; c++) run_copy(path == c, lx, ly);
