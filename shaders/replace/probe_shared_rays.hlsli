@@ -1,7 +1,8 @@
 // probe_shared_rays.hlsli: one ray for several of a probe's directions, where a frame traces more probes
 // than the title's own budget: shared by the replacements of the two light caches' gather programs,
 // Primary_GatherVBuffer_WithFar (3592426e3e9142d8) and IrradianceCache_GatherVBuffer_WithFar
-// (b58eb3ca6ee46427).
+// (b58eb3ca6ee46427), and their forms without the far structure, Primary_GatherVBuffer (aeb93e0888250bd3) and
+// IrradianceCache_GatherVBuffer (a74a0746279f960d).
 //
 // The title's schedulers (321cc098721d9ca3, 29cb081b31c4db70) list the probes to trace in a frame: at most 256
 // whose light is old, and with no bound every probe that has none yet (one the camera's movement brought in).
@@ -24,7 +25,8 @@
 
 #define PROBES_IN_FULL 256u
 
-// The layer's copies of the triangles' positions, and the instance arrays of the top levels at t248 and t249.
+// The layer's copies of the triangles' positions, and the instance arrays of the top levels at t248 and t249
+// (the second only in the programs with the far structure).
 RWByteAddressBuffer rt_pool : register(u254, space1);
 RWByteAddressBuffer rt_instances0 : register(u248, space1);
 RWByteAddressBuffer rt_instances1 : register(u249, space1);
