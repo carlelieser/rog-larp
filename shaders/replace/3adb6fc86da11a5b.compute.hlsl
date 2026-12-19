@@ -509,6 +509,9 @@ void comp_main()
                 uint _942 = min((_938 ? HEAP_VIEW_SLOT : _936), NULL_SLOT);
                 uint _954 = asuint(asfloat(uint3(_592, _592, heap_ByteAddressBuffer(_942).Load<uint>(((min(((_938 ? (_936 << 4u) : 0u) + 112u), 2147483584u) >> 2u) + 2u) * 4 + 0))).z);
                 uint _959 = min((((_113 + 608u) >> 5u) << 2u), 2147483584u);
+                // Read here once for the candidate loops: no candidate changes the list or the shift.
+                uint _959_slot = asuint(asfloat(table_lists.Load<uint>((_959 >> 2u) * 4 + 0)));
+                uint _959_shift = asuint(asfloat(view_shifts.Load<uint>((min((min(_959_slot, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                 uint _962 = (_664 >> 23u) & 255u;
                 bool _968 = _962 == 255u;
                 bool _969 = (_664 & 8388607u) == 0u;
@@ -788,8 +791,8 @@ void comp_main()
                                         uint _3929 = (_q1.CandidateGeometryIndex() << 8u) >> 8u;
                                         uint _3931 = _3830 + _3929;
                                         uint _3932 = _3931 * 116u;
-                                        uint _3938 = asuint(asfloat(table_lists.Load<uint>((_959 >> 2u) * 4 + 0)));
-                                        uint _3946 = asuint(asfloat(view_shifts.Load<uint>((min((min(_3938, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                                        uint _3938 = _959_slot;
+                                        uint _3946 = _959_shift;
                                         uint _3947 = _3932 + _3946;
                                         uint _3950 = min(_3938, NULL_SLOT);
                                         uint _3957 = asuint(asfloat(heap_ByteAddressBuffer(_3950).Load<uint>((min(((_3947 < _3946) ? _3932 : _3947), 2147483584u) >> 2u) * 4 + 0)));

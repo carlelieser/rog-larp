@@ -176,6 +176,9 @@ void comp_main()
     uint _99 = _98.y;
     uint _100 = _98.x;
     uint _107 = min((((_100 + 416u) >> 5u) << 2u), 2147483584u);
+    // Read here once for the candidate loops: no candidate changes the list or the shift.
+    uint _107_slot = asuint(asfloat(table_lists.Load<uint>((_107 >> 2u) * 4 + 0)));
+    uint _107_shift = asuint(asfloat(view_shifts.Load<uint>((min((min(_107_slot, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _113 = min((((_100 + 640u) >> 5u) << 2u), 2147483584u);
     uint _119 = asuint(asfloat(table_lists.Load<uint>((_113 >> 2u) * 4 + 0)));
     uint _120 = min(_119, NULL_SLOT);
@@ -706,8 +709,8 @@ void comp_main()
                         uint _1318 = _1085.CandidatePrimitiveIndex();
                         uint _1321 = ((_1316 << 8u) >> 8u) + (16777215u & _1315);
                         uint _1322 = _1321 * 116u;
-                        uint _1328 = asuint(asfloat(table_lists.Load<uint>((_107 >> 2u) * 4 + 0)));
-                        uint _1336 = asuint(asfloat(view_shifts.Load<uint>((min((min(_1328, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                        uint _1328 = _107_slot;
+                        uint _1336 = _107_shift;
                         uint _1337 = _1322 + _1336;
                         uint _1340 = min(_1328, NULL_SLOT);
                         uint _1347 = asuint(asfloat(heap_ByteAddressBuffer(_1340).Load<uint>((min(((_1337 < _1336) ? _1322 : _1337), 2147483584u) >> 2u) * 4 + 0)));
@@ -736,8 +739,8 @@ void comp_main()
                                 if (_1356)
                                 {
                                     uint _1357 = _1322 + 4u;
-                                    uint _1362 = asuint(asfloat(table_lists.Load<uint>((_107 >> 2u) * 4 + 0)));
-                                    uint _1370 = asuint(asfloat(view_shifts.Load<uint>((min((min(_1362, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                                    uint _1362 = _107_slot;
+                                    uint _1370 = _107_shift;
                                     uint _1371 = _1357 + _1370;
                                     uint _1374 = min(_1362, NULL_SLOT);
                                     bool _1385 = 254u == (_1311 ? 254u : 255u);
@@ -1679,8 +1682,8 @@ void comp_main()
                                 uint _1917 = _1696.CandidatePrimitiveIndex();
                                 uint _1920 = ((_1915 << 8u) >> 8u) + (16777215u & _1914);
                                 uint _1921 = _1920 * 116u;
-                                uint _1926 = asuint(asfloat(table_lists.Load<uint>((_107 >> 2u) * 4 + 0)));
-                                uint _1934 = asuint(asfloat(view_shifts.Load<uint>((min((min(_1926, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                                uint _1926 = _107_slot;
+                                uint _1934 = _107_shift;
                                 uint _1935 = _1921 + _1934;
                                 uint _1938 = min(_1926, NULL_SLOT);
                                 uint _1945 = asuint(asfloat(heap_ByteAddressBuffer(_1938).Load<uint>((min(((_1935 < _1934) ? _1921 : _1935), 2147483584u) >> 2u) * 4 + 0)));
@@ -1709,8 +1712,8 @@ void comp_main()
                                         if (_1951)
                                         {
                                             uint _1952 = _1921 + 4u;
-                                            uint _1957 = asuint(asfloat(table_lists.Load<uint>((_107 >> 2u) * 4 + 0)));
-                                            uint _1965 = asuint(asfloat(view_shifts.Load<uint>((min((min(_1957, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                                            uint _1957 = _107_slot;
+                                            uint _1965 = _107_shift;
                                             uint _1966 = _1952 + _1965;
                                             uint _1969 = min(_1957, NULL_SLOT);
                                             bool _1980 = 254u == (_1910 ? 254u : 255u);

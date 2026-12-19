@@ -138,9 +138,11 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
+#include "shadow_alpha_tables.hlsli"
+
 // The candidate body of site 0 (console C 0x2804 .. J 0x2a3c): the walk's, as the translation has it,
-// with what it reads of the walk from the query (header). Arguments: a0 _164, a1 _1992, a2 _3729, a3 _1990, a4 _3728, a5 _2002, a6 _3730, a7 _64.
-bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
+// with what it reads of the walk from the query (header). Arguments: tables (shadow_alpha_tables.hlsli), a1 _1992, a2 _3729, a3 _1990, a4 _3728, a5 _2002, a6 _3730, a7 _64.
+bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, ShadowAlphaTables tables, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -154,23 +156,16 @@ bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     {
         b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
     }
-    uint b4 = min((((a0 + 256u) >> 5u) << 2u), 2147483584u);
-    uint b5 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-    uint b6 = min(b5, NULL_SLOT);
-    uint b7 = asuint(asfloat(view_shifts.Load<uint>((min((min(b5, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint b8 = (16383u & asuint(asfloat(b2))) + b3;
     uint b9 = b8 * 116u;
     uint b10 = b9 + 4u;
-    uint b11 = b10 + b7;
-    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b6).Load<uint>((min(((b11 < b7) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
+    uint b11 = b10 + tables.records_shift;
+    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b11 < tables.records_shift) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
     uint b13;
     if (b12)
     {
-        uint b14 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b15 = min(b14, NULL_SLOT);
-        uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b17 = b9 + b16;
-        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        uint b17 = b9 + tables.records_shift;
+        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b17 < tables.records_shift) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
     }
     else
     {
@@ -183,54 +178,35 @@ bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     }
     else
     {
-        uint b19 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b20 = min(b19, NULL_SLOT);
-        uint b21 = asuint(asfloat(view_shifts.Load<uint>((min((min(b19, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         float b22 = mad(cand_t, a1, asfloat(a2));
         float b23 = mad(cand_t, a3, asfloat(a4));
         uint b24 = (b13 * 116u) + 84u;
-        uint b25 = b24 + b21;
+        uint b25 = b24 + tables.records_shift;
         uint b26 = asuint(asfloat(cand_instance_id));
         uint b27 = ((b26 >> 10u) & 8191u) * 68u;
         uint b28 = b27 + 48u;
-        uint b29 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b30 = min(b29, NULL_SLOT);
-        uint b31 = asuint(asfloat(view_shifts.Load<uint>((min((min(b29, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b32 = b27 + 60u;
-        uint b33 = b28 + b31;
-        uint b34 = b32 + b31;
+        uint b33 = b28 + tables.materials_shift;
+        uint b34 = b32 + tables.materials_shift;
         float b35 = mad(cand_t, a5, asfloat(a6));
-        uint b36 = ((asuint(asfloat(heap_ByteAddressBuffer(b30).Load<uint>((min(((b34 < b31) ? b32 : b34), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b26)) << 5u;
-        uint b37 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b38 = min(b37, NULL_SLOT);
-        uint b39 = asuint(asfloat(view_shifts.Load<uint>((min((min(b37, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b40 = b36 + b39;
-        uint b41 = b36 + 4u;
-        uint b42 = b41 + b39;
-        uint b43 = b36 + 8u;
-        uint b44 = b43 + b39;
-        uint b45 = b36 + 12u;
-        uint b46 = b45 + b39;
-        uint b47 = b36 + 16u;
-        uint b48 = b47 + b39;
-        uint b49 = b36 + 20u;
-        uint b50 = b49 + b39;
-        uint b51 = b36 + 24u;
-        uint b52 = b51 + b39;
-        uint b53 = b36 + 28u;
-        uint b54 = b53 + b39;
-        float4 b55 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b30).Load<uint>((min(((b33 < b31) ? b28 : b33), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b40 < b39) ? b36 : b40), 2147483584u) >> 2u) * 4 + 0)), b23, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b42 < b39) ? b41 : b42), 2147483584u) >> 2u) * 4 + 0)), b22, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b44 < b39) ? b43 : b44), 2147483584u) >> 2u) * 4 + 0)), b35, asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b46 < b39) ? b45 : b46), 2147483584u) >> 2u) * 4 + 0))))), mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b48 < b39) ? b47 : b48), 2147483584u) >> 2u) * 4 + 0)), b23, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b50 < b39) ? b49 : b50), 2147483584u) >> 2u) * 4 + 0)), b22, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b52 < b39) ? b51 : b52), 2147483584u) >> 2u) * 4 + 0)), b35, asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b54 < b39) ? b53 : b54), 2147483584u) >> 2u) * 4 + 0)))))), 0.0f);
+        uint b36 = ((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b34 < tables.materials_shift) ? b32 : b34), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b26)) << 5u;
+        uint b40 = b36 + tables.transforms_shift;
+        ByteAddressBuffer uv_buf = heap_ByteAddressBuffer(tables.transforms);
+        uint uv_off = (min(((b40 < tables.transforms_shift) ? b36 : b40), 2147483584u) >> 2u) * 4u;
+        uint4 uv_m0 = uv_buf.Load4(uv_off);
+        uint4 uv_m1 = uv_buf.Load4(uv_off + 16u);
+        float4 b55 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b33 < tables.materials_shift) ? b28 : b33), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(mad(asfloat(uv_m0.x), b23, mad(asfloat(uv_m0.y), b22, mad(asfloat(uv_m0.z), b35, asfloat(uv_m0.w)))), mad(asfloat(uv_m1.x), b23, mad(asfloat(uv_m1.y), b22, mad(asfloat(uv_m1.z), b35, asfloat(uv_m1.w))))), 0.0f);
         uint b56 = asuint(b55.x);
         uint b66 = asuint(b55.y);
         uint b76 = ((uint(asuint16(float16_t(asfloat(b56)))) | (uint(asuint16(float16_t(asfloat(b66)))) << 16u)) >> 16u) & 65535u;
-        b18 = (true && (true && (true && (spvUnpackHalf2x16(b76).x >= asfloat(heap_ByteAddressBuffer(b20).Load<uint>((min(((b25 < b21) ? b24 : b25), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
+        b18 = (true && (true && (true && (spvUnpackHalf2x16(b76).x >= asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b25 < tables.records_shift) ? b24 : b25), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
     }
     return 4294967295u == b18;
 }
 
 // The candidate body of site 1 (console C 0x38a0 .. J 0x3acc): the walk's, as the translation has it,
-// with what it reads of the walk from the query (header). Arguments: a0 _7332, a1 _1992, a2 _7376, a3 _1990, a4 _7415, a5 _164, a6 _2002, a7 _7373, a8 _64.
-bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, float a2, float a3, float a4, uint a5, float a6, float a7, SamplerState a8)
+// with what it reads of the walk from the query (header). Arguments: tables (shadow_alpha_tables.hlsli), a1 _1992, a2 _7376, a3 _1990, a4 _7415, a6 _2002, a7 _7373, a8 _64.
+bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, float a1, float a2, float a3, float a4, ShadowAlphaTables tables, float a6, float a7, SamplerState a8)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -244,22 +220,16 @@ bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     {
         b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
     }
-    uint b4 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-    uint b5 = min(b4, NULL_SLOT);
-    uint b6 = asuint(asfloat(view_shifts.Load<uint>((min((min(b4, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint b7 = (16383u & asuint(asfloat(b2))) + b3;
     uint b8 = b7 * 116u;
     uint b9 = b8 + 4u;
-    uint b10 = b9 + b6;
-    bool b11 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b5).Load<uint>((min(((b10 < b6) ? b9 : b10), 2147483584u) >> 2u) * 4 + 0))));
+    uint b10 = b9 + tables.records_shift;
+    bool b11 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b10 < tables.records_shift) ? b9 : b10), 2147483584u) >> 2u) * 4 + 0))));
     uint b12;
     if (b11)
     {
-        uint b13 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-        uint b14 = min(b13, NULL_SLOT);
-        uint b15 = asuint(asfloat(view_shifts.Load<uint>((min((min(b13, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b16 = b8 + b15;
-        b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b14).Load<uint>((min(((b16 < b15) ? b8 : b16), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        uint b16 = b8 + tables.records_shift;
+        b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b16 < tables.records_shift) ? b8 : b16), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
     }
     else
     {
@@ -272,54 +242,35 @@ bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     }
     else
     {
-        uint b18 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-        uint b19 = min(b18, NULL_SLOT);
-        uint b20 = asuint(asfloat(view_shifts.Load<uint>((min((min(b18, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         float b21 = mad(cand_t, a1, a2);
         float b22 = mad(cand_t, a3, a4);
         uint b23 = (b12 * 116u) + 84u;
-        uint b24 = b23 + b20;
+        uint b24 = b23 + tables.records_shift;
         uint b25 = asuint(asfloat(cand_instance_id));
         uint b26 = ((b25 >> 10u) & 8191u) * 68u;
         uint b27 = b26 + 48u;
-        uint b28 = asuint(asfloat(table_lists.Load<uint>((min((((a5 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b29 = min(b28, NULL_SLOT);
-        uint b30 = asuint(asfloat(view_shifts.Load<uint>((min((min(b28, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b31 = b26 + 60u;
-        uint b32 = b27 + b30;
-        uint b33 = b31 + b30;
+        uint b32 = b27 + tables.materials_shift;
+        uint b33 = b31 + tables.materials_shift;
         float b34 = mad(cand_t, a6, a7);
-        uint b35 = ((asuint(asfloat(heap_ByteAddressBuffer(b29).Load<uint>((min(((b33 < b30) ? b31 : b33), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b25)) << 5u;
-        uint b36 = asuint(asfloat(table_lists.Load<uint>((min((((a5 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b37 = min(b36, NULL_SLOT);
-        uint b38 = asuint(asfloat(view_shifts.Load<uint>((min((min(b36, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b39 = b35 + b38;
-        uint b40 = b35 + 4u;
-        uint b41 = b40 + b38;
-        uint b42 = b35 + 8u;
-        uint b43 = b42 + b38;
-        uint b44 = b35 + 12u;
-        uint b45 = b44 + b38;
-        uint b46 = b35 + 16u;
-        uint b47 = b46 + b38;
-        uint b48 = b35 + 20u;
-        uint b49 = b48 + b38;
-        uint b50 = b35 + 24u;
-        uint b51 = b50 + b38;
-        uint b52 = b35 + 28u;
-        uint b53 = b52 + b38;
-        float4 b54 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b29).Load<uint>((min(((b32 < b30) ? b27 : b32), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a8, float2(mad(asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b39 < b38) ? b35 : b39), 2147483584u) >> 2u) * 4 + 0)), b22, mad(asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b41 < b38) ? b40 : b41), 2147483584u) >> 2u) * 4 + 0)), b21, mad(asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b43 < b38) ? b42 : b43), 2147483584u) >> 2u) * 4 + 0)), b34, asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b45 < b38) ? b44 : b45), 2147483584u) >> 2u) * 4 + 0))))), mad(asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b47 < b38) ? b46 : b47), 2147483584u) >> 2u) * 4 + 0)), b22, mad(asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b49 < b38) ? b48 : b49), 2147483584u) >> 2u) * 4 + 0)), b21, mad(asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b51 < b38) ? b50 : b51), 2147483584u) >> 2u) * 4 + 0)), b34, asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b53 < b38) ? b52 : b53), 2147483584u) >> 2u) * 4 + 0)))))), 0.0f);
+        uint b35 = ((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b33 < tables.materials_shift) ? b31 : b33), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b25)) << 5u;
+        uint b39 = b35 + tables.transforms_shift;
+        ByteAddressBuffer uv_buf = heap_ByteAddressBuffer(tables.transforms);
+        uint uv_off = (min(((b39 < tables.transforms_shift) ? b35 : b39), 2147483584u) >> 2u) * 4u;
+        uint4 uv_m0 = uv_buf.Load4(uv_off);
+        uint4 uv_m1 = uv_buf.Load4(uv_off + 16u);
+        float4 b54 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b32 < tables.materials_shift) ? b27 : b32), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a8, float2(mad(asfloat(uv_m0.x), b22, mad(asfloat(uv_m0.y), b21, mad(asfloat(uv_m0.z), b34, asfloat(uv_m0.w)))), mad(asfloat(uv_m1.x), b22, mad(asfloat(uv_m1.y), b21, mad(asfloat(uv_m1.z), b34, asfloat(uv_m1.w))))), 0.0f);
         uint b55 = asuint(b54.x);
         uint b65 = asuint(b54.y);
         uint b75 = ((uint(asuint16(float16_t(asfloat(b55)))) | (uint(asuint16(float16_t(asfloat(b65)))) << 16u)) >> 16u) & 65535u;
-        b17 = (true && (true && (true && (spvUnpackHalf2x16(b75).x >= asfloat(heap_ByteAddressBuffer(b19).Load<uint>((min(((b24 < b20) ? b23 : b24), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
+        b17 = (true && (true && (true && (spvUnpackHalf2x16(b75).x >= asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b24 < tables.records_shift) ? b23 : b24), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
     }
     return 4294967295u == b17;
 }
 
 // The candidate body of site 2 (console C 0x4880 .. J 0x4abc): the walk's, as the translation has it,
-// with what it reads of the walk from the query (header). Arguments: a0 _164, a1 _1992, a2 _3729, a3 _1990, a4 _3728, a5 _2002, a6 _3730, a7 _64.
-bool site2_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
+// with what it reads of the walk from the query (header). Arguments: tables (shadow_alpha_tables.hlsli), a1 _1992, a2 _3729, a3 _1990, a4 _3728, a5 _2002, a6 _3730, a7 _64.
+bool site2_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, ShadowAlphaTables tables, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -333,23 +284,16 @@ bool site2_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     {
         b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
     }
-    uint b4 = min((((a0 + 256u) >> 5u) << 2u), 2147483584u);
-    uint b5 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-    uint b6 = min(b5, NULL_SLOT);
-    uint b7 = asuint(asfloat(view_shifts.Load<uint>((min((min(b5, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint b8 = (16383u & asuint(asfloat(b2))) + b3;
     uint b9 = b8 * 116u;
     uint b10 = b9 + 4u;
-    uint b11 = b10 + b7;
-    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b6).Load<uint>((min(((b11 < b7) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
+    uint b11 = b10 + tables.records_shift;
+    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b11 < tables.records_shift) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
     uint b13;
     if (b12)
     {
-        uint b14 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b15 = min(b14, NULL_SLOT);
-        uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b17 = b9 + b16;
-        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        uint b17 = b9 + tables.records_shift;
+        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b17 < tables.records_shift) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
     }
     else
     {
@@ -362,54 +306,35 @@ bool site2_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     }
     else
     {
-        uint b19 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b20 = min(b19, NULL_SLOT);
-        uint b21 = asuint(asfloat(view_shifts.Load<uint>((min((min(b19, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         float b22 = mad(cand_t, a1, asfloat(a2));
         float b23 = mad(cand_t, a3, asfloat(a4));
         uint b24 = (b13 * 116u) + 84u;
-        uint b25 = b24 + b21;
+        uint b25 = b24 + tables.records_shift;
         uint b26 = asuint(asfloat(cand_instance_id));
         uint b27 = ((b26 >> 10u) & 8191u) * 68u;
         uint b28 = b27 + 48u;
-        uint b29 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b30 = min(b29, NULL_SLOT);
-        uint b31 = asuint(asfloat(view_shifts.Load<uint>((min((min(b29, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b32 = b27 + 60u;
-        uint b33 = b28 + b31;
-        uint b34 = b32 + b31;
+        uint b33 = b28 + tables.materials_shift;
+        uint b34 = b32 + tables.materials_shift;
         float b35 = mad(cand_t, a5, asfloat(a6));
-        uint b36 = ((asuint(asfloat(heap_ByteAddressBuffer(b30).Load<uint>((min(((b34 < b31) ? b32 : b34), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b26)) << 5u;
-        uint b37 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b38 = min(b37, NULL_SLOT);
-        uint b39 = asuint(asfloat(view_shifts.Load<uint>((min((min(b37, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b40 = b36 + b39;
-        uint b41 = b36 + 4u;
-        uint b42 = b41 + b39;
-        uint b43 = b36 + 8u;
-        uint b44 = b43 + b39;
-        uint b45 = b36 + 12u;
-        uint b46 = b45 + b39;
-        uint b47 = b36 + 16u;
-        uint b48 = b47 + b39;
-        uint b49 = b36 + 20u;
-        uint b50 = b49 + b39;
-        uint b51 = b36 + 24u;
-        uint b52 = b51 + b39;
-        uint b53 = b36 + 28u;
-        uint b54 = b53 + b39;
-        float4 b55 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b30).Load<uint>((min(((b33 < b31) ? b28 : b33), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b40 < b39) ? b36 : b40), 2147483584u) >> 2u) * 4 + 0)), b23, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b42 < b39) ? b41 : b42), 2147483584u) >> 2u) * 4 + 0)), b22, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b44 < b39) ? b43 : b44), 2147483584u) >> 2u) * 4 + 0)), b35, asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b46 < b39) ? b45 : b46), 2147483584u) >> 2u) * 4 + 0))))), mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b48 < b39) ? b47 : b48), 2147483584u) >> 2u) * 4 + 0)), b23, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b50 < b39) ? b49 : b50), 2147483584u) >> 2u) * 4 + 0)), b22, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b52 < b39) ? b51 : b52), 2147483584u) >> 2u) * 4 + 0)), b35, asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b54 < b39) ? b53 : b54), 2147483584u) >> 2u) * 4 + 0)))))), 0.0f);
+        uint b36 = ((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b34 < tables.materials_shift) ? b32 : b34), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b26)) << 5u;
+        uint b40 = b36 + tables.transforms_shift;
+        ByteAddressBuffer uv_buf = heap_ByteAddressBuffer(tables.transforms);
+        uint uv_off = (min(((b40 < tables.transforms_shift) ? b36 : b40), 2147483584u) >> 2u) * 4u;
+        uint4 uv_m0 = uv_buf.Load4(uv_off);
+        uint4 uv_m1 = uv_buf.Load4(uv_off + 16u);
+        float4 b55 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b33 < tables.materials_shift) ? b28 : b33), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(mad(asfloat(uv_m0.x), b23, mad(asfloat(uv_m0.y), b22, mad(asfloat(uv_m0.z), b35, asfloat(uv_m0.w)))), mad(asfloat(uv_m1.x), b23, mad(asfloat(uv_m1.y), b22, mad(asfloat(uv_m1.z), b35, asfloat(uv_m1.w))))), 0.0f);
         uint b56 = asuint(b55.x);
         uint b66 = asuint(b55.y);
         uint b76 = ((uint(asuint16(float16_t(asfloat(b56)))) | (uint(asuint16(float16_t(asfloat(b66)))) << 16u)) >> 16u) & 65535u;
-        b18 = (true && (true && (true && (spvUnpackHalf2x16(b76).x >= asfloat(heap_ByteAddressBuffer(b20).Load<uint>((min(((b25 < b21) ? b24 : b25), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
+        b18 = (true && (true && (true && (spvUnpackHalf2x16(b76).x >= asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b25 < tables.records_shift) ? b24 : b25), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
     }
     return 4294967295u == b18;
 }
 
 // The candidate body of site 3 (console C 0xbf8c .. J 0xc1c4): the walk's, as the translation has it,
-// with what it reads of the walk from the query (header). Arguments: a0 _164, a1 _24553, a2 _26283, a3 _24562, a4 _26282, a5 _24551, a6 _26281, a7 _64.
-bool site3_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
+// with what it reads of the walk from the query (header). Arguments: tables (shadow_alpha_tables.hlsli), a1 _24553, a2 _26283, a3 _24562, a4 _26282, a5 _24551, a6 _26281, a7 _64.
+bool site3_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, ShadowAlphaTables tables, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -423,23 +348,16 @@ bool site3_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     {
         b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
     }
-    uint b4 = min((((a0 + 256u) >> 5u) << 2u), 2147483584u);
-    uint b5 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-    uint b6 = min(b5, NULL_SLOT);
-    uint b7 = asuint(asfloat(view_shifts.Load<uint>((min((min(b5, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint b8 = b3 + (16383u & asuint(asfloat(b2)));
     uint b9 = b8 * 116u;
     uint b10 = b9 + 4u;
-    uint b11 = b10 + b7;
-    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b6).Load<uint>((min(((b11 < b7) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
+    uint b11 = b10 + tables.records_shift;
+    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b11 < tables.records_shift) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
     uint b13;
     if (b12)
     {
-        uint b14 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b15 = min(b14, NULL_SLOT);
-        uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b17 = b9 + b16;
-        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        uint b17 = b9 + tables.records_shift;
+        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b17 < tables.records_shift) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
     }
     else
     {
@@ -452,54 +370,35 @@ bool site3_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     }
     else
     {
-        uint b19 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b20 = min(b19, NULL_SLOT);
-        uint b21 = asuint(asfloat(view_shifts.Load<uint>((min((min(b19, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         float b22 = mad(cand_t, a1, asfloat(a2));
         float b23 = mad(cand_t, a3, asfloat(a4));
         uint b24 = (b13 * 116u) + 84u;
-        uint b25 = b24 + b21;
+        uint b25 = b24 + tables.records_shift;
         uint b26 = asuint(asfloat(cand_instance_id));
         float b27 = mad(cand_t, a5, asfloat(a6));
         uint b28 = ((b26 >> 10u) & 8191u) * 68u;
         uint b29 = b28 + 48u;
-        uint b30 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b31 = min(b30, NULL_SLOT);
-        uint b32 = asuint(asfloat(view_shifts.Load<uint>((min((min(b30, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b33 = b28 + 60u;
-        uint b34 = b29 + b32;
-        uint b35 = b33 + b32;
-        uint b36 = ((asuint(asfloat(heap_ByteAddressBuffer(b31).Load<uint>((min(((b35 < b32) ? b33 : b35), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b26)) << 5u;
-        uint b37 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b38 = min(b37, NULL_SLOT);
-        uint b39 = asuint(asfloat(view_shifts.Load<uint>((min((min(b37, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b40 = b36 + b39;
-        uint b41 = b36 + 4u;
-        uint b42 = b41 + b39;
-        uint b43 = b36 + 8u;
-        uint b44 = b43 + b39;
-        uint b45 = b36 + 12u;
-        uint b46 = b45 + b39;
-        uint b47 = b36 + 16u;
-        uint b48 = b47 + b39;
-        uint b49 = b36 + 20u;
-        uint b50 = b49 + b39;
-        uint b51 = b36 + 24u;
-        uint b52 = b51 + b39;
-        uint b53 = b36 + 28u;
-        uint b54 = b53 + b39;
-        float4 b55 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b31).Load<uint>((min(((b34 < b32) ? b29 : b34), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b40 < b39) ? b36 : b40), 2147483584u) >> 2u) * 4 + 0)), b27, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b42 < b39) ? b41 : b42), 2147483584u) >> 2u) * 4 + 0)), b23, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b44 < b39) ? b43 : b44), 2147483584u) >> 2u) * 4 + 0)), b22, asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b46 < b39) ? b45 : b46), 2147483584u) >> 2u) * 4 + 0))))), mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b48 < b39) ? b47 : b48), 2147483584u) >> 2u) * 4 + 0)), b27, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b50 < b39) ? b49 : b50), 2147483584u) >> 2u) * 4 + 0)), b23, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b52 < b39) ? b51 : b52), 2147483584u) >> 2u) * 4 + 0)), b22, asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b54 < b39) ? b53 : b54), 2147483584u) >> 2u) * 4 + 0)))))), 0.0f);
+        uint b34 = b29 + tables.materials_shift;
+        uint b35 = b33 + tables.materials_shift;
+        uint b36 = ((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b35 < tables.materials_shift) ? b33 : b35), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b26)) << 5u;
+        uint b40 = b36 + tables.transforms_shift;
+        ByteAddressBuffer uv_buf = heap_ByteAddressBuffer(tables.transforms);
+        uint uv_off = (min(((b40 < tables.transforms_shift) ? b36 : b40), 2147483584u) >> 2u) * 4u;
+        uint4 uv_m0 = uv_buf.Load4(uv_off);
+        uint4 uv_m1 = uv_buf.Load4(uv_off + 16u);
+        float4 b55 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b34 < tables.materials_shift) ? b29 : b34), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(mad(asfloat(uv_m0.x), b27, mad(asfloat(uv_m0.y), b23, mad(asfloat(uv_m0.z), b22, asfloat(uv_m0.w)))), mad(asfloat(uv_m1.x), b27, mad(asfloat(uv_m1.y), b23, mad(asfloat(uv_m1.z), b22, asfloat(uv_m1.w))))), 0.0f);
         uint b56 = asuint(b55.x);
         uint b66 = asuint(b55.y);
         uint b76 = ((uint(asuint16(float16_t(asfloat(b56)))) | (uint(asuint16(float16_t(asfloat(b66)))) << 16u)) >> 16u) & 65535u;
-        b18 = (true && (true && (true && (spvUnpackHalf2x16(b76).x >= asfloat(heap_ByteAddressBuffer(b20).Load<uint>((min(((b25 < b21) ? b24 : b25), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
+        b18 = (true && (true && (true && (spvUnpackHalf2x16(b76).x >= asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b25 < tables.records_shift) ? b24 : b25), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
     }
     return 4294967295u == b18;
 }
 
 // The candidate body of site 4 (console C 0xd030 .. J 0xd25c): the walk's, as the translation has it,
-// with what it reads of the walk from the query (header). Arguments: a0 _29831, a1 _24553, a2 _29872, a3 _24562, a4 _29875, a5 _24551, a6 _29914, a7 _164, a8 _64.
-bool site4_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, float a2, float a3, float a4, float a5, float a6, uint a7, SamplerState a8)
+// with what it reads of the walk from the query (header). Arguments: tables (shadow_alpha_tables.hlsli), a1 _24553, a2 _29872, a3 _24562, a4 _29875, a5 _24551, a6 _29914, a8 _64.
+bool site4_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, float a1, float a2, float a3, float a4, float a5, float a6, ShadowAlphaTables tables, SamplerState a8)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -513,22 +412,16 @@ bool site4_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     {
         b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
     }
-    uint b4 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-    uint b5 = min(b4, NULL_SLOT);
-    uint b6 = asuint(asfloat(view_shifts.Load<uint>((min((min(b4, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint b7 = b3 + (16383u & asuint(asfloat(b2)));
     uint b8 = b7 * 116u;
     uint b9 = b8 + 4u;
-    uint b10 = b9 + b6;
-    bool b11 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b5).Load<uint>((min(((b10 < b6) ? b9 : b10), 2147483584u) >> 2u) * 4 + 0))));
+    uint b10 = b9 + tables.records_shift;
+    bool b11 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b10 < tables.records_shift) ? b9 : b10), 2147483584u) >> 2u) * 4 + 0))));
     uint b12;
     if (b11)
     {
-        uint b13 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-        uint b14 = min(b13, NULL_SLOT);
-        uint b15 = asuint(asfloat(view_shifts.Load<uint>((min((min(b13, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b16 = b8 + b15;
-        b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b14).Load<uint>((min(((b16 < b15) ? b8 : b16), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        uint b16 = b8 + tables.records_shift;
+        b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b16 < tables.records_shift) ? b8 : b16), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
     }
     else
     {
@@ -541,54 +434,35 @@ bool site4_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     }
     else
     {
-        uint b18 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-        uint b19 = min(b18, NULL_SLOT);
-        uint b20 = asuint(asfloat(view_shifts.Load<uint>((min((min(b18, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         float b21 = mad(cand_t, a1, a2);
         float b22 = mad(cand_t, a3, a4);
         uint b23 = (b12 * 116u) + 84u;
-        uint b24 = b23 + b20;
+        uint b24 = b23 + tables.records_shift;
         uint b25 = asuint(asfloat(cand_instance_id));
         float b26 = mad(cand_t, a5, a6);
         uint b27 = ((b25 >> 10u) & 8191u) * 68u;
         uint b28 = b27 + 48u;
-        uint b29 = asuint(asfloat(table_lists.Load<uint>((min((((a7 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b30 = min(b29, NULL_SLOT);
-        uint b31 = asuint(asfloat(view_shifts.Load<uint>((min((min(b29, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b32 = b27 + 60u;
-        uint b33 = b28 + b31;
-        uint b34 = b32 + b31;
-        uint b35 = ((asuint(asfloat(heap_ByteAddressBuffer(b30).Load<uint>((min(((b34 < b31) ? b32 : b34), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b25)) << 5u;
-        uint b36 = asuint(asfloat(table_lists.Load<uint>((min((((a7 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b37 = min(b36, NULL_SLOT);
-        uint b38 = asuint(asfloat(view_shifts.Load<uint>((min((min(b36, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b39 = b35 + b38;
-        uint b40 = b35 + 4u;
-        uint b41 = b40 + b38;
-        uint b42 = b35 + 8u;
-        uint b43 = b42 + b38;
-        uint b44 = b35 + 12u;
-        uint b45 = b44 + b38;
-        uint b46 = b35 + 16u;
-        uint b47 = b46 + b38;
-        uint b48 = b35 + 20u;
-        uint b49 = b48 + b38;
-        uint b50 = b35 + 24u;
-        uint b51 = b50 + b38;
-        uint b52 = b35 + 28u;
-        uint b53 = b52 + b38;
-        float4 b54 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b30).Load<uint>((min(((b33 < b31) ? b28 : b33), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a8, float2(mad(asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b39 < b38) ? b35 : b39), 2147483584u) >> 2u) * 4 + 0)), b26, mad(asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b41 < b38) ? b40 : b41), 2147483584u) >> 2u) * 4 + 0)), b22, mad(asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b43 < b38) ? b42 : b43), 2147483584u) >> 2u) * 4 + 0)), b21, asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b45 < b38) ? b44 : b45), 2147483584u) >> 2u) * 4 + 0))))), mad(asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b47 < b38) ? b46 : b47), 2147483584u) >> 2u) * 4 + 0)), b26, mad(asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b49 < b38) ? b48 : b49), 2147483584u) >> 2u) * 4 + 0)), b22, mad(asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b51 < b38) ? b50 : b51), 2147483584u) >> 2u) * 4 + 0)), b21, asfloat(heap_ByteAddressBuffer(b37).Load<uint>((min(((b53 < b38) ? b52 : b53), 2147483584u) >> 2u) * 4 + 0)))))), 0.0f);
+        uint b33 = b28 + tables.materials_shift;
+        uint b34 = b32 + tables.materials_shift;
+        uint b35 = ((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b34 < tables.materials_shift) ? b32 : b34), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b25)) << 5u;
+        uint b39 = b35 + tables.transforms_shift;
+        ByteAddressBuffer uv_buf = heap_ByteAddressBuffer(tables.transforms);
+        uint uv_off = (min(((b39 < tables.transforms_shift) ? b35 : b39), 2147483584u) >> 2u) * 4u;
+        uint4 uv_m0 = uv_buf.Load4(uv_off);
+        uint4 uv_m1 = uv_buf.Load4(uv_off + 16u);
+        float4 b54 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b33 < tables.materials_shift) ? b28 : b33), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a8, float2(mad(asfloat(uv_m0.x), b26, mad(asfloat(uv_m0.y), b22, mad(asfloat(uv_m0.z), b21, asfloat(uv_m0.w)))), mad(asfloat(uv_m1.x), b26, mad(asfloat(uv_m1.y), b22, mad(asfloat(uv_m1.z), b21, asfloat(uv_m1.w))))), 0.0f);
         uint b55 = asuint(b54.x);
         uint b65 = asuint(b54.y);
         uint b75 = ((uint(asuint16(float16_t(asfloat(b55)))) | (uint(asuint16(float16_t(asfloat(b65)))) << 16u)) >> 16u) & 65535u;
-        b17 = (true && (true && (true && (spvUnpackHalf2x16(b75).x >= asfloat(heap_ByteAddressBuffer(b19).Load<uint>((min(((b24 < b20) ? b23 : b24), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
+        b17 = (true && (true && (true && (spvUnpackHalf2x16(b75).x >= asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b24 < tables.records_shift) ? b23 : b24), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
     }
     return 4294967295u == b17;
 }
 
 // The candidate body of site 5 (console C 0xe020 .. J 0xe25c): the walk's, as the translation has it,
-// with what it reads of the walk from the query (header). Arguments: a0 _164, a1 _24553, a2 _26283, a3 _24562, a4 _26282, a5 _24551, a6 _26281, a7 _64.
-bool site5_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
+// with what it reads of the walk from the query (header). Arguments: tables (shadow_alpha_tables.hlsli), a1 _24553, a2 _26283, a3 _24562, a4 _26282, a5 _24551, a6 _26281, a7 _64.
+bool site5_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, ShadowAlphaTables tables, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -602,23 +476,16 @@ bool site5_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     {
         b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
     }
-    uint b4 = min((((a0 + 256u) >> 5u) << 2u), 2147483584u);
-    uint b5 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-    uint b6 = min(b5, NULL_SLOT);
-    uint b7 = asuint(asfloat(view_shifts.Load<uint>((min((min(b5, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint b8 = b3 + (16383u & asuint(asfloat(b2)));
     uint b9 = b8 * 116u;
     uint b10 = b9 + 4u;
-    uint b11 = b10 + b7;
-    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b6).Load<uint>((min(((b11 < b7) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
+    uint b11 = b10 + tables.records_shift;
+    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b11 < tables.records_shift) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
     uint b13;
     if (b12)
     {
-        uint b14 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b15 = min(b14, NULL_SLOT);
-        uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b17 = b9 + b16;
-        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        uint b17 = b9 + tables.records_shift;
+        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b17 < tables.records_shift) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
     }
     else
     {
@@ -631,47 +498,28 @@ bool site5_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     }
     else
     {
-        uint b19 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b20 = min(b19, NULL_SLOT);
-        uint b21 = asuint(asfloat(view_shifts.Load<uint>((min((min(b19, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         float b22 = mad(cand_t, a1, asfloat(a2));
         float b23 = mad(cand_t, a3, asfloat(a4));
         uint b24 = (b13 * 116u) + 84u;
-        uint b25 = b24 + b21;
+        uint b25 = b24 + tables.records_shift;
         uint b26 = asuint(asfloat(cand_instance_id));
         float b27 = mad(cand_t, a5, asfloat(a6));
         uint b28 = ((b26 >> 10u) & 8191u) * 68u;
         uint b29 = b28 + 48u;
-        uint b30 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b31 = min(b30, NULL_SLOT);
-        uint b32 = asuint(asfloat(view_shifts.Load<uint>((min((min(b30, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b33 = b28 + 60u;
-        uint b34 = b29 + b32;
-        uint b35 = b33 + b32;
-        uint b36 = ((asuint(asfloat(heap_ByteAddressBuffer(b31).Load<uint>((min(((b35 < b32) ? b33 : b35), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b26)) << 5u;
-        uint b37 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b38 = min(b37, NULL_SLOT);
-        uint b39 = asuint(asfloat(view_shifts.Load<uint>((min((min(b37, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b40 = b36 + b39;
-        uint b41 = b36 + 4u;
-        uint b42 = b41 + b39;
-        uint b43 = b36 + 8u;
-        uint b44 = b43 + b39;
-        uint b45 = b36 + 12u;
-        uint b46 = b45 + b39;
-        uint b47 = b36 + 16u;
-        uint b48 = b47 + b39;
-        uint b49 = b36 + 20u;
-        uint b50 = b49 + b39;
-        uint b51 = b36 + 24u;
-        uint b52 = b51 + b39;
-        uint b53 = b36 + 28u;
-        uint b54 = b53 + b39;
-        float4 b55 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b31).Load<uint>((min(((b34 < b32) ? b29 : b34), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b40 < b39) ? b36 : b40), 2147483584u) >> 2u) * 4 + 0)), b27, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b42 < b39) ? b41 : b42), 2147483584u) >> 2u) * 4 + 0)), b23, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b44 < b39) ? b43 : b44), 2147483584u) >> 2u) * 4 + 0)), b22, asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b46 < b39) ? b45 : b46), 2147483584u) >> 2u) * 4 + 0))))), mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b48 < b39) ? b47 : b48), 2147483584u) >> 2u) * 4 + 0)), b27, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b50 < b39) ? b49 : b50), 2147483584u) >> 2u) * 4 + 0)), b23, mad(asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b52 < b39) ? b51 : b52), 2147483584u) >> 2u) * 4 + 0)), b22, asfloat(heap_ByteAddressBuffer(b38).Load<uint>((min(((b54 < b39) ? b53 : b54), 2147483584u) >> 2u) * 4 + 0)))))), 0.0f);
+        uint b34 = b29 + tables.materials_shift;
+        uint b35 = b33 + tables.materials_shift;
+        uint b36 = ((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b35 < tables.materials_shift) ? b33 : b35), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b26)) << 5u;
+        uint b40 = b36 + tables.transforms_shift;
+        ByteAddressBuffer uv_buf = heap_ByteAddressBuffer(tables.transforms);
+        uint uv_off = (min(((b40 < tables.transforms_shift) ? b36 : b40), 2147483584u) >> 2u) * 4u;
+        uint4 uv_m0 = uv_buf.Load4(uv_off);
+        uint4 uv_m1 = uv_buf.Load4(uv_off + 16u);
+        float4 b55 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b34 < tables.materials_shift) ? b29 : b34), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(mad(asfloat(uv_m0.x), b27, mad(asfloat(uv_m0.y), b23, mad(asfloat(uv_m0.z), b22, asfloat(uv_m0.w)))), mad(asfloat(uv_m1.x), b27, mad(asfloat(uv_m1.y), b23, mad(asfloat(uv_m1.z), b22, asfloat(uv_m1.w))))), 0.0f);
         uint b56 = asuint(b55.x);
         uint b66 = asuint(b55.y);
         uint b76 = ((uint(asuint16(float16_t(asfloat(b56)))) | (uint(asuint16(float16_t(asfloat(b66)))) << 16u)) >> 16u) & 65535u;
-        b18 = (true && (true && (true && (spvUnpackHalf2x16(b76).x >= asfloat(heap_ByteAddressBuffer(b20).Load<uint>((min(((b25 < b21) ? b24 : b25), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
+        b18 = (true && (true && (true && (spvUnpackHalf2x16(b76).x >= asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b25 < tables.records_shift) ? b24 : b25), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
     }
     return 4294967295u == b18;
 }
@@ -2736,6 +2584,7 @@ void comp_main()
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+                                ShadowAlphaTables alpha_tables = shadow_alpha_tables(_164);
                                 while (rq.Proceed())
                                 {
                                     // the walk's stop (console 0x2b7c): the lane leaves where 65535u > its count of passes fails
@@ -2747,7 +2596,7 @@ void comp_main()
                                     rq_count = rq_count + 1u;
                                     // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site0_commits(rq.CandidateTriangleRayT(),
-                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _164, _1992, _3729, _1990, _3728, _2002, _3730, _64))
+                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), alpha_tables, _1992, _3729, _1990, _3728, _2002, _3730, _64))
                                     {
                                         rq.CommitNonOpaqueTriangleHit();
                                         break;
@@ -2975,6 +2824,7 @@ void comp_main()
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+                                                ShadowAlphaTables alpha_tables = shadow_alpha_tables(_164);
                                                 while (rq.Proceed())
                                                 {
                                                     // the walk's stop (console 0x3bfc): the lane leaves where 65535u > its count of passes fails
@@ -2986,7 +2836,7 @@ void comp_main()
                                                     rq_count = rq_count + 1u;
                                                     // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
                                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site1_commits(rq.CandidateTriangleRayT(),
-                                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _7332, _1992, _7376, _1990, _7415, _164, _2002, _7373, _64))
+                                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _1992, _7376, _1990, _7415, alpha_tables, _2002, _7373, _64))
                                                     {
                                                         rq.CommitNonOpaqueTriangleHit();
                                                         break;
@@ -3239,6 +3089,7 @@ void comp_main()
                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                             rq.TraceRayInline(scene1, _10844, 0xA0u, rq_ray);
+                                            ShadowAlphaTables alpha_tables = shadow_alpha_tables(_164);
                                             while (rq.Proceed())
                                             {
                                                 // the walk's stop (console 0x4bec): the lane leaves where 65535u > its count of passes fails
@@ -3250,7 +3101,7 @@ void comp_main()
                                                 rq_count = rq_count + 1u;
                                                 // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
                                                 if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site2_commits(rq.CandidateTriangleRayT(),
-                                                    rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _164, _1992, _3729, _1990, _3728, _2002, _3730, _64))
+                                                    rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), alpha_tables, _1992, _3729, _1990, _3728, _2002, _3730, _64))
                                                 {
                                                     rq.CommitNonOpaqueTriangleHit();
                                                     break;
@@ -9197,6 +9048,7 @@ void comp_main()
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+                                ShadowAlphaTables alpha_tables = shadow_alpha_tables(_164);
                                 while (rq.Proceed())
                                 {
                                     // the walk's stop (console 0xc304): the lane leaves where 65535u > its count of passes fails
@@ -9208,7 +9060,7 @@ void comp_main()
                                     rq_count = rq_count + 1u;
                                     // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site3_commits(rq.CandidateTriangleRayT(),
-                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _164, _24553, _26283, _24562, _26282, _24551, _26281, _64))
+                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), alpha_tables, _24553, _26283, _24562, _26282, _24551, _26281, _64))
                                     {
                                         rq.CommitNonOpaqueTriangleHit();
                                         break;
@@ -9428,6 +9280,7 @@ void comp_main()
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+                                                ShadowAlphaTables alpha_tables = shadow_alpha_tables(_164);
                                                 while (rq.Proceed())
                                                 {
                                                     // the walk's stop (console 0xd38c): the lane leaves where 65535u > its count of passes fails
@@ -9439,7 +9292,7 @@ void comp_main()
                                                     rq_count = rq_count + 1u;
                                                     // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
                                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site4_commits(rq.CandidateTriangleRayT(),
-                                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _29831, _24553, _29872, _24562, _29875, _24551, _29914, _164, _64))
+                                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _24553, _29872, _24562, _29875, _24551, _29914, alpha_tables, _64))
                                                     {
                                                         rq.CommitNonOpaqueTriangleHit();
                                                         break;
@@ -9679,6 +9532,7 @@ void comp_main()
                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                             rq.TraceRayInline(scene1, _33332, 0xA0u, rq_ray);
+                                            ShadowAlphaTables alpha_tables = shadow_alpha_tables(_164);
                                             while (rq.Proceed())
                                             {
                                                 // the walk's stop (console 0xe38c): the lane leaves where 65535u > its count of passes fails
@@ -9690,7 +9544,7 @@ void comp_main()
                                                 rq_count = rq_count + 1u;
                                                 // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
                                                 if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site5_commits(rq.CandidateTriangleRayT(),
-                                                    rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _164, _24553, _26283, _24562, _26282, _24551, _26281, _64))
+                                                    rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), alpha_tables, _24553, _26283, _24562, _26282, _24551, _26281, _64))
                                                 {
                                                     rq.CommitNonOpaqueTriangleHit();
                                                     break;

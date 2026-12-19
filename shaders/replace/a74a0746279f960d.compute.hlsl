@@ -185,6 +185,9 @@ void comp_main()
     uint _140 = ((_81 << 5u) & 32u) + (((_84 & 4294967264u) + WaveGetLaneIndex()) % 32u);
     uint _145 = min((((_116 + 1152u) >> 5u) << 2u), 2147483584u);
     uint _150 = min((((_116 + 416u) >> 5u) << 2u), 2147483584u);
+    // Read here once for the candidate loops: no candidate changes the list or the shift.
+    uint _150_slot = asuint(asfloat(table_lists.Load<uint>((_150 >> 2u) * 4 + 0)));
+    uint _150_shift = asuint(asfloat(view_shifts.Load<uint>((min((min(_150_slot, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _156 = (((_140 << 8u) >> 8u) * 12616645u) + 1013904223u;
     uint _158 = 7u & _140;
     uint _160 = _140 >> 3u;
@@ -682,8 +685,8 @@ void comp_main()
                         uint _1232 = _1010.CandidatePrimitiveIndex();
                         uint _1235 = ((_1230 << 8u) >> 8u) + (16777215u & _1229);
                         uint _1236 = _1235 * 116u;
-                        uint _1242 = asuint(asfloat(table_lists.Load<uint>((_150 >> 2u) * 4 + 0)));
-                        uint _1250 = asuint(asfloat(view_shifts.Load<uint>((min((min(_1242, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                        uint _1242 = _150_slot;
+                        uint _1250 = _150_shift;
                         uint _1251 = _1236 + _1250;
                         uint _1254 = min(_1242, NULL_SLOT);
                         uint _1261 = asuint(asfloat(heap_ByteAddressBuffer(_1254).Load<uint>((min(((_1251 < _1250) ? _1236 : _1251), 2147483584u) >> 2u) * 4 + 0)));
@@ -712,8 +715,8 @@ void comp_main()
                                 if (_1270)
                                 {
                                     uint _1271 = _1236 + 4u;
-                                    uint _1276 = asuint(asfloat(table_lists.Load<uint>((_150 >> 2u) * 4 + 0)));
-                                    uint _1284 = asuint(asfloat(view_shifts.Load<uint>((min((min(_1276, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                                    uint _1276 = _150_slot;
+                                    uint _1284 = _150_shift;
                                     uint _1285 = _1271 + _1284;
                                     uint _1288 = min(_1276, NULL_SLOT);
                                     bool _1299 = 254u == (_1225 ? 254u : 255u);
@@ -1628,8 +1631,8 @@ void comp_main()
                                 uint _1842 = _1611.CandidatePrimitiveIndex();
                                 uint _1845 = ((_1840 << 8u) >> 8u) + (16777215u & _1839);
                                 uint _1846 = _1845 * 116u;
-                                uint _1851 = asuint(asfloat(table_lists.Load<uint>((_150 >> 2u) * 4 + 0)));
-                                uint _1859 = asuint(asfloat(view_shifts.Load<uint>((min((min(_1851, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                                uint _1851 = _150_slot;
+                                uint _1859 = _150_shift;
                                 uint _1860 = _1846 + _1859;
                                 uint _1863 = min(_1851, NULL_SLOT);
                                 uint _1870 = asuint(asfloat(heap_ByteAddressBuffer(_1863).Load<uint>((min(((_1860 < _1859) ? _1846 : _1860), 2147483584u) >> 2u) * 4 + 0)));
@@ -1658,8 +1661,8 @@ void comp_main()
                                         if (_1876)
                                         {
                                             uint _1877 = _1846 + 4u;
-                                            uint _1882 = asuint(asfloat(table_lists.Load<uint>((_150 >> 2u) * 4 + 0)));
-                                            uint _1890 = asuint(asfloat(view_shifts.Load<uint>((min((min(_1882, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                                            uint _1882 = _150_slot;
+                                            uint _1890 = _150_shift;
                                             uint _1891 = _1877 + _1890;
                                             uint _1894 = min(_1882, NULL_SLOT);
                                             bool _1905 = 254u == (_1835 ? 254u : 255u);

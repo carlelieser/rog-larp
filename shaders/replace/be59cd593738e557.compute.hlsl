@@ -655,6 +655,9 @@ void comp_main()
                     precise float _1241 = 0.00200000009499490261077880859375f * _751;
                     float _1243 = _1239 ? 0.0f : _1241;
                     uint _1248 = min((((_129 + 608u) >> 5u) << 2u), 2147483584u);
+                    // Read here once for the candidate loops: no candidate changes the list or the shift.
+                    uint _1248_slot = asuint(asfloat(table_lists.Load<uint>((_1248 >> 2u) * 4 + 0)));
+                    uint _1248_shift = asuint(asfloat(view_shifts.Load<uint>((min((min(_1248_slot, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                     precise float _1250 = 0.00200000009499490261077880859375f * _738;
                     float _1252 = (_738 == 0.0f) ? 0.0f : _1250;
                     float _1256 = ((_498 == 0.0f) || (_726 == 0.0f)) ? 0.0f : _739;
@@ -870,8 +873,8 @@ void comp_main()
                                             uint _1623 = _1538.CandidateInstanceContributionToHitGroupIndex();
                                             uint _1624 = _1538.CandidateGeometryIndex();
                                             uint _1629 = (((_1624 << 8u) >> 8u) + (16777215u & _1623)) * 116u;
-                                            uint _1635 = asuint(asfloat(table_lists.Load<uint>((_1248 >> 2u) * 4 + 0)));
-                                            uint _1643 = asuint(asfloat(view_shifts.Load<uint>((min((min(_1635, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                                            uint _1635 = _1248_slot;
+                                            uint _1643 = _1248_shift;
                                             uint _1644 = _1629 + _1643;
                                             uint _1647 = min(_1635, NULL_SLOT);
                                             uint _1654 = asuint(asfloat(heap_ByteAddressBuffer(_1647).Load<uint>((min(((_1644 < _1643) ? _1629 : _1644), 2147483584u) >> 2u) * 4 + 0)));
@@ -1224,8 +1227,8 @@ void comp_main()
                                                 uint _2085 = _1868.CandidateInstanceContributionToHitGroupIndex();
                                                 uint _2086 = _1868.CandidateGeometryIndex();
                                                 uint _2091 = (((_2086 << 8u) >> 8u) + (16777215u & _2085)) * 116u;
-                                                uint _2096 = asuint(asfloat(table_lists.Load<uint>((_1248 >> 2u) * 4 + 0)));
-                                                uint _2104 = asuint(asfloat(view_shifts.Load<uint>((min((min(_2096, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                                                uint _2096 = _1248_slot;
+                                                uint _2104 = _1248_shift;
                                                 uint _2105 = _2091 + _2104;
                                                 uint _2108 = min(_2096, NULL_SLOT);
                                                 uint _2115 = asuint(asfloat(heap_ByteAddressBuffer(_2108).Load<uint>((min(((_2105 < _2104) ? _2091 : _2105), 2147483584u) >> 2u) * 4 + 0)));
@@ -1379,8 +1382,8 @@ void comp_main()
                                                             uint _2035 = _1956.CandidateInstanceContributionToHitGroupIndex();
                                                             uint _2036 = _1956.CandidateGeometryIndex();
                                                             uint _2041 = (((_2036 << 8u) >> 8u) + (16777215u & _2035)) * 116u;
-                                                            uint _2046 = asuint(asfloat(table_lists.Load<uint>((_1248 >> 2u) * 4 + 0)));
-                                                            uint _2054 = asuint(asfloat(view_shifts.Load<uint>((min((min(_2046, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                                                            uint _2046 = _1248_slot;
+                                                            uint _2054 = _1248_shift;
                                                             uint _2055 = _2041 + _2054;
                                                             uint _2058 = min(_2046, NULL_SLOT);
                                                             uint _2065 = asuint(asfloat(heap_ByteAddressBuffer(_2058).Load<uint>((min(((_2055 < _2054) ? _2041 : _2055), 2147483584u) >> 2u) * 4 + 0)));

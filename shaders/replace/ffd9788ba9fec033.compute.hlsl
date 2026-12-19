@@ -175,9 +175,11 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
+#include "shadow_alpha_tables.hlsli"
+
 // Preserve each distinct alpha test. The suffix identifies
 // its first site.
-bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
+bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, ShadowAlphaTables tables, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -191,23 +193,16 @@ bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     {
         b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
     }
-    uint b4 = min((((a0 + 256u) >> 5u) << 2u), 2147483584u);
-    uint b5 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-    uint b6 = min(b5, NULL_SLOT);
-    uint b7 = asuint(asfloat(view_shifts.Load<uint>((min((min(b5, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint b8 = b3 + (16383u & asuint(asfloat(b2)));
     uint b9 = b8 * 116u;
     uint b10 = b9 + 4u;
-    uint b11 = b10 + b7;
-    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b6).Load<uint>((min(((b11 < b7) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
+    uint b11 = b10 + tables.records_shift;
+    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b11 < tables.records_shift) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
     uint b13;
     if (b12)
     {
-        uint b14 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b15 = min(b14, NULL_SLOT);
-        uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b17 = b9 + b16;
-        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        uint b17 = b9 + tables.records_shift;
+        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b17 < tables.records_shift) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
     }
     else
     {
@@ -220,33 +215,24 @@ bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     }
     else
     {
-        uint b19 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b20 = min(b19, NULL_SLOT);
-        uint b21 = asuint(asfloat(view_shifts.Load<uint>((min((min(b19, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         precise float b22 = a1 * cand_t;
         precise float b23 = b22 + asfloat(a2);
         precise float b24 = a3 * cand_t;
         precise float b25 = b24 + asfloat(a4);
         uint b26 = (b13 * 116u) + 84u;
-        uint b27 = b26 + b21;
+        uint b27 = b26 + tables.records_shift;
         uint b28 = asuint(asfloat(cand_instance_id));
         precise float b29 = a5 * cand_t;
         precise float b30 = b29 + asfloat(a6);
         uint b31 = ((b28 >> 10u) & 8191u) * 68u;
         uint b32 = b31 + 48u;
-        uint b33 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b34 = min(b33, NULL_SLOT);
-        uint b35 = asuint(asfloat(view_shifts.Load<uint>((min((min(b33, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b36 = b31 + 60u;
-        uint b37 = b32 + b35;
-        uint b38 = b36 + b35;
-        uint b39 = ((asuint(asfloat(heap_ByteAddressBuffer(b34).Load<uint>((min(((b38 < b35) ? b36 : b38), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b28)) << 5u;
-        uint b40 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b41 = min(b40, NULL_SLOT);
-        uint b42 = asuint(asfloat(view_shifts.Load<uint>((min((min(b40, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b43 = b39 + b42;
-        ByteAddressBuffer b41_buf = heap_ByteAddressBuffer(b41);
-        uint b43_off = (min(((b43 < b42) ? b39 : b43), 2147483584u) >> 2u) * 4u;
+        uint b37 = b32 + tables.materials_shift;
+        uint b38 = b36 + tables.materials_shift;
+        uint b39 = ((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b38 < tables.materials_shift) ? b36 : b38), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b28)) << 5u;
+        uint b43 = b39 + tables.transforms_shift;
+        ByteAddressBuffer b41_buf = heap_ByteAddressBuffer(tables.transforms);
+        uint b43_off = (min(((b43 < tables.transforms_shift) ? b39 : b43), 2147483584u) >> 2u) * 4u;
         uint4 b43_m0 = b41_buf.Load4(b43_off);
         uint4 b43_m1 = b41_buf.Load4(b43_off + 16u);
         precise float b58 = asfloat(b43_m0.y) * b23;
@@ -261,16 +247,16 @@ bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         precise float b67 = b66 + asfloat(b43_m1.w);
         precise float b68 = b63 + b61;
         precise float b69 = b65 + b67;
-        float4 b70 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b34).Load<uint>((min(((b37 < b35) ? b32 : b37), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(b68, b69), 0.0f);
+        float4 b70 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b37 < tables.materials_shift) ? b32 : b37), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(b68, b69), 0.0f);
         uint b71 = asuint(b70.x);
         uint b81 = asuint(b70.y);
         uint b91 = ((uint(asuint16(float16_t(asfloat(b71)))) | (uint(asuint16(float16_t(asfloat(b81)))) << 16u)) >> 16u) & 65535u;
-        b18 = (true && (true && (true && (spvUnpackHalf2x16(b91).x >= asfloat(heap_ByteAddressBuffer(b20).Load<uint>((min(((b27 < b21) ? b26 : b27), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
+        b18 = (true && (true && (true && (spvUnpackHalf2x16(b91).x >= asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b27 < tables.records_shift) ? b26 : b27), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
     }
     return 4294967295u == b18;
 }
 
-bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, float a2, float a3, float a4, float a5, float a6, uint a7, SamplerState a8)
+bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, float a1, float a2, float a3, float a4, float a5, float a6, ShadowAlphaTables tables, SamplerState a8)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -284,22 +270,16 @@ bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     {
         b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
     }
-    uint b4 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-    uint b5 = min(b4, NULL_SLOT);
-    uint b6 = asuint(asfloat(view_shifts.Load<uint>((min((min(b4, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint b7 = b3 + (16383u & asuint(asfloat(b2)));
     uint b8 = b7 * 116u;
     uint b9 = b8 + 4u;
-    uint b10 = b9 + b6;
-    bool b11 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b5).Load<uint>((min(((b10 < b6) ? b9 : b10), 2147483584u) >> 2u) * 4 + 0))));
+    uint b10 = b9 + tables.records_shift;
+    bool b11 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b10 < tables.records_shift) ? b9 : b10), 2147483584u) >> 2u) * 4 + 0))));
     uint b12;
     if (b11)
     {
-        uint b13 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-        uint b14 = min(b13, NULL_SLOT);
-        uint b15 = asuint(asfloat(view_shifts.Load<uint>((min((min(b13, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b16 = b8 + b15;
-        b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b14).Load<uint>((min(((b16 < b15) ? b8 : b16), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        uint b16 = b8 + tables.records_shift;
+        b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b16 < tables.records_shift) ? b8 : b16), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
     }
     else
     {
@@ -312,33 +292,24 @@ bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     }
     else
     {
-        uint b18 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-        uint b19 = min(b18, NULL_SLOT);
-        uint b20 = asuint(asfloat(view_shifts.Load<uint>((min((min(b18, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         precise float b21 = a1 * cand_t;
         precise float b22 = b21 + a2;
         precise float b23 = a3 * cand_t;
         precise float b24 = b23 + a4;
         uint b25 = (b12 * 116u) + 84u;
-        uint b26 = b25 + b20;
+        uint b26 = b25 + tables.records_shift;
         uint b27 = asuint(asfloat(cand_instance_id));
         precise float b28 = a5 * cand_t;
         precise float b29 = b28 + a6;
         uint b30 = ((b27 >> 10u) & 8191u) * 68u;
         uint b31 = b30 + 48u;
-        uint b32 = asuint(asfloat(table_lists.Load<uint>((min((((a7 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b33 = min(b32, NULL_SLOT);
-        uint b34 = asuint(asfloat(view_shifts.Load<uint>((min((min(b32, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b35 = b30 + 60u;
-        uint b36 = b31 + b34;
-        uint b37 = b35 + b34;
-        uint b38 = ((asuint(asfloat(heap_ByteAddressBuffer(b33).Load<uint>((min(((b37 < b34) ? b35 : b37), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b27)) << 5u;
-        uint b39 = asuint(asfloat(table_lists.Load<uint>((min((((a7 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b40 = min(b39, NULL_SLOT);
-        uint b41 = asuint(asfloat(view_shifts.Load<uint>((min((min(b39, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b42 = b38 + b41;
-        ByteAddressBuffer b40_buf = heap_ByteAddressBuffer(b40);
-        uint b42_off = (min(((b42 < b41) ? b38 : b42), 2147483584u) >> 2u) * 4u;
+        uint b36 = b31 + tables.materials_shift;
+        uint b37 = b35 + tables.materials_shift;
+        uint b38 = ((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b37 < tables.materials_shift) ? b35 : b37), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b27)) << 5u;
+        uint b42 = b38 + tables.transforms_shift;
+        ByteAddressBuffer b40_buf = heap_ByteAddressBuffer(tables.transforms);
+        uint b42_off = (min(((b42 < tables.transforms_shift) ? b38 : b42), 2147483584u) >> 2u) * 4u;
         uint4 b42_m0 = b40_buf.Load4(b42_off);
         uint4 b42_m1 = b40_buf.Load4(b42_off + 16u);
         precise float b57 = asfloat(b42_m0.y) * b22;
@@ -353,16 +324,16 @@ bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         precise float b66 = b65 + asfloat(b42_m1.w);
         precise float b67 = b62 + b60;
         precise float b68 = b64 + b66;
-        float4 b69 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b33).Load<uint>((min(((b36 < b34) ? b31 : b36), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a8, float2(b67, b68), 0.0f);
+        float4 b69 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b36 < tables.materials_shift) ? b31 : b36), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a8, float2(b67, b68), 0.0f);
         uint b70 = asuint(b69.x);
         uint b80 = asuint(b69.y);
         uint b90 = ((uint(asuint16(float16_t(asfloat(b70)))) | (uint(asuint16(float16_t(asfloat(b80)))) << 16u)) >> 16u) & 65535u;
-        b17 = (true && (true && (true && (spvUnpackHalf2x16(b90).x >= asfloat(heap_ByteAddressBuffer(b19).Load<uint>((min(((b26 < b20) ? b25 : b26), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
+        b17 = (true && (true && (true && (spvUnpackHalf2x16(b90).x >= asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b26 < tables.records_shift) ? b25 : b26), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
     }
     return 4294967295u == b17;
 }
 
-bool site6_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
+bool site6_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, ShadowAlphaTables tables, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -376,23 +347,16 @@ bool site6_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     {
         b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
     }
-    uint b4 = min((((a0 + 256u) >> 5u) << 2u), 2147483584u);
-    uint b5 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-    uint b6 = min(b5, NULL_SLOT);
-    uint b7 = asuint(asfloat(view_shifts.Load<uint>((min((min(b5, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint b8 = (16383u & asuint(asfloat(b2))) + b3;
     uint b9 = b8 * 116u;
     uint b10 = b9 + 4u;
-    uint b11 = b10 + b7;
-    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b6).Load<uint>((min(((b11 < b7) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
+    uint b11 = b10 + tables.records_shift;
+    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b11 < tables.records_shift) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
     uint b13;
     if (b12)
     {
-        uint b14 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b15 = min(b14, NULL_SLOT);
-        uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b17 = b9 + b16;
-        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        uint b17 = b9 + tables.records_shift;
+        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b17 < tables.records_shift) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
     }
     else
     {
@@ -405,34 +369,25 @@ bool site6_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     }
     else
     {
-        uint b19 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b20 = min(b19, NULL_SLOT);
-        uint b21 = asuint(asfloat(view_shifts.Load<uint>((min((min(b19, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         precise float b22 = a1 * cand_t;
         precise float b23 = b22 + asfloat(a2);
         precise float b24 = a3 * cand_t;
         precise float b25 = b24 + asfloat(a4);
         uint b26 = (b13 * 116u) + 84u;
-        uint b27 = b26 + b21;
-        float b28 = asfloat(heap_ByteAddressBuffer(b20).Load<uint>((min(((b27 < b21) ? b26 : b27), 2147483584u) >> 2u) * 4 + 0));
+        uint b27 = b26 + tables.records_shift;
+        float b28 = asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b27 < tables.records_shift) ? b26 : b27), 2147483584u) >> 2u) * 4 + 0));
         uint b29 = asuint(asfloat(cand_instance_id));
         uint b30 = ((b29 >> 10u) & 8191u) * 68u;
         uint b31 = b30 + 48u;
-        uint b32 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b33 = min(b32, NULL_SLOT);
-        uint b34 = asuint(asfloat(view_shifts.Load<uint>((min((min(b32, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b35 = b30 + 60u;
-        uint b36 = b31 + b34;
-        uint b37 = b35 + b34;
+        uint b36 = b31 + tables.materials_shift;
+        uint b37 = b35 + tables.materials_shift;
         precise float b38 = a5 * cand_t;
         precise float b39 = b38 + asfloat(a6);
-        uint b40 = ((asuint(asfloat(heap_ByteAddressBuffer(b33).Load<uint>((min(((b37 < b34) ? b35 : b37), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b29)) << 5u;
-        uint b41 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b42 = min(b41, NULL_SLOT);
-        uint b43 = asuint(asfloat(view_shifts.Load<uint>((min((min(b41, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b44 = b40 + b43;
-        ByteAddressBuffer b42_buf = heap_ByteAddressBuffer(b42);
-        uint b44_off = (min(((b44 < b43) ? b40 : b44), 2147483584u) >> 2u) * 4u;
+        uint b40 = ((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b37 < tables.materials_shift) ? b35 : b37), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b29)) << 5u;
+        uint b44 = b40 + tables.transforms_shift;
+        ByteAddressBuffer b42_buf = heap_ByteAddressBuffer(tables.transforms);
+        uint b44_off = (min(((b44 < tables.transforms_shift) ? b40 : b44), 2147483584u) >> 2u) * 4u;
         uint4 b44_m0 = b42_buf.Load4(b44_off);
         uint4 b44_m1 = b42_buf.Load4(b44_off + 16u);
         precise float b59 = asfloat(b44_m0.y) * b39;
@@ -447,7 +402,7 @@ bool site6_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         precise float b68 = b67 + asfloat(b44_m1.w);
         precise float b69 = b64 + b62;
         precise float b70 = b66 + b68;
-        float4 b71 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b33).Load<uint>((min(((b36 < b34) ? b31 : b36), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(b69, b70), 0.0f);
+        float4 b71 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b36 < tables.materials_shift) ? b31 : b36), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(b69, b70), 0.0f);
         uint b72 = asuint(b71.x);
         uint b82 = asuint(b71.y);
         uint b92 = ((uint(asuint16(float16_t(asfloat(b72)))) | (uint(asuint16(float16_t(asfloat(b82)))) << 16u)) >> 16u) & 65535u;
@@ -456,7 +411,7 @@ bool site6_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     return 4294967295u == b18;
 }
 
-bool site7_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, float a2, float a3, float a4, uint a5, float a6, float a7, SamplerState a8)
+bool site7_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, float a1, float a2, float a3, float a4, ShadowAlphaTables tables, float a6, float a7, SamplerState a8)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -470,22 +425,16 @@ bool site7_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     {
         b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
     }
-    uint b4 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-    uint b5 = min(b4, NULL_SLOT);
-    uint b6 = asuint(asfloat(view_shifts.Load<uint>((min((min(b4, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint b7 = (16383u & asuint(asfloat(b2))) + b3;
     uint b8 = b7 * 116u;
     uint b9 = b8 + 4u;
-    uint b10 = b9 + b6;
-    bool b11 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b5).Load<uint>((min(((b10 < b6) ? b9 : b10), 2147483584u) >> 2u) * 4 + 0))));
+    uint b10 = b9 + tables.records_shift;
+    bool b11 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b10 < tables.records_shift) ? b9 : b10), 2147483584u) >> 2u) * 4 + 0))));
     uint b12;
     if (b11)
     {
-        uint b13 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-        uint b14 = min(b13, NULL_SLOT);
-        uint b15 = asuint(asfloat(view_shifts.Load<uint>((min((min(b13, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b16 = b8 + b15;
-        b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b14).Load<uint>((min(((b16 < b15) ? b8 : b16), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        uint b16 = b8 + tables.records_shift;
+        b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b16 < tables.records_shift) ? b8 : b16), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
     }
     else
     {
@@ -498,33 +447,24 @@ bool site7_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     }
     else
     {
-        uint b18 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-        uint b19 = min(b18, NULL_SLOT);
-        uint b20 = asuint(asfloat(view_shifts.Load<uint>((min((min(b18, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         precise float b21 = a1 * cand_t;
         precise float b22 = b21 + a2;
         precise float b23 = a3 * cand_t;
         precise float b24 = b23 + a4;
         uint b25 = (b12 * 116u) + 84u;
-        uint b26 = b25 + b20;
+        uint b26 = b25 + tables.records_shift;
         uint b27 = asuint(asfloat(cand_instance_id));
         uint b28 = ((b27 >> 10u) & 8191u) * 68u;
         uint b29 = b28 + 48u;
-        uint b30 = asuint(asfloat(table_lists.Load<uint>((min((((a5 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b31 = min(b30, NULL_SLOT);
-        uint b32 = asuint(asfloat(view_shifts.Load<uint>((min((min(b30, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b33 = b28 + 60u;
-        uint b34 = b29 + b32;
-        uint b35 = b33 + b32;
+        uint b34 = b29 + tables.materials_shift;
+        uint b35 = b33 + tables.materials_shift;
         precise float b36 = a6 * cand_t;
         precise float b37 = b36 + a7;
-        uint b38 = ((asuint(asfloat(heap_ByteAddressBuffer(b31).Load<uint>((min(((b35 < b32) ? b33 : b35), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b27)) << 5u;
-        uint b39 = asuint(asfloat(table_lists.Load<uint>((min((((a5 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b40 = min(b39, NULL_SLOT);
-        uint b41 = asuint(asfloat(view_shifts.Load<uint>((min((min(b39, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b42 = b38 + b41;
-        ByteAddressBuffer b40_buf = heap_ByteAddressBuffer(b40);
-        uint b42_off = (min(((b42 < b41) ? b38 : b42), 2147483584u) >> 2u) * 4u;
+        uint b38 = ((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b35 < tables.materials_shift) ? b33 : b35), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b27)) << 5u;
+        uint b42 = b38 + tables.transforms_shift;
+        ByteAddressBuffer b40_buf = heap_ByteAddressBuffer(tables.transforms);
+        uint b42_off = (min(((b42 < tables.transforms_shift) ? b38 : b42), 2147483584u) >> 2u) * 4u;
         uint4 b42_m0 = b40_buf.Load4(b42_off);
         uint4 b42_m1 = b40_buf.Load4(b42_off + 16u);
         precise float b57 = asfloat(b42_m0.y) * b37;
@@ -539,16 +479,16 @@ bool site7_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         precise float b66 = b65 + asfloat(b42_m1.w);
         precise float b67 = b62 + b60;
         precise float b68 = b64 + b66;
-        float4 b69 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b31).Load<uint>((min(((b34 < b32) ? b29 : b34), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a8, float2(b67, b68), 0.0f);
+        float4 b69 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b34 < tables.materials_shift) ? b29 : b34), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a8, float2(b67, b68), 0.0f);
         uint b70 = asuint(b69.x);
         uint b80 = asuint(b69.y);
         uint b90 = ((uint(asuint16(float16_t(asfloat(b70)))) | (uint(asuint16(float16_t(asfloat(b80)))) << 16u)) >> 16u) & 65535u;
-        b17 = (true && (true && (true && (spvUnpackHalf2x16(b90).x >= asfloat(heap_ByteAddressBuffer(b19).Load<uint>((min(((b26 < b20) ? b25 : b26), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
+        b17 = (true && (true && (true && (spvUnpackHalf2x16(b90).x >= asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b26 < tables.records_shift) ? b25 : b26), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
     }
     return 4294967295u == b17;
 }
 
-bool site8_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
+bool site8_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, ShadowAlphaTables tables, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -562,23 +502,16 @@ bool site8_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     {
         b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
     }
-    uint b4 = min((((a0 + 256u) >> 5u) << 2u), 2147483584u);
-    uint b5 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-    uint b6 = min(b5, NULL_SLOT);
-    uint b7 = asuint(asfloat(view_shifts.Load<uint>((min((min(b5, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint b8 = (16383u & asuint(asfloat(b2))) + b3;
     uint b9 = b8 * 116u;
     uint b10 = b9 + 4u;
-    uint b11 = b10 + b7;
-    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b6).Load<uint>((min(((b11 < b7) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
+    uint b11 = b10 + tables.records_shift;
+    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b11 < tables.records_shift) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
     uint b13;
     if (b12)
     {
-        uint b14 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b15 = min(b14, NULL_SLOT);
-        uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b17 = b9 + b16;
-        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        uint b17 = b9 + tables.records_shift;
+        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b17 < tables.records_shift) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
     }
     else
     {
@@ -591,33 +524,24 @@ bool site8_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     }
     else
     {
-        uint b19 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b20 = min(b19, NULL_SLOT);
-        uint b21 = asuint(asfloat(view_shifts.Load<uint>((min((min(b19, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         precise float b22 = a1 * cand_t;
         precise float b23 = b22 + asfloat(a2);
         precise float b24 = a3 * cand_t;
         precise float b25 = b24 + asfloat(a4);
         uint b26 = (b13 * 116u) + 84u;
-        uint b27 = b26 + b21;
+        uint b27 = b26 + tables.records_shift;
         uint b28 = asuint(asfloat(cand_instance_id));
         uint b29 = ((b28 >> 10u) & 8191u) * 68u;
         uint b30 = b29 + 48u;
-        uint b31 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b32 = min(b31, NULL_SLOT);
-        uint b33 = asuint(asfloat(view_shifts.Load<uint>((min((min(b31, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b34 = b29 + 60u;
-        uint b35 = b30 + b33;
-        uint b36 = b34 + b33;
+        uint b35 = b30 + tables.materials_shift;
+        uint b36 = b34 + tables.materials_shift;
         precise float b37 = a5 * cand_t;
         precise float b38 = b37 + asfloat(a6);
-        uint b39 = ((asuint(asfloat(heap_ByteAddressBuffer(b32).Load<uint>((min(((b36 < b33) ? b34 : b36), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b28)) << 5u;
-        uint b40 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b41 = min(b40, NULL_SLOT);
-        uint b42 = asuint(asfloat(view_shifts.Load<uint>((min((min(b40, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b43 = b39 + b42;
-        ByteAddressBuffer b41_buf = heap_ByteAddressBuffer(b41);
-        uint b43_off = (min(((b43 < b42) ? b39 : b43), 2147483584u) >> 2u) * 4u;
+        uint b39 = ((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b36 < tables.materials_shift) ? b34 : b36), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b28)) << 5u;
+        uint b43 = b39 + tables.transforms_shift;
+        ByteAddressBuffer b41_buf = heap_ByteAddressBuffer(tables.transforms);
+        uint b43_off = (min(((b43 < tables.transforms_shift) ? b39 : b43), 2147483584u) >> 2u) * 4u;
         uint4 b43_m0 = b41_buf.Load4(b43_off);
         uint4 b43_m1 = b41_buf.Load4(b43_off + 16u);
         precise float b58 = asfloat(b43_m0.y) * b38;
@@ -632,11 +556,11 @@ bool site8_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         precise float b67 = b66 + asfloat(b43_m1.w);
         precise float b68 = b63 + b61;
         precise float b69 = b65 + b67;
-        float4 b70 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b32).Load<uint>((min(((b35 < b33) ? b30 : b35), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(b68, b69), 0.0f);
+        float4 b70 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(tables.materials).Load<uint>((min(((b35 < tables.materials_shift) ? b30 : b35), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(b68, b69), 0.0f);
         uint b71 = asuint(b70.x);
         uint b81 = asuint(b70.y);
         uint b91 = ((uint(asuint16(float16_t(asfloat(b71)))) | (uint(asuint16(float16_t(asfloat(b81)))) << 16u)) >> 16u) & 65535u;
-        b18 = (true && (true && (true && (spvUnpackHalf2x16(b91).x >= asfloat(heap_ByteAddressBuffer(b20).Load<uint>((min(((b27 < b21) ? b26 : b27), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
+        b18 = (true && (true && (true && (spvUnpackHalf2x16(b91).x >= asfloat(heap_ByteAddressBuffer(tables.records).Load<uint>((min(((b27 < tables.records_shift) ? b26 : b27), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
     }
     return 4294967295u == b18;
 }
@@ -645,7 +569,7 @@ bool site8_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
 bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
-    uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
+    ShadowAlphaTables a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
 {
     RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
     t = u = v = 0.0f;
@@ -689,7 +613,7 @@ bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, 
 bool trace_near_1(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
-    uint a0, float a1, float a2, float a3, float a4, float a5, float a6, uint a7)
+    float a1, float a2, float a3, float a4, float a5, float a6, ShadowAlphaTables a7)
 {
     RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
     t = u = v = 0.0f;
@@ -708,7 +632,7 @@ bool trace_near_1(float ox, float oy, float oz, float tmin, float dx, float dy, 
         count = count + 1u;
         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site1_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, a7, _68))
+            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a1, a2, a3, a4, a5, a6, a7, _68))
         {
             rq.CommitNonOpaqueTriangleHit();
             break;
@@ -733,7 +657,7 @@ bool trace_near_1(float ox, float oy, float oz, float tmin, float dx, float dy, 
 bool trace_far_0(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
-    uint flags, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
+    uint flags, ShadowAlphaTables a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
 {
     RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
     t = u = v = 0.0f;
@@ -777,7 +701,7 @@ bool trace_far_0(float ox, float oy, float oz, float tmin, float dx, float dy, f
 bool trace_near_6(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
-    uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
+    ShadowAlphaTables a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
 {
     RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
     t = u = v = 0.0f;
@@ -821,7 +745,7 @@ bool trace_near_6(float ox, float oy, float oz, float tmin, float dx, float dy, 
 bool trace_near_7(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
-    uint a0, float a1, float a2, float a3, float a4, uint a5, float a6, float a7)
+    float a1, float a2, float a3, float a4, ShadowAlphaTables a5, float a6, float a7)
 {
     RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
     t = u = v = 0.0f;
@@ -840,7 +764,7 @@ bool trace_near_7(float ox, float oy, float oz, float tmin, float dx, float dy, 
         count = count + 1u;
         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site7_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, a7, _68))
+            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a1, a2, a3, a4, a5, a6, a7, _68))
         {
             rq.CommitNonOpaqueTriangleHit();
             break;
@@ -865,7 +789,7 @@ bool trace_near_7(float ox, float oy, float oz, float tmin, float dx, float dy, 
 bool trace_far_8(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
-    uint flags, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
+    uint flags, ShadowAlphaTables a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
 {
     RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
     t = u = v = 0.0f;
@@ -909,7 +833,7 @@ bool trace_far_8(float ox, float oy, float oz, float tmin, float dx, float dy, f
 bool trace_near_8(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
-    uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
+    ShadowAlphaTables a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
 {
     RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
     t = u = v = 0.0f;
@@ -3364,6 +3288,7 @@ void comp_main()
                                 // site 0 (console E 0x1fc8, X 0x2ea8): the walk is a host ray query of scene0; the root load before
                                 // it (header +48) is the constant 1. The header comment says what each value is.
                                 {
+                                    ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                     float3 rq_origin = float3(asfloat(_3856), asfloat(_3857), asfloat(_3858));
                                     float3 rq_direction = float3(_2068, _2082, _2072);
                                     float rq_tmin = max(_3901, 0.0f);
@@ -3379,7 +3304,7 @@ void comp_main()
                                         rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                            _142, _2082, _3857, _2072, _3858, _2068, _3856);
+                                            alpha_tables, _2082, _3857, _2072, _3858, _2068, _3856);
                                         if (rq_hit)
                                         {
                                             rt_contribution = contribution;
@@ -3676,6 +3601,7 @@ void comp_main()
                                                 // site 1 (console E 0x3098, X 0x3f60): the walk is a host ray query of scene0; the root load before
                                                 // it (header +48) is the constant 1. The header comment says what each value is.
                                                 {
+                                                    ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                     float3 rq_origin = float3(_7770, _7730, _7726);
                                                     float3 rq_direction = float3(_2068, _2082, _2072);
                                                     float rq_tmin = max(_3901, 0.0f);
@@ -3691,7 +3617,7 @@ void comp_main()
                                                         rq_hit = trace_near_1(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                            _7684, _2082, _7730, _2072, _7726, _2068, _7770, _142);
+                                                            _2082, _7730, _2072, _7726, _2068, _7770, alpha_tables);
                                                         if (rq_hit)
                                                         {
                                                             rt_contribution = contribution;
@@ -4058,6 +3984,7 @@ void comp_main()
                                             // site 2 (console E 0x4050, X 0x4f90): the walk is a host ray query of scene1; the root load before
                                             // it (header +48) is the constant 1. The header comment says what each value is.
                                             {
+                                                ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                 float3 rq_origin = float3(asfloat(_3856), asfloat(_3857), asfloat(_3858));
                                                 float3 rq_direction = float3(_2068, _2082, _2072);
                                                 float rq_tmin = max(_3967, 0.0f);
@@ -4073,7 +4000,7 @@ void comp_main()
                                                     rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                        _11333, _142, _2082, _3857, _2072, _3858, _2068, _3856);
+                                                        _11333, alpha_tables, _2082, _3857, _2072, _3858, _2068, _3856);
                                                     if (rq_hit)
                                                     {
                                                         rt_contribution = contribution;
@@ -5366,6 +5293,7 @@ void comp_main()
                                         // site 3 (console E 0x5e00, X 0x6cf8): the walk is a host ray query of scene0; the root load before
                                         // it (header +48) is the constant 1. The header comment says what each value is.
                                         {
+                                            ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                             float3 rq_origin = float3(asfloat(_16341), asfloat(_16342), asfloat(_16343));
                                             float3 rq_direction = float3(_15941, _15936, _15945);
                                             float rq_tmin = max(_16382, 0.0f);
@@ -5381,7 +5309,7 @@ void comp_main()
                                                 rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                    _142, _15936, _16342, _15945, _16343, _15941, _16341);
+                                                    alpha_tables, _15936, _16342, _15945, _16343, _15941, _16341);
                                                 if (rq_hit)
                                                 {
                                                     rt_contribution = contribution;
@@ -5597,6 +5525,7 @@ void comp_main()
                                                         // site 4 (console E 0x6ee8, X 0x7db0): the walk is a host ray query of scene0; the root load before
                                                         // it (header +48) is the constant 1. The header comment says what each value is.
                                                         {
+                                                            ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                             float3 rq_origin = float3(_20176, _20136, _20132);
                                                             float3 rq_direction = float3(_15941, _15936, _15945);
                                                             float rq_tmin = max(_16382, 0.0f);
@@ -5612,7 +5541,7 @@ void comp_main()
                                                                 rq_hit = trace_near_1(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                    _20090, _15936, _20136, _15945, _20132, _15941, _20176, _142);
+                                                                    _15936, _20136, _15945, _20132, _15941, _20176, alpha_tables);
                                                                 if (rq_hit)
                                                                 {
                                                                     rt_contribution = contribution;
@@ -5863,6 +5792,7 @@ void comp_main()
                                                     // site 5 (console E 0x7ea0, X 0x8df0): the walk is a host ray query of scene1; the root load before
                                                     // it (header +48) is the constant 1. The header comment says what each value is.
                                                     {
+                                                        ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                         float3 rq_origin = float3(asfloat(_16341), asfloat(_16342), asfloat(_16343));
                                                         float3 rq_direction = float3(_15941, _15936, _15945);
                                                         float rq_tmin = max(_16444, 0.0f);
@@ -5878,7 +5808,7 @@ void comp_main()
                                                             rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                _23696, _142, _15936, _16342, _15945, _16343, _15941, _16341);
+                                                                _23696, alpha_tables, _15936, _16342, _15945, _16343, _15941, _16341);
                                                             if (rq_hit)
                                                             {
                                                                 rt_contribution = contribution;
@@ -8698,6 +8628,7 @@ void comp_main()
                                             // site 6 (console E 0xb1e0, X 0xc0b8): the walk is a host ray query of scene0; the root load before
                                             // it (header +48) is the constant 1. The header comment says what each value is.
                                             {
+                                                ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                 float3 rq_origin = float3(asfloat(_30992), asfloat(_30993), asfloat(_30994));
                                                 float3 rq_direction = float3(_29380, _29393, _29383);
                                                 float rq_tmin = max(_31078, 0.0f);
@@ -8713,7 +8644,7 @@ void comp_main()
                                                     rq_hit = trace_near_6(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                        _142, _29380, _30992, _29383, _30994, _29393, _30993);
+                                                        alpha_tables, _29380, _30992, _29383, _30994, _29393, _30993);
                                                     if (rq_hit)
                                                     {
                                                         rt_contribution = contribution;
@@ -9033,6 +8964,7 @@ void comp_main()
                                                             // site 7 (console E 0xc2a8, X 0xd140): the walk is a host ray query of scene0; the root load before
                                                             // it (header +48) is the constant 1. The header comment says what each value is.
                                                             {
+                                                                ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                                 float3 rq_origin = float3(_34893, _34853, _34849);
                                                                 float3 rq_direction = float3(_29380, _29393, _29383);
                                                                 float rq_tmin = max(_31078, 0.0f);
@@ -9048,7 +8980,7 @@ void comp_main()
                                                                     rq_hit = trace_near_7(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                        _34807, _29380, _34893, _29383, _34849, _142, _29393, _34853);
+                                                                        _29380, _34893, _29383, _34849, alpha_tables, _29393, _34853);
                                                                     if (rq_hit)
                                                                     {
                                                                         rt_contribution = contribution;
@@ -9445,6 +9377,7 @@ void comp_main()
                                                         // site 8 (console E 0xd230, X 0xe138): the walk is a host ray query of scene1; the root load before
                                                         // it (header +48) is the constant 1. The header comment says what each value is.
                                                         {
+                                                            ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                             float3 rq_origin = float3(asfloat(_30992), asfloat(_30993), asfloat(_30994));
                                                             float3 rq_direction = float3(_29380, _29393, _29383);
                                                             float rq_tmin = max(_31093, 0.0f);
@@ -9460,7 +9393,7 @@ void comp_main()
                                                                 rq_hit = trace_far_8(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                    _38452, _142, _29380, _30992, _29383, _30994, _29393, _30993);
+                                                                    _38452, alpha_tables, _29380, _30992, _29383, _30994, _29393, _30993);
                                                                 if (rq_hit)
                                                                 {
                                                                     rt_contribution = contribution;
@@ -10862,6 +10795,7 @@ void comp_main()
                                                     // site 9 (console E 0xef20, X 0xfe00): the walk is a host ray query of scene0; the root load before
                                                     // it (header +48) is the constant 1. The header comment says what each value is.
                                                     {
+                                                        ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                         float3 rq_origin = float3(asfloat(_43497), asfloat(_43498), asfloat(_43499));
                                                         float3 rq_direction = float3(_43109, _43104, _43113);
                                                         float rq_tmin = max(_43583, 0.0f);
@@ -10877,7 +10811,7 @@ void comp_main()
                                                             rq_hit = trace_near_6(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                _142, _43109, _43497, _43113, _43499, _43104, _43498);
+                                                                alpha_tables, _43109, _43497, _43113, _43499, _43104, _43498);
                                                             if (rq_hit)
                                                             {
                                                                 rt_contribution = contribution;
@@ -11104,6 +11038,7 @@ void comp_main()
                                                                     // site 10 (console E 0xfff0, X 0x10e80): the walk is a host ray query of scene0; the root load before
                                                                     // it (header +48) is the constant 1. The header comment says what each value is.
                                                                     {
+                                                                        ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                                         float3 rq_origin = float3(_47309, _47269, _47265);
                                                                         float3 rq_direction = float3(_43109, _43104, _43113);
                                                                         float rq_tmin = max(_43583, 0.0f);
@@ -11119,7 +11054,7 @@ void comp_main()
                                                                             rq_hit = trace_near_7(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                                _47223, _43109, _47309, _43113, _47265, _142, _43104, _47269);
+                                                                                _43109, _47309, _43113, _47265, alpha_tables, _43104, _47269);
                                                                             if (rq_hit)
                                                                             {
                                                                                 rt_contribution = contribution;
@@ -11378,6 +11313,7 @@ void comp_main()
                                                                 // site 11 (console E 0x10f68, X 0x11e70): the walk is a host ray query of scene1; the root load before
                                                                 // it (header +48) is the constant 1. The header comment says what each value is.
                                                                 {
+                                                                    ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                                     float3 rq_origin = float3(asfloat(_43497), asfloat(_43498), asfloat(_43499));
                                                                     float3 rq_direction = float3(_43109, _43104, _43113);
                                                                     float rq_tmin = max(_43598, 0.0f);
@@ -11393,7 +11329,7 @@ void comp_main()
                                                                         rq_hit = trace_far_8(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                            _50775, _142, _43109, _43497, _43113, _43499, _43104, _43498);
+                                                                            _50775, alpha_tables, _43109, _43497, _43113, _43499, _43104, _43498);
                                                                         if (rq_hit)
                                                                         {
                                                                             rt_contribution = contribution;
@@ -15383,6 +15319,7 @@ void comp_main()
                                 // site 12 (console E 0x15648, X 0x16528): the walk is a host ray query of scene0; the root load before
                                 // it (header +48) is the constant 1. The header comment says what each value is.
                                 {
+                                    ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                     float3 rq_origin = float3(asfloat(_60697), asfloat(_60698), asfloat(_60699));
                                     float3 rq_direction = float3(_58987, _59002, _58991);
                                     float rq_tmin = max(_60738, 0.0f);
@@ -15398,7 +15335,7 @@ void comp_main()
                                         rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                            _142, _59002, _60698, _58991, _60699, _58987, _60697);
+                                            alpha_tables, _59002, _60698, _58991, _60699, _58987, _60697);
                                         if (rq_hit)
                                         {
                                             rt_contribution = contribution;
@@ -15688,6 +15625,7 @@ void comp_main()
                                                 // site 13 (console E 0x16718, X 0x175e0): the walk is a host ray query of scene0; the root load before
                                                 // it (header +48) is the constant 1. The header comment says what each value is.
                                                 {
+                                                    ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                     float3 rq_origin = float3(_64555, _64515, _64511);
                                                     float3 rq_direction = float3(_58987, _59002, _58991);
                                                     float rq_tmin = max(_60738, 0.0f);
@@ -15703,7 +15641,7 @@ void comp_main()
                                                         rq_hit = trace_near_1(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                            _64469, _59002, _64515, _58991, _64511, _58987, _64555, _142);
+                                                            _59002, _64515, _58991, _64511, _58987, _64555, alpha_tables);
                                                         if (rq_hit)
                                                         {
                                                             rt_contribution = contribution;
@@ -16057,6 +15995,7 @@ void comp_main()
                                             // site 14 (console E 0x176d0, X 0x18610): the walk is a host ray query of scene1; the root load before
                                             // it (header +48) is the constant 1. The header comment says what each value is.
                                             {
+                                                ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                 float3 rq_origin = float3(asfloat(_60697), asfloat(_60698), asfloat(_60699));
                                                 float3 rq_direction = float3(_58987, _59002, _58991);
                                                 float rq_tmin = max(_60800, 0.0f);
@@ -16072,7 +16011,7 @@ void comp_main()
                                                     rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                        _68108, _142, _59002, _60698, _58991, _60699, _58987, _60697);
+                                                        _68108, alpha_tables, _59002, _60698, _58991, _60699, _58987, _60697);
                                                     if (rq_hit)
                                                     {
                                                         rt_contribution = contribution;
@@ -17323,6 +17262,7 @@ void comp_main()
                                         // site 15 (console E 0x19480, X 0x1a360): the walk is a host ray query of scene0; the root load before
                                         // it (header +48) is the constant 1. The header comment says what each value is.
                                         {
+                                            ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                             float3 rq_origin = float3(asfloat(_73092), asfloat(_73093), asfloat(_73094));
                                             float3 rq_direction = float3(_72692, _72687, _72696);
                                             float rq_tmin = max(_73133, 0.0f);
@@ -17338,7 +17278,7 @@ void comp_main()
                                                 rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                    _142, _72687, _73093, _72696, _73094, _72692, _73092);
+                                                    alpha_tables, _72687, _73093, _72696, _73094, _72692, _73092);
                                                 if (rq_hit)
                                                 {
                                                     rt_contribution = contribution;
@@ -17552,6 +17492,7 @@ void comp_main()
                                                         // site 16 (console E 0x1a550, X 0x1b418): the walk is a host ray query of scene0; the root load before
                                                         // it (header +48) is the constant 1. The header comment says what each value is.
                                                         {
+                                                            ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                             float3 rq_origin = float3(_76925, _76885, _76881);
                                                             float3 rq_direction = float3(_72692, _72687, _72696);
                                                             float rq_tmin = max(_73133, 0.0f);
@@ -17567,7 +17508,7 @@ void comp_main()
                                                                 rq_hit = trace_near_1(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                    _76839, _72687, _76885, _72696, _76881, _72692, _76925, _142);
+                                                                    _72687, _76885, _72696, _76881, _72692, _76925, alpha_tables);
                                                                 if (rq_hit)
                                                                 {
                                                                     rt_contribution = contribution;
@@ -17812,6 +17753,7 @@ void comp_main()
                                                     // site 17 (console E 0x1b508, X 0x1c448): the walk is a host ray query of scene1; the root load before
                                                     // it (header +48) is the constant 1. The header comment says what each value is.
                                                     {
+                                                        ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                         float3 rq_origin = float3(asfloat(_73092), asfloat(_73093), asfloat(_73094));
                                                         float3 rq_direction = float3(_72692, _72687, _72696);
                                                         float rq_tmin = max(_73195, 0.0f);
@@ -17827,7 +17769,7 @@ void comp_main()
                                                             rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                _80445, _142, _72687, _73093, _72696, _73094, _72692, _73092);
+                                                                _80445, alpha_tables, _72687, _73093, _72696, _73094, _72692, _73092);
                                                             if (rq_hit)
                                                             {
                                                                 rt_contribution = contribution;
@@ -20576,6 +20518,7 @@ void comp_main()
                                             // site 18 (console E 0x1e830, X 0x1f708): the walk is a host ray query of scene0; the root load before
                                             // it (header +48) is the constant 1. The header comment says what each value is.
                                             {
+                                                ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                 float3 rq_origin = float3(asfloat(_87716), asfloat(_87717), asfloat(_87718));
                                                 float3 rq_direction = float3(_86115, _86127, _86118);
                                                 float rq_tmin = max(_87802, 0.0f);
@@ -20591,7 +20534,7 @@ void comp_main()
                                                     rq_hit = trace_near_6(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                        _142, _86115, _87716, _86118, _87718, _86127, _87717);
+                                                        alpha_tables, _86115, _87716, _86118, _87718, _86127, _87717);
                                                     if (rq_hit)
                                                     {
                                                         rt_contribution = contribution;
@@ -20916,6 +20859,7 @@ void comp_main()
                                                             // site 19 (console E 0x1f8f8, X 0x20790): the walk is a host ray query of scene0; the root load before
                                                             // it (header +48) is the constant 1. The header comment says what each value is.
                                                             {
+                                                                ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                                 float3 rq_origin = float3(_91566, _91526, _91522);
                                                                 float3 rq_direction = float3(_86115, _86127, _86118);
                                                                 float rq_tmin = max(_87802, 0.0f);
@@ -20931,7 +20875,7 @@ void comp_main()
                                                                     rq_hit = trace_near_7(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                        _91480, _86115, _91566, _86118, _91522, _142, _86127, _91526);
+                                                                        _86115, _91566, _86118, _91522, alpha_tables, _86127, _91526);
                                                                     if (rq_hit)
                                                                     {
                                                                         rt_contribution = contribution;
@@ -21330,6 +21274,7 @@ void comp_main()
                                                         // site 20 (console E 0x20880, X 0x21780): the walk is a host ray query of scene1; the root load before
                                                         // it (header +48) is the constant 1. The header comment says what each value is.
                                                         {
+                                                            ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                             float3 rq_origin = float3(asfloat(_87716), asfloat(_87717), asfloat(_87718));
                                                             float3 rq_direction = float3(_86115, _86127, _86118);
                                                             float rq_tmin = max(_87817, 0.0f);
@@ -21345,7 +21290,7 @@ void comp_main()
                                                                 rq_hit = trace_far_8(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                    _95131, _142, _86115, _87716, _86118, _87718, _86127, _87717);
+                                                                    _95131, alpha_tables, _86115, _87716, _86118, _87718, _86127, _87717);
                                                                 if (rq_hit)
                                                                 {
                                                                     rt_contribution = contribution;
@@ -22737,6 +22682,7 @@ void comp_main()
                                                     // site 21 (console E 0x22558, X 0x23430): the walk is a host ray query of scene0; the root load before
                                                     // it (header +48) is the constant 1. The header comment says what each value is.
                                                     {
+                                                        ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                         float3 rq_origin = float3(asfloat(_100128), asfloat(_100129), asfloat(_100130));
                                                         float3 rq_direction = float3(_99740, _99735, _99744);
                                                         float rq_tmin = max(_100214, 0.0f);
@@ -22752,7 +22698,7 @@ void comp_main()
                                                             rq_hit = trace_near_8(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                _142, _99740, _100128, _99744, _100130, _99735, _100129);
+                                                                alpha_tables, _99740, _100128, _99744, _100130, _99735, _100129);
                                                             if (rq_hit)
                                                             {
                                                                 rt_contribution = contribution;
@@ -22962,6 +22908,7 @@ void comp_main()
                                                                     // site 22 (console E 0x23620, X 0x244b0): the walk is a host ray query of scene0; the root load before
                                                                     // it (header +48) is the constant 1. The header comment says what each value is.
                                                                     {
+                                                                        ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                                         float3 rq_origin = float3(_103913, _103873, _103869);
                                                                         float3 rq_direction = float3(_99740, _99735, _99744);
                                                                         float rq_tmin = max(_100214, 0.0f);
@@ -22977,7 +22924,7 @@ void comp_main()
                                                                             rq_hit = trace_near_7(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                                _103827, _99740, _103913, _99744, _103869, _142, _99735, _103873);
+                                                                                _99740, _103913, _99744, _103869, alpha_tables, _99735, _103873);
                                                                             if (rq_hit)
                                                                             {
                                                                                 rt_contribution = contribution;
@@ -23207,6 +23154,7 @@ void comp_main()
                                                                 // site 23 (console E 0x24598, X 0x25498): the walk is a host ray query of scene1; the root load before
                                                                 // it (header +48) is the constant 1. The header comment says what each value is.
                                                                 {
+                                                                    ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                                     float3 rq_origin = float3(asfloat(_100128), asfloat(_100129), asfloat(_100130));
                                                                     float3 rq_direction = float3(_99740, _99735, _99744);
                                                                     float rq_tmin = max(_100229, 0.0f);
@@ -23222,7 +23170,7 @@ void comp_main()
                                                                         rq_hit = trace_far_8(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                            _107364, _142, _99740, _100128, _99744, _100130, _99735, _100129);
+                                                                            _107364, alpha_tables, _99740, _100128, _99744, _100130, _99735, _100129);
                                                                         if (rq_hit)
                                                                         {
                                                                             rt_contribution = contribution;
@@ -26975,6 +26923,7 @@ void comp_main()
                             // site 24 (console E 0x28bd8, X 0x29ab8): the walk is a host ray query of scene0; the root load before
                             // it (header +48) is the constant 1. The header comment says what each value is.
                             {
+                                ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                 float3 rq_origin = float3(asfloat(_117184), asfloat(_117185), asfloat(_117186));
                                 float3 rq_direction = float3(_115477, _115492, _115481);
                                 float rq_tmin = max(_117225, 0.0f);
@@ -26990,7 +26939,7 @@ void comp_main()
                                     rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                        _142, _115492, _117185, _115481, _117186, _115477, _117184);
+                                        alpha_tables, _115492, _117185, _115481, _117186, _115477, _117184);
                                     if (rq_hit)
                                     {
                                         rt_contribution = contribution;
@@ -27271,6 +27220,7 @@ void comp_main()
                                             // site 25 (console E 0x29ca8, X 0x2ab70): the walk is a host ray query of scene0; the root load before
                                             // it (header +48) is the constant 1. The header comment says what each value is.
                                             {
+                                                ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                 float3 rq_origin = float3(_121035, _120995, _120991);
                                                 float3 rq_direction = float3(_115477, _115492, _115481);
                                                 float rq_tmin = max(_117225, 0.0f);
@@ -27286,7 +27236,7 @@ void comp_main()
                                                     rq_hit = trace_near_1(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                        _120949, _115492, _120995, _115481, _120991, _115477, _121035, _142);
+                                                        _115492, _120995, _115481, _120991, _115477, _121035, alpha_tables);
                                                     if (rq_hit)
                                                     {
                                                         rt_contribution = contribution;
@@ -27625,6 +27575,7 @@ void comp_main()
                                         // site 26 (console E 0x2ac60, X 0x2bba0): the walk is a host ray query of scene1; the root load before
                                         // it (header +48) is the constant 1. The header comment says what each value is.
                                         {
+                                            ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                             float3 rq_origin = float3(asfloat(_117184), asfloat(_117185), asfloat(_117186));
                                             float3 rq_direction = float3(_115477, _115492, _115481);
                                             float rq_tmin = max(_117287, 0.0f);
@@ -27640,7 +27591,7 @@ void comp_main()
                                                 rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                    _124585, _142, _115492, _117185, _115481, _117186, _115477, _117184);
+                                                    _124585, alpha_tables, _115492, _117185, _115481, _117186, _115477, _117184);
                                                 if (rq_hit)
                                                 {
                                                     rt_contribution = contribution;
@@ -28896,6 +28847,7 @@ void comp_main()
                                     // site 27 (console E 0x2ca00, X 0x2d8e0): the walk is a host ray query of scene0; the root load before
                                     // it (header +48) is the constant 1. The header comment says what each value is.
                                     {
+                                        ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                         float3 rq_origin = float3(asfloat(_129568), asfloat(_129569), asfloat(_129570));
                                         float3 rq_direction = float3(_129168, _129163, _129172);
                                         float rq_tmin = max(_129609, 0.0f);
@@ -28911,7 +28863,7 @@ void comp_main()
                                             rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                _142, _129163, _129569, _129172, _129570, _129168, _129568);
+                                                alpha_tables, _129163, _129569, _129172, _129570, _129168, _129568);
                                             if (rq_hit)
                                             {
                                                 rt_contribution = contribution;
@@ -29109,6 +29061,7 @@ void comp_main()
                                                     // site 28 (console E 0x2dad0, X 0x2e998): the walk is a host ray query of scene0; the root load before
                                                     // it (header +48) is the constant 1. The header comment says what each value is.
                                                     {
+                                                        ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                         float3 rq_origin = float3(_133389, _133349, _133345);
                                                         float3 rq_direction = float3(_129168, _129163, _129172);
                                                         float rq_tmin = max(_129609, 0.0f);
@@ -29124,7 +29077,7 @@ void comp_main()
                                                             rq_hit = trace_near_1(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                _133303, _129163, _133349, _129172, _133345, _129168, _133389, _142);
+                                                                _129163, _133349, _129172, _133345, _129168, _133389, alpha_tables);
                                                             if (rq_hit)
                                                             {
                                                                 rt_contribution = contribution;
@@ -29343,6 +29296,7 @@ void comp_main()
                                                 // site 29 (console E 0x2ea88, X 0x2f9c8): the walk is a host ray query of scene1; the root load before
                                                 // it (header +48) is the constant 1. The header comment says what each value is.
                                                 {
+                                                    ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                     float3 rq_origin = float3(asfloat(_129568), asfloat(_129569), asfloat(_129570));
                                                     float3 rq_direction = float3(_129168, _129163, _129172);
                                                     float rq_tmin = max(_129671, 0.0f);
@@ -29358,7 +29312,7 @@ void comp_main()
                                                         rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                            _136894, _142, _129163, _129569, _129172, _129570, _129168, _129568);
+                                                            _136894, alpha_tables, _129163, _129569, _129172, _129570, _129168, _129568);
                                                         if (rq_hit)
                                                         {
                                                             rt_contribution = contribution;
@@ -32033,6 +31987,7 @@ void comp_main()
                                         // site 30 (console E 0x31da8, X 0x32c58): the walk is a host ray query of scene0; the root load before
                                         // it (header +48) is the constant 1. The header comment says what each value is.
                                         {
+                                            ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                             float3 rq_origin = float3(asfloat(_144135), asfloat(_144136), asfloat(_144137));
                                             float3 rq_direction = float3(_142544, _142556, _142547);
                                             float rq_tmin = max(_144224, 0.0f);
@@ -32048,7 +32003,7 @@ void comp_main()
                                                 rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                    _142, _142556, _144136, _142547, _144137, _142544, _144135);
+                                                    alpha_tables, _142556, _144136, _142547, _144137, _142544, _144135);
                                                 if (rq_hit)
                                                 {
                                                     rt_contribution = contribution;
@@ -32357,6 +32312,7 @@ void comp_main()
                                                         // site 31 (console E 0x32e48, X 0x33cd8): the walk is a host ray query of scene0; the root load before
                                                         // it (header +48) is the constant 1. The header comment says what each value is.
                                                         {
+                                                            ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                             float3 rq_origin = float3(_147831, _147791, _147787);
                                                             float3 rq_direction = float3(_142544, _142556, _142547);
                                                             float rq_tmin = max(_144224, 0.0f);
@@ -32372,7 +32328,7 @@ void comp_main()
                                                                 rq_hit = trace_near_1(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                    _147745, _142556, _147791, _142547, _147787, _142544, _147831, _142);
+                                                                    _142556, _147791, _142547, _147787, _142544, _147831, alpha_tables);
                                                                 if (rq_hit)
                                                                 {
                                                                     rt_contribution = contribution;
@@ -32745,6 +32701,7 @@ void comp_main()
                                                     // site 32 (console E 0x33dc8, X 0x34cc8): the walk is a host ray query of scene1; the root load before
                                                     // it (header +48) is the constant 1. The header comment says what each value is.
                                                     {
+                                                        ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                         float3 rq_origin = float3(asfloat(_144135), asfloat(_144136), asfloat(_144137));
                                                         float3 rq_direction = float3(_142544, _142556, _142547);
                                                         float rq_tmin = max(_144236, 0.0f);
@@ -32760,7 +32717,7 @@ void comp_main()
                                                             rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                _151330, _142, _142556, _144136, _142547, _144137, _142544, _144135);
+                                                                _151330, alpha_tables, _142556, _144136, _142547, _144137, _142544, _144135);
                                                             if (rq_hit)
                                                             {
                                                                 rt_contribution = contribution;
@@ -34128,6 +34085,7 @@ void comp_main()
                                                 // site 33 (console E 0x35aa0, X 0x36950): the walk is a host ray query of scene0; the root load before
                                                 // it (header +48) is the constant 1. The header comment says what each value is.
                                                 {
+                                                    ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                     float3 rq_origin = float3(asfloat(_156311), asfloat(_156312), asfloat(_156313));
                                                     float3 rq_direction = float3(_155923, _155918, _155927);
                                                     float rq_tmin = max(_156400, 0.0f);
@@ -34143,7 +34101,7 @@ void comp_main()
                                                         rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                            _142, _155918, _156312, _155927, _156313, _155923, _156311);
+                                                            alpha_tables, _155918, _156312, _155927, _156313, _155923, _156311);
                                                         if (rq_hit)
                                                         {
                                                             rt_contribution = contribution;
@@ -34337,6 +34295,7 @@ void comp_main()
                                                                 // site 34 (console E 0x36b40, X 0x379d0): the walk is a host ray query of scene0; the root load before
                                                                 // it (header +48) is the constant 1. The header comment says what each value is.
                                                                 {
+                                                                    ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                                     float3 rq_origin = float3(_159950, _159910, _159906);
                                                                     float3 rq_direction = float3(_155923, _155918, _155927);
                                                                     float rq_tmin = max(_156400, 0.0f);
@@ -34352,7 +34311,7 @@ void comp_main()
                                                                         rq_hit = trace_near_1(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                            _159864, _155918, _159910, _155927, _159906, _155923, _159950, _142);
+                                                                            _155918, _159910, _155927, _159906, _155923, _159950, alpha_tables);
                                                                         if (rq_hit)
                                                                         {
                                                                             rt_contribution = contribution;
@@ -34556,6 +34515,7 @@ void comp_main()
                                                             // site 35 (console E 0x37ab8, X 0x389b8): the walk is a host ray query of scene1; the root load before
                                                             // it (header +48) is the constant 1. The header comment says what each value is.
                                                             {
+                                                                ShadowAlphaTables alpha_tables = shadow_alpha_tables(_142);
                                                                 float3 rq_origin = float3(asfloat(_156311), asfloat(_156312), asfloat(_156313));
                                                                 float3 rq_direction = float3(_155923, _155918, _155927);
                                                                 float rq_tmin = max(_156412, 0.0f);
@@ -34571,7 +34531,7 @@ void comp_main()
                                                                     rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                        _163384, _142, _155918, _156312, _155927, _156313, _155923, _156311);
+                                                                        _163384, alpha_tables, _155918, _156312, _155927, _156313, _155923, _156311);
                                                                     if (rq_hit)
                                                                     {
                                                                         rt_contribution = contribution;

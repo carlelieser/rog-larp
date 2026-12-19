@@ -242,6 +242,8 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   the walk tests, with the walk's comparison (a dword the program loads from its constants, or a literal in
   its code), ends the query with `Abort()` there, and gives the code after it the count and the cap flag the
   walk leaves. Each file's header has its sites' caps and the console addresses of their compares.
+- What a candidate's body reads that no candidate changes (the table lists' entries, the shifts of their views) is
+  read before the loop (`shadow_alpha_tables.hlsli`): a compiler may keep it in the loop.
 
 ### The hit triangle's positions
 
