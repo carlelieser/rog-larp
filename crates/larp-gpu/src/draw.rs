@@ -1039,18 +1039,20 @@ struct Counts {
 }
 
 /// The entries of a table a stage reads: those it names (`TablePlan::named`,
-/// by entry, and as bits) and those a bind selects beside them (by a root
-/// constant, or moved halves through), in order.
+/// as its bits, `TablePlan::named_bits`) and those a bind selects beside
+/// them (by a root constant, or moved halves through), in order.
 #[derive(Clone, Copy)]
 struct Reads<'a> {
-    named: &'a [Option<ResourceType>],
     bits: &'a [u64],
     picks: &'a [u32],
 }
 
 impl Reads<'_> {
+    /// Whether the stage names entry `k`: its bit of `bits`, the plan's
+    /// named entries a word for 64 of them (`TablePlan::named` takes a few
+    /// bytes each).
     fn names(&self, k: u32) -> bool {
-        self.named.get(k as usize).is_some_and(Option::is_some)
+        self.bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
     }
 
     fn has(&self, k: u32) -> bool {
@@ -7789,7 +7791,7 @@ impl State {
                 }
                 &selected[..]
             };
-            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
+            let reads = Reads { bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
@@ -11727,7 +11729,28 @@ mod picks_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{HeapPass, Mutex, Picked, Picks};
+    use super::{HeapPass, Mutex, Picked, Picks, Reads};
+    use larp_shader::ResourceType;
+
+    /// A table's reads name what its plan's entries name, by their bits.
+    #[test]
+    fn reads_name_by_bits_what_the_plan_names() {
+        let mut named = vec![None; 200];
+        for k in [0usize, 5, 63, 64, 130, 199] {
+            named[k] = Some(ResourceType::Srv);
+        }
+        let mut bits = vec![0u64; named.len().div_ceil(64)];
+        for (k, _) in named.iter().enumerate().filter(|(_, n)| n.is_some()) {
+            bits[k / 64] |= 1 << (k % 64);
+        }
+        let picks = [7u32, 300];
+        let reads = Reads { bits: &bits, picks: &picks };
+        for k in 0..400u32 {
+            let by_kind = named.get(k as usize).is_some_and(Option::is_some);
+            assert_eq!(reads.names(k), by_kind, "{k}");
+            assert_eq!(reads.has(k), by_kind || picks.contains(&k), "{k}");
+        }
+    }
 
     /// Which spans' copies a heap pass only holds: found once per
     /// snapshot, again for another.
