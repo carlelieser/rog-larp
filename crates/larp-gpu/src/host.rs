@@ -33274,11 +33274,20 @@ pub(crate) mod pix_test_support {
     }
 
     const RES_VTBL_SLOTS: usize = size_of::<ID3D12Resource_Vtbl>() / size_of::<*const ()>();
+    const RES_SLOT_GET_GPU_VIRTUAL_ADDRESS: usize =
+        std::mem::offset_of!(ID3D12Resource_Vtbl, GetGPUVirtualAddress) / size_of::<*const ()>();
 
     #[repr(C)]
     struct MockD3D12Resource {
         vtbl: *const [*const (); RES_VTBL_SLOTS],
         refs: AtomicU32,
+        gpu: u64,
+    }
+
+    /// `ID3D12Resource::GetGPUVirtualAddress`: the address it was made with.
+    unsafe extern "system" fn mock_res_gpu(this: *mut c_void) -> u64 {
+        // SAFETY: `this` is a live `MockD3D12Resource` allocated by `mock_resource_at`.
+        unsafe { (*this.cast::<MockD3D12Resource>()).gpu }
     }
 
     /// # Safety
@@ -33340,6 +33349,7 @@ pub(crate) mod pix_test_support {
         t[0] = mock_res_query_interface as *const ();
         t[SLOT_ADD_REF] = mock_res_add_ref as *const ();
         t[SLOT_RELEASE] = mock_res_release as *const ();
+        t[RES_SLOT_GET_GPU_VIRTUAL_ADDRESS] = mock_res_gpu as *const ();
         t
     }
 
@@ -33353,9 +33363,15 @@ pub(crate) mod pix_test_support {
     /// Builds a standalone [`ID3D12Resource`] backed by an in-memory COM vtable
     /// for unit tests comparing resource identities or recording targeted barriers.
     pub(crate) fn mock_resource() -> ID3D12Resource {
+        mock_resource_at(0)
+    }
+
+    /// [`mock_resource`], whose GPU virtual address is `gpu`.
+    pub(crate) fn mock_resource_at(gpu: u64) -> ID3D12Resource {
         let raw = Box::into_raw(Box::new(MockD3D12Resource {
             vtbl: &raw const MOCK_RES_VTBL.0,
             refs: AtomicU32::new(1),
+            gpu,
         }));
         // SAFETY: `raw` points to a live `MockD3D12Resource` with refcount 1 and an `ID3D12Resource`-compatible vtable.
         unsafe { ID3D12Resource::from_raw(raw.cast()) }
