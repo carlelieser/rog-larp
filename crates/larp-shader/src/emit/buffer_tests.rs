@@ -6875,6 +6875,26 @@ pub(super) mod gpu {
         };
         let vector_x4 = pure_reading(&mubuf(0x0E, 0, 0, 4, false, 0), 4);
         let narrow = pure_reading(&[mubuf(0x08, 0, 0, 4, false, 0), mubuf(0x0A, 1, 0, 4, false, 2)].concat(), 2);
+        // The table entry a constant view (`table_constants`): dwords at immediate offsets
+        // 0, 4 and 20 bytes, and 16 bytes at 32, past the constants' start the word names.
+        let constants_reading = {
+            let mut code: Vec<u32> = vec![s_mov_b32(1, 0x80), s_mov_b32(3, 0x80)];
+            code.extend_from_slice(&s_load_dwordx4(4, 0));
+            code.extend_from_slice(&s_load_dwordx4(8, 2));
+            code.extend_from_slice(&smem_buf(0x08, 12, 4, 0));
+            code.extend_from_slice(&smem_buf(0x08, 13, 4, 4));
+            code.extend_from_slice(&smem_buf(0x08, 14, 4, 20));
+            code.extend_from_slice(&smem_buf(0x0A, 16, 4, 32));
+            for (k, s) in [12u8, 13, 14, 16, 17, 18, 19].into_iter().enumerate() {
+                code.push(vop1(0x001, k as u8, sgpr(s)));
+            }
+            code.extend((0..7u8).flat_map(|k| buffer_store_dword(k, 8, 4 * u16::from(k))));
+            code.push(S_ENDPGM);
+            let code = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut used = pure_native.used.clone();
+            used[0].kind = ResourceType::Cbv;
+            lower_program(&NativeProgram { code, used, vgprs: 8, ..pure_native.clone() }).0
+        };
 
         // 2. Mixed Table + ResourceHeap `Source::Phi` (`!through_tables(src, true)`):
         //    MUST fall back cleanly to `t253` (`SLOT_SHIFTS`) at the word's slot.
@@ -7270,6 +7290,24 @@ pub(super) mod gpu {
                 let out = run(&narrow);
                 assert_eq!(out[0], src_dword(byte) & 0xFF, "{case}: ubyte at byte 0");
                 assert_eq!(out[1], src_dword(byte) >> 16, "{case}: ushort at byte 2");
+            }
+
+            // Constants in the heap view (`CONSTANTS_IN_HEAP`, 16-byte units: slot 14 from
+            // byte 0 or 16) or a slot's raw view from its start (slot 0): each read at its
+            // immediate offset past where they begin (the base the translation clamps to
+            // 2^31 - 1 so the host folds the offset into the load).
+            for (word, base) in [
+                (super::super::CONSTANTS_IN_HEAP | 1, 16u32),
+                (super::super::CONSTANTS_IN_HEAP, 0),
+                (0, 0),
+            ] {
+                let case = format!("{label} constants word {word:#x}");
+                let (out, sentinel) = run_p3c1(&host, &constants_reading, &[word, 1], &poison_t253, 0, 0)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+                let want: Vec<u32> =
+                    [0, 4, 20, 32, 36, 40, 44].iter().map(|&b| src_dword(base + b)).collect();
+                assert_eq!(out[..7], want[..], "{case}");
+                assert_eq!(sentinel, 0xDEAD_BEEF, "{case}: sentinel corrupted");
             }
 
             // Pure-table raw UAV t253 shift = 8 (writes byte 8 -> out[2], leaves out[0] and

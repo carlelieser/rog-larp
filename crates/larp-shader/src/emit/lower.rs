@@ -15395,6 +15395,7 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let (in_heap, slot, offset) = self.in_heap(entry);
         let at = self.s.m.select(c, in_heap, offset, zero);
+        let at = self.within_reach(at);
         // (`slot` is a list word's low 28 bits where it is not the heap view's:
         // clamped to the null slot like every other list word, see `listed`.)
         let h = self.heap_handle(c, slot, false, per_lane, (11, 0), false);
@@ -16035,7 +16036,8 @@ impl<'a> Lower<'a> {
     /// while a table word built before that rewrite still stands.
     fn listed_shift_bounded(&mut self, src: &Source, index: V, allow_in_heap: bool) -> (V, u32) {
         if !self.through_tables(src, false) {
-            return (self.shift_at(index), super::shader::CONSTANTS_REACH as u32);
+            let shift = self.shift_at(index);
+            return (self.within_reach(shift), super::shader::CONSTANTS_REACH as u32);
         }
         let key = (self.cur, index, allow_in_heap);
         if let Some(&v) = self.listed_shifts.get(&key) {
@@ -16058,16 +16060,32 @@ impl<'a> Lower<'a> {
         let slot = self.s.m.bin(c, Bin::And, index, mask);
         let shift = self.shift_in(slot);
         let res = if !allow_in_heap {
-            (shift, super::shader::CONSTANTS_REACH as u32)
+            (self.within_reach(shift), super::shader::CONSTANTS_REACH as u32)
         } else {
             let zero = self.s.m.i32(0);
             let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
             let offset = self.heap_bytes(index);
             let v = self.s.m.select(c, in_heap, offset, shift);
-            (v, super::shader::CONSTANTS_REACH as u32)
+            (self.within_reach(v), super::shader::CONSTANTS_REACH as u32)
         };
         self.listed_shifts.insert(key, res);
         res
+    }
+
+    /// `shift`, a raw view's shift or the byte where constants begin in the heap view,
+    /// clamped to `2^31 - 1`, in the current block. The host keeps every such value
+    /// below [`super::shader::CONSTANTS_REACH`] (shifts are 0 to 12 bytes; the heap view
+    /// is at most that long and a list word names bytes inside it), and every bound taken
+    /// here rests on that, so the clamp changes nothing there; it is for the host
+    /// compiler, which cannot bound a loaded value: under it, `shift + k` provably does
+    /// not wrap for any `k < 2^31`, and Mesa folds such a constant into the load's
+    /// immediate offset instead of adding it at each load. A word read past a list (any
+    /// value) stays past the view's end, as it was: a clamp, not a mask.
+    fn within_reach(&mut self, shift: V) -> V {
+        let c = self.cur;
+        let below = self.s.m.i32(0x7fff_ffff);
+        let i32t = self.s.t.i32;
+        self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[shift, below]) // UMin
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
