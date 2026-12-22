@@ -464,6 +464,7 @@ mod mock_host {
                 submitted: Mutex::new([0; 2]),
                 graphics_turn: GraphicsTurn::default(),
                 ahead: Mutex::default(),
+                scope_barriers: Mutex::default(),
                 graphics_queues: Err("mock has no Vulkan queue information".into()),
                 signalled: [const { AtomicU64::new(0) }; 2],
                 waited: Mutex::new([0; 2]),

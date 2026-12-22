@@ -243,6 +243,10 @@ pub(crate) struct Host {
     /// behind all that was sent to it, for the next call there ([`ahead`]).
     /// Taken and put during a graphics turn only.
     ahead: Mutex<Vec<Option<ID3D12CommandList>>>,
+    /// Closed lists of one barrier that end an execution scope inside a call
+    /// on the graphics queue ([`Host::scope_barrier`]), each with the value of
+    /// that queue's fence past which its last call has run.
+    scope_barriers: Mutex<Vec<(ID3D12CommandList, u64)>>,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
@@ -929,6 +933,14 @@ struct PreSend {
 
 /// Lists of [`PreSend`] since the last report: sent as the first of their
 /// submission's, and in a call of their own.
+/// The allocators of the lists of [`Host::scope_barrier`], kept while they
+/// are (for the process).
+static SCOPE_BARRIER_ALLOCATORS: Mutex<Vec<ID3D12CommandAllocator>> = Mutex::new(Vec::new());
+
+/// Execution scopes ended by a barrier list in place of a call, since the
+/// start ([`Host::scope_barrier`]).
+static SCOPES_JOINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 static PRE_SENDS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 impl PreSend {
@@ -6372,6 +6384,7 @@ fn create() -> windows::core::Result<Host> {
             submitted: Mutex::new([0; 2]),
             graphics_turn: GraphicsTurn::default(),
             ahead: Mutex::default(),
+            scope_barriers: Mutex::default(),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -18498,7 +18511,8 @@ impl Host {
         let graphics = queue == crate::queues::GRAPHICS;
         let mut calls = 0;
         let mut before = Some(before);
-        scopes.execute(lists, base, |call| {
+        let barrier = || (graphics && ahead::holds()).then(|| self.scope_barrier()).flatten();
+        scopes.execute_joined(lists, base, barrier, |call| {
             calls += 1;
             self.in_turn_before(
                 queue,
@@ -19105,6 +19119,62 @@ impl Host {
             }
             before();
         }, || f(&self.queues[queue]))
+    }
+
+    /// A closed list of one barrier, all work and memory before against all
+    /// after, for a call on the graphics queue ([`scopes::Scopes::execute_joined`]):
+    /// one whose last call the card has run, else a new one. Its value is
+    /// that of the queue's next signal, which every call is sent ahead of.
+    /// None where the list cannot be made: the scope then ends at a call.
+    fn scope_barrier(&self) -> Option<Option<ID3D12CommandList>> {
+        let queue = crate::queues::GRAPHICS;
+        let next = self.signalled[queue].load(Ordering::Acquire) + 1;
+        // SAFETY: a plain query.
+        let done = unsafe { self.fences[queue].GetCompletedValue() };
+        let mut pool = self.scope_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        let list = match pool.iter_mut().find(|(_, at)| *at <= done) {
+            Some((list, at)) => {
+                *at = next;
+                list.clone()
+            }
+            None => {
+                // SAFETY: plain object creation; the allocator is kept by the list's
+                // recording alone, which ends at `close`.
+                let made: windows::core::Result<ID3D12CommandList> = unsafe {
+                    (|| {
+                        let allocator: ID3D12CommandAllocator =
+                            self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                        let list: ID3D12GraphicsCommandList =
+                            self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                        let closed = ahead::close(&list)?;
+                        SCOPE_BARRIER_ALLOCATORS.lock().unwrap_or_else(|e| e.into_inner()).push(allocator);
+                        Ok(closed)
+                    })()
+                };
+                match made {
+                    Ok(list) => {
+                        pool.push((list.clone(), next));
+                        list
+                    }
+                    Err(e) => {
+                        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !SAID.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(error = %e, "execution scopes: no list for a barrier; scopes end at calls (said once)");
+                        }
+                        return None;
+                    }
+                }
+            }
+        };
+        let n = SCOPES_JOINED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                joined = n,
+                lists = pool.len(),
+                "execution scopes ended by a barrier inside a call in place of a call of their own, since the start"
+            );
+        }
+        Some(Some(list))
     }
 
     /// The lists held for the graphics queue go there now, in a call of

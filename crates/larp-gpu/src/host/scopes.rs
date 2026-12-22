@@ -9,7 +9,10 @@ pub(super) struct Scopes {
     /// barrier on those guides must start a new `ExecuteCommandLists` call
     /// after implicit state decay returns them to `COMMON`.
     rr_guides: bool,
-    cuts: Vec<usize>,
+    /// Where a new scope starts: the place in the submission's lists, and
+    /// whether a barrier between the two may end the old one in place of a
+    /// call of its own ([`Scopes::execute_joined`]).
+    cuts: Vec<(usize, bool)>,
 }
 
 impl Scopes {
@@ -41,12 +44,12 @@ impl Scopes {
             .into_iter()
             .map(|(copy, [before, after])| (copy, before, after));
         if rr_inline && self.rr_guides {
-            self.cuts.push(first);
+            self.cuts.push((first, false));
             self.named.clear();
             self.rr_guides = false;
             let _ = crate::barriers::scope_cut(&mut self.named, uses);
         } else if crate::barriers::scope_cut(&mut self.named, uses) {
-            self.cuts.push(first);
+            self.cuts.push((first, true));
             self.rr_guides = false;
         }
         if rr_used {
@@ -61,7 +64,7 @@ impl Scopes {
         sources: &[(usize, bool, bool)],
     ) {
         if crate::barriers::scope_cut(&mut self.named, sources.iter().copied()) {
-            self.cuts.push(lists.len());
+            self.cuts.push((lists.len(), true));
             self.rr_guides = false;
         }
         lists.push(list);
@@ -81,7 +84,7 @@ impl Scopes {
         sources: &[(usize, bool, bool)],
     ) {
         if self.rr_guides {
-            self.cuts.push(lists.len());
+            self.cuts.push((lists.len(), false));
             self.named.clear();
             self.rr_guides = false;
             let _ = crate::barriers::scope_cut(&mut self.named, sources.iter().copied());
@@ -91,17 +94,46 @@ impl Scopes {
         self.copyback(lists, list, sources);
     }
 
-    pub(super) fn execute<T>(&self, lists: &[T], base: usize, mut call: impl FnMut(&[T])) {
+    #[cfg(test)]
+    pub(super) fn execute<T: Clone>(&self, lists: &[T], base: usize, call: impl FnMut(&[T])) {
+        self.execute_joined(lists, base, || None, call);
+    }
+
+    /// Sends `lists` (from place `base` of the submission's) in calls, one
+    /// for each scope. Where the old scope ends at a cut a barrier can end
+    /// (`scope_cut`'s: an access with no sync before or after it, D3D12's
+    /// rule for one `ExecuteCommandLists` call) and `barrier` gives a closed
+    /// list of one barrier of all work and memory before against all after,
+    /// that list goes between the two in the same call: what vkd3d-proton
+    /// puts between two calls is that barrier alone (`super::ahead`). A cut
+    /// for ray reconstruction's guides, which wants the legacy state decay
+    /// at the end of a call, is always a call of its own.
+    pub(super) fn execute_joined<T: Clone>(
+        &self,
+        lists: &[T],
+        base: usize,
+        mut barrier: impl FnMut() -> Option<T>,
+        mut call: impl FnMut(&[T]),
+    ) {
+        let mut joined: Vec<T> = Vec::new();
         let mut from = 0;
-        for &cut in &self.cuts {
+        for &(cut, joinable) in &self.cuts {
             let at = cut.saturating_sub(base).min(lists.len());
             if at > from {
-                call(&lists[from..at]);
+                joined.extend_from_slice(&lists[from..at]);
                 from = at;
+                match (joinable && at < lists.len()).then(&mut barrier).flatten() {
+                    Some(b) => joined.push(b),
+                    None => {
+                        call(&joined);
+                        joined.clear();
+                    }
+                }
             }
         }
-        if from < lists.len() {
-            call(&lists[from..]);
+        joined.extend_from_slice(&lists[from..]);
+        if !joined.is_empty() {
+            call(&joined);
         }
     }
 }
@@ -168,6 +200,48 @@ mod tests {
                 41,
             )
         );
+    }
+
+    /// The calls `execute_joined` makes of `lists`, a barrier given or not.
+    fn joined(scopes: &Scopes, lists: &[&'static str], base: usize, barrier: bool) -> Vec<Vec<&'static str>> {
+        let mut out = Vec::new();
+        scopes.execute_joined(lists, base, || barrier.then_some("|"), |call| out.push(call.to_vec()));
+        out
+    }
+
+    #[test]
+    fn a_barrier_ends_a_scope_in_place_of_a_call() {
+        let mut scopes = Scopes::default();
+        scopes.title(0, [(7, [false; 2])]);
+        scopes.title(1, [(8, [false; 2])]);
+        scopes.title(2, [(7, [true, false])]);
+        scopes.title(3, [(7, [true, false])]);
+        let lists = ["a", "b", "c", "d"];
+        assert_eq!(joined(&scopes, &lists, 0, true), vec![vec!["a", "b", "|", "c", "|", "d"]]);
+        // without a barrier list to give, a call each, as before
+        assert_eq!(joined(&scopes, &lists, 0, false), vec![vec!["a", "b"], vec!["c"], vec!["d"]]);
+        // from place 2 on: the cut at 2 is at the start, nothing goes ahead of it
+        assert_eq!(joined(&scopes, &lists[2..], 2, true), vec![vec!["c", "|", "d"]]);
+    }
+
+    #[test]
+    fn no_barrier_goes_behind_the_last_list() {
+        let mut scopes = Scopes::default();
+        scopes.title(0, [(7, [false; 2])]);
+        let mut lists = vec!["a"];
+        scopes.copyback(&mut lists, "back", &[(7, true, false)]);
+        assert_eq!(joined(&scopes, &lists, 0, true), vec![vec!["a", "|", "back"]]);
+        // a cut at the very end of the lists sent leaves nothing behind it
+        assert_eq!(joined(&scopes, &lists[..1], 0, true), vec![vec!["a"]]);
+    }
+
+    #[test]
+    fn a_cut_for_the_guides_decay_stays_a_call() {
+        let mut scopes = Scopes::default();
+        scopes.title_with_rr(0, [(7, [false; 2])], false, true);
+        let mut lists = vec!["a"];
+        scopes.rr_prelude(&mut lists, "convert", &[(9, false, false)]);
+        assert_eq!(joined(&scopes, &lists, 0, true), vec![vec!["a"], vec!["convert"]]);
     }
 
     #[test]
