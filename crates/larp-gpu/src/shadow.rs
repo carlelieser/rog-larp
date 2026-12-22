@@ -3372,6 +3372,16 @@ impl Shadow {
         self.owned && self.uploaded.is_none() && !self.fed
     }
 
+    /// A copy of title memory `[start, start + len)` whose card buffer is
+    /// the layer's ([`Shadow::only_held`]), on a mock buffer (no device).
+    #[cfg(test)]
+    pub(crate) fn test_owned(start: u64, len: u64) -> Arc<Shadow> {
+        let buffer = crate::host::pix_test_support::mock_resource_at(0x50_0000_0000 + start);
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), start, len);
+        shadow.owned = true;
+        Arc::new(shadow)
+    }
+
     /// A copy of title memory `[start, start + len)` whose bytes the CPU
     /// writes in place at `direct`, as [`Shadow::fed_copy`]'s on a card that
     /// shares the PC's memory, on a mock buffer (no device).

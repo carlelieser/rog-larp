@@ -2218,7 +2218,13 @@ struct Picks<T = crate::shadow::Shadow> {
     /// `spans`. Adding/removing a copy or moving an outer endpoint clears
     /// the cache immediately. A pass already using the old slice owns its own reference.
     published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+    /// Of a published snapshot (held, so its address names it): per span,
+    /// whether a pass's ask of its copy only holds it ([`Picks::only_holds`]).
+    holds_only: Option<(std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>, std::sync::Arc<[bool]>)>,
 }
+
+/// The spans a heap pass asks of, as [`Picks`] publishes them.
+pub(crate) type HeldSet = std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>;
 
 impl<T> Default for Picks<T> {
     fn default() -> Self {
@@ -2235,6 +2241,7 @@ impl<T> Default for Picks<T> {
             spans: Default::default(),
             views: 0,
             published: None,
+            holds_only: None,
         }
     }
 }
@@ -3264,6 +3271,23 @@ fn forget_heap_at(host_ptr: usize) {
 }
 
 impl Picks {
+    /// Per span of the published snapshot `spans`: whether a pass's ask of
+    /// its copy does nothing but hold it in the list (a copy whose card
+    /// buffer is the layer's, of no buffer object and not the fed heap:
+    /// `Shadow::owned_use`). What decides it is fixed at a copy's making,
+    /// so it is found once per snapshot, not at every pass.
+    fn only_holds(&mut self, spans: &HeldSet) -> std::sync::Arc<[bool]> {
+        if let Some((of, flags)) = &self.holds_only
+            && std::sync::Arc::ptr_eq(of, spans)
+        {
+            return flags.clone();
+        }
+        let flags: std::sync::Arc<[bool]> =
+            spans.iter().map(|(shadow, ..)| shadow.only_held() && !shadow.uploaded() && !shadow.fed()).collect();
+        self.holds_only = Some((spans.clone(), flags.clone()));
+        flags
+    }
+
     fn resolve(
         &mut self,
         _host: &crate::descriptor::host::HostHeap,
@@ -6029,6 +6053,7 @@ impl State {
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
+        let holds_only = picks.only_holds(&spans);
         // Refresh can defer work on the list. Let heap destruction acquire
         // HEAP_PICKS independently of that work.
         drop(kept);
@@ -6040,7 +6065,17 @@ impl State {
         // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
-        for (shadow, from, to) in spans.iter() {
+        // The copies an ask would only hold are held in one go, the set
+        // holding them alive (`HostList::hold_set`): nothing of theirs is
+        // read here. (Their whole-refresh stamps gate nothing else: an ask of
+        // theirs copies nothing.) In a replay, and with the diagnostics'
+        // notes of each use, they are asked one by one as the rest.
+        let held = !cfg!(feature = "diagnostics")
+            && list.hold_set(&spans, holds_only.iter().enumerate().filter(|&(_, &only)| only).map(|(i, _)| i));
+        for ((shadow, from, to), &only) in spans.iter().zip(holds_only.iter()) {
+            if held && only {
+                continue;
+            }
             if shadow.unwatched() && !shadow.whole_due(frame) {
                 continue;
             }
@@ -11693,6 +11728,27 @@ mod picks_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{HeapPass, Mutex, Picked, Picks};
+
+    /// Which spans' copies a heap pass only holds: found once per
+    /// snapshot, again for another.
+    #[test]
+    fn a_pass_only_holds_the_layers_own_copies_of_no_object_and_not_the_fed_heap() {
+        use crate::shadow::Shadow;
+        let mut card = vec![0u8; 64];
+        let set: crate::draw::HeldSet = vec![
+            (Shadow::test_owned(0x1000, 64), 0x1000, 0x1040),
+            (crate::shadow::cpu_path_tests::copy(0x60_0000_0000, 0x2000, 64), 0x2000, 0x2040),
+            (Shadow::test_in_place(0x3000, 64, card.as_mut_ptr()), 0x3000, 0x3040),
+        ]
+        .into();
+        let mut picks = Picks::default();
+        let flags = picks.only_holds(&set);
+        assert_eq!(&flags[..], [true, false, false]);
+        assert!(std::sync::Arc::ptr_eq(&flags, &picks.only_holds(&set)), "found once for the snapshot");
+        let other: crate::draw::HeldSet = vec![(Shadow::test_owned(0x4000, 64), 0x4000, 0x4040)].into();
+        assert_eq!(&picks.only_holds(&other)[..], [true]);
+        assert_eq!(&picks.only_holds(&set)[..], [true, false, false]);
+    }
 
     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
         let mut out: Vec<(u32, u64, u64)> =

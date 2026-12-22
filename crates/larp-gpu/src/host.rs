@@ -11631,7 +11631,10 @@ struct Deferred {
     bound_pipelines: FastSet<usize>,
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
-    copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// None: held alive by one of `held_sets` ([`HostList::hold_set`]).
+    copies_held: FastMap<usize, Option<std::sync::Arc<crate::shadow::Shadow>>>,
+    /// The sets of copies held whole ([`HostList::hold_set`]).
+    held_sets: Vec<crate::draw::HeldSet>,
     /// GPU-owned copies acquired while appending this execution's heap reads.
     /// A late submission moves the list, including these holds, into Flight.
     refresh_holds: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
@@ -11718,6 +11721,7 @@ impl Deferred {
             kept_ids,
             bound_pipelines,
             copies_held,
+            held_sets,
             refresh_holds,
             held,
             buffer_reads,
@@ -11749,6 +11753,7 @@ impl Deferred {
         kept_ids.reuse();
         bound_pipelines.reuse();
         copies_held.reuse();
+        held_sets.reuse();
         refresh_holds.reuse();
         held.reuse();
         buffer_reads.reuse();
@@ -21719,13 +21724,22 @@ impl HostList {
             if replay && deferred.copies_held.contains_key(&copy) {
                 return false;
             }
-            let holds = if replay { &mut deferred.refresh_holds } else { &mut deferred.copies_held };
-            let first = match holds.entry(copy) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(shadow.clone());
-                    true
+            let first = if replay {
+                match deferred.refresh_holds.entry(copy) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(shadow.clone());
+                        true
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => false,
                 }
-                std::collections::hash_map::Entry::Occupied(_) => false,
+            } else {
+                match deferred.copies_held.entry(copy) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(Some(shadow.clone()));
+                        true
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => false,
+                }
             };
             if !replay {
                 lately.store(copy, Ordering::Relaxed);
@@ -21738,6 +21752,33 @@ impl HostList {
             drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
         }
         first
+    }
+
+    /// [`HostList::hold_copy`] of the copies of `set` at `which`, with no
+    /// look at them: each not held yet is held through the set, which the
+    /// list keeps alive until it is cleared, as it does a copy it holds.
+    /// The list then holds each as one hold of it would have (the same
+    /// keys, so its submission's plan counts them as read). False, and
+    /// nothing held, while the list's commands are replayed (holds then go
+    /// with the execution, [`HostList::hold_copy`]): the caller holds them
+    /// one by one.
+    pub(crate) fn hold_set(&self, set: &crate::draw::HeldSet, which: impl Iterator<Item = usize>) -> bool {
+        let mut deferred = self.deferred();
+        if deferred.rebound_from.is_some() {
+            return false;
+        }
+        let mut any = false;
+        for i in which {
+            let copy = std::sync::Arc::as_ptr(&set[i].0) as usize;
+            if let std::collections::hash_map::Entry::Vacant(v) = deferred.copies_held.entry(copy) {
+                v.insert(None);
+                any = true;
+            }
+        }
+        if any {
+            deferred.held_sets.push(set.clone());
+        }
+        true
     }
 
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
@@ -33076,6 +33117,55 @@ mod held_lately_tests {
             assert!(list.hold_copy(c), "first hold after the clear");
             assert!(!list.hold_copy(c));
         }
+    }
+
+    /// A set held whole holds the copies named and no other, each as one
+    /// hold of it would (a later hold is no first), alive through the set
+    /// until the list is cleared; nothing while the list is replayed.
+    #[test]
+    fn a_set_held_whole_holds_the_copies_named_as_their_holds_would() {
+        let copies = copies(10);
+        let set: crate::draw::HeldSet = copies.iter().map(|c| (c.clone(), 0, 16)).collect::<Vec<_>>().into();
+        let (list, _log) = mock_host_list();
+        // One of them held before.
+        assert!(list.hold_copy(&copies[0]));
+        let strong = Arc::strong_count(&copies[3]);
+        assert!(list.hold_set(&set, [0usize, 2, 3, 5].into_iter()));
+        assert_eq!(Arc::strong_count(&copies[3]), strong, "no hold of its own: the set holds it");
+        {
+            let deferred = list.deferred();
+            assert_eq!(deferred.copies_held.len(), 4);
+            assert!(deferred.copies_held[&(Arc::as_ptr(&copies[0]) as usize)].is_some(), "held before, as it was");
+            assert!(deferred.copies_held[&(Arc::as_ptr(&copies[2]) as usize)].is_none());
+            assert_eq!(deferred.held_sets.len(), 1);
+        }
+        for i in [0, 2, 3, 5] {
+            assert!(!list.hold_copy(&copies[i]), "{i}: held already");
+        }
+        for i in [1, 4, 6] {
+            assert!(list.hold_copy(&copies[i]), "{i}: not named by the set");
+        }
+        // The set is what keeps them: dropped by the caller, still alive.
+        let weak = Arc::downgrade(&copies[5]);
+        drop(set);
+        drop(copies);
+        assert!(weak.upgrade().is_some());
+        // Nothing new to hold: the set is not kept again.
+        let more: crate::draw::HeldSet = vec![(weak.upgrade().unwrap(), 0, 16)].into();
+        assert!(list.hold_set(&more, [0usize].into_iter()));
+        assert_eq!(list.deferred().held_sets.len(), 1);
+        drop(more);
+        // Cleared: nothing held, and nothing kept alive.
+        let mut evicted = Default::default();
+        list.clear(&mut evicted);
+        drop(evicted);
+        assert!(list.deferred().copies_held.is_empty() && list.deferred().held_sets.is_empty());
+        assert!(weak.upgrade().is_none(), "the list kept it no longer");
+        // Replayed: not held here.
+        let set: crate::draw::HeldSet = self::copies(2).into_iter().map(|c| (c, 0, 16)).collect::<Vec<_>>().into();
+        list.deferred().rebound_from = Some(Default::default());
+        assert!(!list.hold_set(&set, [0usize, 1].into_iter()));
+        assert!(list.deferred().copies_held.is_empty());
     }
 
     /// A place names a copy only while the list holds it: the copy cannot
