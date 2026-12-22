@@ -164,7 +164,7 @@ impl Tally {
 /// The optional checks after emission, one set per thread.
 struct Checks {
     validator: Option<Validator>,
-    host: Option<(Host, emit::HostShader)>,
+    host: Option<Host>,
 }
 
 pub fn run(
@@ -251,7 +251,7 @@ pub fn run(
                                 .then(|| Validator::load(dll.as_deref()).ok())
                                 .flatten(),
                             host: pipelines
-                                .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
+                                .then(|| Host::new().ok())
                                 .flatten(),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -610,11 +610,14 @@ fn check(
             &shader.dxil,
         );
     }
-    if let Some((h, stub_ps)) = &checks.host {
+    if let Some(h) = &checks.host {
+        // Each stage with a stub on the other side that reads all it
+        // passes on, or feeds all it reads with values not known before the
+        // draw: the host compiles the stage as in the title's draws.
         let made = match shader.stage {
-            HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
+            HwStage::Vs => host::stub_ps_for(&shader).and_then(|ps| h.pipeline(&shader, &ps).map(drop)),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-            HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
+            HwStage::Ms => host::stub_ps_for(&shader).and_then(|ps| h.mesh_pipeline(&shader, &ps).map(drop)),
             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
         };
         match made {
