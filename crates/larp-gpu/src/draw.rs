@@ -511,6 +511,8 @@ pub(crate) struct State {
     cursor: crate::host::ScratchCursor,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
+    /// The slots records' table entries gave this list ([`Quicks`]).
+    quicks: Quicks,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -709,6 +711,70 @@ impl Memo {
         }
         let (_, _, kept) = self.slots[i].insert((address, len, found));
         Some(kept)
+    }
+}
+
+/// How many answers [`Quicks`] keeps (a power of two).
+const QUICK_SLOTS: usize = 256;
+
+/// The slots `stage::quick` gave records in one host list, while
+/// `stage::moved` stays the same and the list's live sets are the same: a
+/// table entry's answer is the one it gives while that count is the same
+/// (`stage::MOVED`: an entry's key cleared or replaced is counted after
+/// the store), so a record the list's tables name again finds its slot
+/// here, with no load of the entry. Only answers of a table entry are kept:
+/// a slot carried in the record answers by its set's owner, which a set's
+/// end clears without the count. Within a list, never across lists (nor
+/// across frames: a list is of one frame).
+#[derive(Default)]
+struct Quicks {
+    list: u64,
+    live: u64,
+    moved: u64,
+    slots: Vec<Option<(crate::descriptor::Record, crate::descriptor::stage::Quick)>>,
+    filled: usize,
+}
+
+impl Quicks {
+    fn forget(&mut self) {
+        if self.filled > 0 {
+            self.slots.iter_mut().for_each(|s| *s = None);
+            self.filled = 0;
+        }
+    }
+
+    fn at(r: &crate::descriptor::Record) -> usize {
+        let h = (u64::from(r.i) | u64::from(r.generation) << 32) ^ u64::from(r.carried[0]).rotate_left(17)
+            ^ u64::from(r.carried[4]).rotate_left(41);
+        (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize % QUICK_SLOTS
+    }
+
+    /// `stage::quick(r)`, in host list `list` whose live sets are `live`:
+    /// kept, or asked and kept.
+    fn quick(&mut self, list: u64, live: u64, r: &crate::descriptor::Record) -> Option<crate::descriptor::stage::Quick> {
+        // Read before the loads its answers stand for (`stage::moved`).
+        let moved = crate::descriptor::stage::moved();
+        if (list, live, moved) != (self.list, self.live, self.moved) {
+            self.forget();
+            (self.list, self.live, self.moved) = (list, live, moved);
+        }
+        if self.slots.is_empty() {
+            self.slots.resize(QUICK_SLOTS, None);
+        }
+        let at = Self::at(r);
+        if let Some((kept, q)) = self.slots[at]
+            && kept == *r
+        {
+            return Some(q);
+        }
+        let q = crate::descriptor::stage::quick(r)?;
+        if !q.carried {
+            if self.slots[at].is_none() {
+                self.filled += 1;
+            }
+            self.slots[at] = Some((*r, q));
+        }
+        Some(q)
     }
 }
 
@@ -4199,6 +4265,7 @@ impl State {
             scratch,
             cursor,
             memo,
+            quicks,
             input_vertex,
             input_index,
             input_copies,
@@ -4271,6 +4338,7 @@ impl State {
         scratch.clear();
         *cursor = Default::default();
         memo.clear();
+        quicks.forget();
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
@@ -8379,7 +8447,7 @@ impl State {
         };
         if let Some(slot) = slot
             && let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(q) = stage::quick(&r)
+            && let Some(q) = self.quicks.quick(list.id(), self.live.serial(), &r)
             && q.index == slot
             && let Some(n) = stage::numbered(slot)
         {
@@ -8547,7 +8615,7 @@ impl State {
         // nothing to make readable now: the stage does not read it).
         if staged_here
             && let SlotKind::Staged(ref r) = slot
-            && let Some(q) = stage::quick(r)
+            && let Some(q) = self.quicks.quick(list.id(), self.live.serial(), r)
             && let Some(n) = stage::numbered(q.index)
             && self.seen.named.test(n)
         {
@@ -11755,6 +11823,44 @@ mod picks_tests {
         drop((spans, a, b));
         assert!(weak.upgrade().is_none(), "kept alive by a list that does not hold it");
         drop((second, list));
+    }
+
+    /// The slots a list's records were given are kept for the list while
+    /// no change of slots is counted: a change counted, another list, or
+    /// other live sets ask the table again.
+    #[test]
+    fn a_list_keeps_the_slots_its_records_were_given_until_a_change_is_counted() {
+        use crate::descriptor::Record;
+        use crate::descriptor::stage::{moved, test_key};
+        let (i, generation) = (40_000u32, 3u32);
+        let r = Record { i, generation, carried: [0; 5] };
+        let key = |slot: u32| u64::from(generation) << 32 | u64::from(slot);
+        test_key(i, key(11), true);
+        let mut quicks = super::Quicks::default();
+        assert_eq!(quicks.quick(1, 1, &r).map(|q| q.index), Some(11));
+        // Changed with no count: still the kept answer (when no other
+        // change was counted meanwhile).
+        let before = moved();
+        test_key(i, key(12), false);
+        let kept = quicks.quick(1, 1, &r).map(|q| q.index);
+        if moved() == before {
+            assert_eq!(kept, Some(11), "kept while nothing is counted");
+        }
+        // Another list, or other live sets: asked again.
+        assert_eq!(quicks.quick(2, 1, &r).map(|q| q.index), Some(12));
+        test_key(i, key(13), false);
+        assert_eq!(quicks.quick(2, 2, &r).map(|q| q.index), Some(13));
+        // A change counted: asked again.
+        test_key(i, key(14), true);
+        assert_eq!(quicks.quick(2, 2, &r).map(|q| q.index), Some(14));
+        // An entry that answers no more: none, and none kept.
+        test_key(i, 0, true);
+        assert!(quicks.quick(2, 2, &r).is_none());
+        // Another record of the same entry: not the kept answer.
+        test_key(i, key(15), true);
+        let other = Record { i, generation: generation + 1, carried: [0; 5] };
+        assert!(quicks.quick(2, 2, &other).is_none());
+        assert_eq!(quicks.quick(2, 2, &r).map(|q| q.index), Some(15));
     }
 
     /// The memo hands out the copy it keeps without a hold of the

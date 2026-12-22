@@ -922,6 +922,16 @@ fn entry(i: u32) -> Option<&'static Entry> {
     TABLE.entry(i)
 }
 
+/// Tests: table entry `i`'s key set to `key`, counted as a change of the
+/// slots it gives ([`MOVED`]) when `counted`, as the layer's stores are.
+#[cfg(test)]
+pub(crate) fn test_key(i: u32, key: u64, counted: bool) {
+    entry(i).expect("an entry of the table").key.store(key, Release);
+    if counted {
+        moved_now();
+    }
+}
+
 /// The table's entry `i`, if its page is made.
 fn entry_made(i: u32) -> Option<&'static Entry> {
     TABLE.made(i)
