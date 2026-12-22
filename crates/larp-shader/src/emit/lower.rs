@@ -6288,6 +6288,24 @@ pub fn zero_sign_dropped() -> bool {
     super::on_wine()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`least_size_zero_tests`], whatever the host.
+    pub(super) static TEST_LEAST_SIZE_ZERO_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a legacy product's `a == 0 || b == 0` is better written `min(|a|, |b|) == 0`
+/// (`bitcode::Module::zero_tests_as_least_size`): under Wine, where Mesa makes one
+/// `v_mul_dx9_zero_f32` of the select of that form, but of the two compares only where
+/// no other product reads either.
+pub fn least_size_zero_tests() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEAST_SIZE_ZERO_TESTS.get() {
+        return on;
+    }
+    super::on_wine()
+}
+
 /// What an instruction under a guard made ([`Lower::plains`]).
 #[derive(Clone, Copy)]
 struct Plain {

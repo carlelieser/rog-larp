@@ -6524,6 +6524,58 @@ pub(super) mod gpu {
         }
     }
 
+    /// [`crate::emit::bitcode::Module::zero_tests_as_least_size`] gives the bits the compares
+    /// as written give, on the host: two raw factors (the select stays on every host), every
+    /// pair of zeros, NaNs, infinities, denormals and ordinary values, with and without it.
+    #[test]
+    fn legacy_mul_least_size_zero_test_gives_the_same_bits() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::emit::lower::TEST_LEAST_SIZE_ZERO_TESTS.set(None);
+            }
+        }
+        let _reset = Reset;
+        let body = [host_float_tests::vop2(0x07, 0, 2, 256 + 1)]; // v_mul_legacy_f32 v0, v1, v2
+        let values = [
+            0.0f32.to_bits(),
+            (-0.0f32).to_bits(),
+            1,
+            0x8000_0001,
+            0x007f_ffff,
+            f32::MIN_POSITIVE.to_bits(),
+            (-3.0f32).to_bits(),
+            2.5f32.to_bits(),
+            f32::MAX.to_bits(),
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+            f32::NAN.to_bits(),
+            0xffc0_0001,
+            1e-30f32.to_bits(),
+            (-1e-30f32).to_bits(),
+        ];
+        let cases: Vec<[u32; 4]> =
+            values.iter().flat_map(|&a| values.iter().map(move |&b| [a, b, 0, 0])).collect();
+        let run = |on: bool| {
+            crate::emit::lower::TEST_LEAST_SIZE_ZERO_TESTS.set(Some(on));
+            host_float_tests::eval_shader(0, &body, &cases)
+        };
+        let (off, on) = (run(false), run(true));
+        assert!(!off.is_empty(), "no host ran the shader");
+        for ((backend, a), (_, b)) in off.iter().zip(&on) {
+            for ((case, x), y) in cases.iter().zip(a).zip(b) {
+                assert_eq!(x, y, "{backend} {case:x?}: as written {x:#010x}, least size {y:#010x}");
+            }
+            // (and the legacy rule itself: a zero factor gives +0)
+            for (case, x) in cases.iter().zip(a) {
+                let zero = |v: u32| v & 0x7fff_ffff == 0;
+                if zero(case[0]) || zero(case[1]) {
+                    assert_eq!(*x, 0, "{backend} {case:x?}: {x:#010x}");
+                }
+            }
+        }
+    }
+
     /// On a host that may drop a zero's sign, `v_mul_legacy_f32` masks its product's bits
     /// where the host could prove both factors finite (two conversions from integers), and
     /// keeps its select where a factor is a register's raw bits, as on every other host.
