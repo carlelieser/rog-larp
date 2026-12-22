@@ -1285,19 +1285,27 @@ fn taking(list: &List, host: &crate::host::HostList) {
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let _place = crate::submitzones::enter(crate::submitzones::Place::Detach);
     take_in_order(lists, |this, taken| {
+        let spare = crate::submitzones::enter(crate::submitzones::Place::DetachSpare);
         let Some(fresh) = spare_list() else {
             return;
         };
+        drop(spare);
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(host) = list.host.replace(fresh) else {
             return;
         };
-        taking(list, list.earlier.first().map_or(&host, |part| &part.host));
+        {
+            let _mark = crate::submitzones::enter(crate::submitzones::Place::DetachMark);
+            taking(list, list.earlier.first().map_or(&host, |part| &part.host));
+        }
         let earlier = std::mem::take(&mut list.earlier);
         list.cut_units = 0;
-        let (uploads, state) = list.take_recording(&host);
+        let (uploads, state) = {
+            let _state = crate::submitzones::enter(crate::submitzones::Place::DetachState);
+            list.take_recording(&host)
+        };
         taken.extend(earlier.into_iter().map(|part| Detached {
             host: part.host,
             _uploads: Vec::new(),

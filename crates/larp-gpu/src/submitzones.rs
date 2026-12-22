@@ -106,11 +106,21 @@ pub(crate) enum Place {
     ResetClear,
     /// The host list opened on an allocator.
     ResetOpen,
+    /// The host list's Reset where the host driver allocates a command buffer (none recycled on the allocator).
+    OpenAllocating,
+    /// The host list's Reset onto a recycled command buffer.
+    OpenRecycled,
     // The title's ExecuteCommandLists outside the submissions.
     /// `sendprep`: the signals, the lists' weight and summaries, the plan.
     Weigh,
     /// `list::detach`: the title lists' host sides taken.
     Detach,
+    /// `list::detach`: the closed host list put in the title list's place.
+    DetachSpare,
+    /// `list::detach`: the host list marked as run again or not.
+    DetachMark,
+    /// `list::detach`: the recording's uploads and state taken, a spare state put back.
+    DetachState,
     /// `queue::submit_cut`: the lists that may run at once, and the upscaler's note.
     CutScan,
 }
@@ -169,13 +179,18 @@ const NAMES: [&str; PLACES] = [
     "list reset: the rest",
     "list reset: what it kept cleared",
     "list reset: the host list opened",
+    "list reset: onto a newly allocated command buffer",
+    "list reset: onto a recycled command buffer",
     "sendprep: weighing and planning",
     "the title lists detached",
+    "detach: a spare host list",
+    "detach: the repeat mark",
+    "detach: the recording taken",
     "the title's submission cut",
 ];
 
 /// The places and stages there are.
-const PLACES: usize = 43;
+const PLACES: usize = 48;
 
 /// Per place or stage ([`NAMES`]): microseconds of its own, and times entered.
 static OWN: [[std::sync::atomic::AtomicU64; 2]; PLACES] =
@@ -351,8 +366,13 @@ fn of(place: Place) -> Zone {
         Place::ListReset => at!("list reset: the rest"),
         Place::ResetClear => at!("list reset: what it kept cleared"),
         Place::ResetOpen => at!("list reset: the host list opened"),
+        Place::OpenAllocating => at!("list reset: onto a newly allocated command buffer"),
+        Place::OpenRecycled => at!("list reset: onto a recycled command buffer"),
         Place::Weigh => at!("sendprep: weighing and planning"),
         Place::Detach => at!("the title lists detached"),
+        Place::DetachSpare => at!("detach: a spare host list"),
+        Place::DetachMark => at!("detach: the repeat mark"),
+        Place::DetachState => at!("detach: the recording taken"),
         Place::CutScan => at!("the title's submission cut"),
     })
 }

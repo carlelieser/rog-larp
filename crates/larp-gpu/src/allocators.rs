@@ -131,11 +131,13 @@ fn home_keeps(kept: usize, keep_all: bool) -> bool {
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
     by_kind: Mutex<[Vec<T>; 2]>,
+    /// Let go and waiting for their reset ([`free_later`]).
+    pending: Mutex<Vec<T>>,
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
+        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]), pending: Mutex::new(Vec::new()) }
     }
 
     /// Keeps `item` for a later [`Home::pop`] if [`home_keeps`] lets it, else
@@ -199,6 +201,40 @@ struct Pooled {
     state: Mutex<State>,
     /// Its resets since it was made ([`REFRESH_AFTER`]).
     resets: AtomicU64,
+    /// Lists opened on it since its last reset, and the command buffers the
+    /// host driver has recycled for it ([`Buffers`]).
+    buffers: Buffers,
+}
+
+/// What vkd3d-proton keeps of an allocator's command buffers: each list
+/// opened on it takes a recycled one if there is one, and allocates one
+/// otherwise (`vkAllocateCommandBuffers`); a reset recycles every one taken
+/// since, with those not taken (at most 256 kept). So after a reset it has
+/// `max(recycled, opened)` of them, and the `n`-th list opened after one
+/// allocates if `n` is over the recycled count. (Lists with timestamps take
+/// a second buffer at their close, which this does not count: it is for the
+/// runs without them, `crate::cardzones::cpu_only`.)
+#[derive(Default)]
+struct Buffers {
+    opened: std::sync::atomic::AtomicU32,
+    recycled: std::sync::atomic::AtomicU32,
+}
+
+/// vkd3d-proton's most recycled command buffers an allocator keeps.
+const RECYCLED_MOST: u32 = 256;
+
+impl Buffers {
+    /// A list is opened on it: whether it allocates a command buffer.
+    fn opening(&self) -> bool {
+        self.opened.fetch_add(1, Relaxed) + 1 > self.recycled.load(Relaxed)
+    }
+
+    /// The allocator was reset.
+    fn reset(&self) {
+        let opened = self.opened.swap(0, Relaxed);
+        let recycled = self.recycled.load(Relaxed).max(opened).min(RECYCLED_MOST);
+        self.recycled.store(recycled, Relaxed);
+    }
 }
 
 // SAFETY: D3D12 allocators may be used from any thread; every use of this
@@ -267,12 +303,51 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// the reset resets every command buffer recorded from it in the host
 /// driver, and this thread is often the title's, in a list's reset (a frame
 /// turn lets go of all a thread's allocators at once). Until it is done the
-/// allocator is in no thread's [`Taken`] and in no [`Home`] pool, so no list
-/// can be opened on it: one opened meanwhile takes another kept allocator,
-/// or a new one. Called with no lease out and no thread holding it, which
-/// [`free`] checks again before the reset.
+/// allocator is in no thread's [`Taken`] and in no [`Home`] pool, only in its
+/// home's pending ones, so no list can be opened on it: a list opened
+/// meanwhile takes another kept allocator, or, with none kept, has the
+/// pending ones reset on its own thread first ([`kept`]). Called with no
+/// lease out and no thread holding it, which [`free`] checks again before
+/// the reset.
 fn free_later(pooled: Arc<Pooled>) {
-    crate::releaser::run_soon(move || free(pooled));
+    let Some(home) = pooled.home.upgrade() else {
+        // Its thread has ended: not kept, so not reset ([`free`]).
+        return;
+    };
+    lock_pending(&home).push(pooled);
+    let home = Arc::downgrade(&home);
+    crate::releaser::run_soon(move || {
+        if let Some(home) = home.upgrade() {
+            free_pending(&home);
+        }
+    });
+}
+
+fn lock_pending(home: &Home<Arc<Pooled>>) -> std::sync::MutexGuard<'_, Vec<Arc<Pooled>>> {
+    home.pending.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Resets and pools `home`'s allocators waiting for their reset, here.
+fn free_pending(home: &Home<Arc<Pooled>>) {
+    loop {
+        let Some(pooled) = lock_pending(home).pop() else { return };
+        free(pooled);
+    }
+}
+
+/// A reset allocator of `kind` from `home`'s pool: with none there, the ones
+/// waiting for their reset are reset here first (as they were before resets
+/// went to the jobs thread), so a list is not opened on a new allocator
+/// (milliseconds to make, on a card sharing the PC's memory) while one of
+/// the thread's own is a reset away.
+fn kept(kind: usize, home: &Home<Arc<Pooled>>) -> Option<Arc<Pooled>> {
+    home.pop(kind, &FREE_COUNT).or_else(|| {
+        if lock_pending(home).is_empty() {
+            return None;
+        }
+        free_pending(home);
+        home.pop(kind, &FREE_COUNT)
+    })
 }
 
 /// Allocators [`free`] was given while a lease or a thread still held them
@@ -303,6 +378,7 @@ fn free(pooled: Arc<Pooled>) {
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
+    pooled.buffers.reset();
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
     let resets = pooled.resets.fetch_add(1, Relaxed) + 1;
@@ -318,6 +394,7 @@ fn free(pooled: Arc<Pooled>) {
             // Unused so far, as of now (not let go idle at once).
             state: Mutex::new(State { frame: crate::queue::presented(), ..State::default() }),
             resets: AtomicU64::new(0),
+            buffers: Buffers::default(),
         });
         COUNTS[ALIVE].fetch_add(1, Relaxed);
         REFRESHED.fetch_add(1, Relaxed);
@@ -491,6 +568,27 @@ mod tests {
 
     use super::{COPY, DIRECT, HOME_MOST, Home, drain_preserving_capacity, home_keeps};
 
+    /// As vkd3d-proton recycles them: a new allocator allocates for every
+    /// list; after a reset only lists past the most it has had open in a
+    /// cycle allocate; it keeps at most 256.
+    #[test]
+    fn lists_allocate_command_buffers_only_past_those_recycled() {
+        let b = super::Buffers::default();
+        let open = |n: u32| (0..n).filter(|_| b.opening()).count();
+        assert_eq!(open(3), 3, "a new allocator has none");
+        b.reset();
+        assert_eq!(open(2), 0);
+        b.reset();
+        assert_eq!(open(3), 0, "the unused one was kept");
+        assert_eq!(open(2), 2);
+        b.reset();
+        assert_eq!(open(5), 0);
+        assert_eq!(open(300), 300);
+        b.reset();
+        assert_eq!(open(256), 0);
+        assert_eq!(open(1), 1, "at most 256 kept");
+    }
+
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
         let mut allocators = Vec::with_capacity(8);
@@ -554,6 +652,7 @@ mod tests {
                 home: Arc::downgrade(home),
                 state: std::sync::Mutex::new(super::State { taken: true, ..super::State::default() }),
                 resets: std::sync::atomic::AtomicU64::new(0),
+                buffers: super::Buffers::default(),
             })
         }
 
@@ -586,16 +685,17 @@ mod tests {
     }
 
     /// An allocator let go while its reset is still to run is in no pool: a
-    /// list opened meanwhile takes another (here a new one, the pool being
-    /// empty) and records on it; once the reset has run the allocator is back
-    /// in its pool, reset once, and takes lists again.
+    /// list opened meanwhile takes another ready one if its thread's pool has
+    /// one, and otherwise has the pending reset run on its own thread first
+    /// (it does not wait for the jobs thread, nor make a new allocator); the
+    /// allocator is reset once, and takes lists again.
     #[test]
     #[ignore = "requires a D3D12 device"]
-    fn a_list_opened_while_a_reset_is_pending_takes_another_allocator() {
+    fn a_list_opened_while_a_reset_is_pending_takes_a_ready_allocator_or_resets_it_first() {
         let d = Device::new();
         let home = Arc::new(Home::new());
-        let free_count = AtomicUsize::new(0);
         let held = super::HELD_AT_FREE.load(Relaxed);
+        assert!(super::kept(DIRECT, &home).is_none(), "none kept, none pending: a new one is made");
         let first = d.pooled(&home);
         let list = d.list(&first);
         let lease = open(&first, &list);
@@ -611,28 +711,34 @@ mod tests {
         let mut taken = super::Taken { frame: 0, by_kind: [vec![first.clone()], Vec::new()], home: None };
         taken.let_go();
         drop(lease);
-        assert!(home.pop(DIRECT, &free_count).is_none(), "not in its pool until reset");
-        assert_eq!(first.resets.load(Relaxed), 0);
+        assert_eq!(first.resets.load(Relaxed), 0, "pending");
+        // A ready one in the pool is taken, the pending one left alone.
         let other = d.pooled(&home);
-        let lease = open(&other, &list);
+        lock_state(&other).taken = false;
+        assert!(home.keep(DIRECT, other.clone(), false, &AtomicUsize::new(0)).is_none());
+        let got = super::kept(DIRECT, &home).expect("the ready one");
+        assert!(Arc::ptr_eq(&got, &other));
+        assert_eq!(first.resets.load(Relaxed), 0, "still pending");
+        lock_state(&got).taken = true;
+        let lease = open(&got, &list);
         // SAFETY: the list is recording.
         unsafe { list.Close() }.expect("closed");
         lease.closed();
         drop(lease);
-        go.send(()).unwrap();
-        jobs_done();
-        let back = home.pop(DIRECT, &free_count).expect("back in its pool");
-        assert!(Arc::ptr_eq(&back, &first), "the one let go first");
+        // With none ready, the pending one is reset here and taken.
+        let back = super::kept(DIRECT, &home).expect("the pending one, reset");
+        assert!(Arc::ptr_eq(&back, &first));
         assert_eq!(first.resets.load(Relaxed), 1, "reset once");
-        assert!(!lock_state(&back).taken);
         lock_state(&back).taken = true;
         let lease = open(&back, &list);
         // SAFETY: the list is recording.
         unsafe { list.Close() }.expect("closed");
         lease.closed();
+        go.send(()).unwrap();
+        jobs_done();
+        assert_eq!(first.resets.load(Relaxed), 1, "the job found nothing left to reset");
         assert_eq!(super::HELD_AT_FREE.load(Relaxed), held);
         drop(lease);
-        drop(other);
     }
 
     fn lock_state(p: &super::Pooled) -> std::sync::MutexGuard<'_, super::State> {
@@ -650,7 +756,6 @@ mod tests {
         const ROUNDS: usize = 3000;
         let d = Device::new();
         let home = Arc::new(Home::new());
-        let free_count = AtomicUsize::new(0);
         let held = super::HELD_AT_FREE.load(Relaxed);
         let (tx, rx) = std::sync::mpsc::channel::<super::Lease>();
         // Leases come back on other threads, a little later.
@@ -688,7 +793,7 @@ mod tests {
             let p = if let Some(p) = taken.by_kind[DIRECT].iter().find(|p| !lock_state(p).recording).cloned() {
                 p
             } else {
-                let p = match home.pop(DIRECT, &free_count) {
+                let p = match super::kept(DIRECT, &home) {
                     Some(p) => {
                         assert!(p.resets.load(Relaxed) > 0, "pooled only after its reset");
                         lock_state(&p).taken = true;
@@ -751,6 +856,7 @@ mod tests {
                 home: Arc::downgrade(&home),
                 state: Mutex::new(State { frame, ..State::default() }),
                 resets: AtomicU64::new(0),
+                buffers: super::Buffers::default(),
             })
         };
         let first = pooled(0);
@@ -946,7 +1052,15 @@ fn open_with<T>(
     };
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
-    let made = with(&lease.pooled.allocator)?;
+    let made = {
+        // The host driver's part, apart by whether it allocates a command buffer.
+        let _place = crate::submitzones::enter(if lease.pooled.buffers.opening() {
+            crate::submitzones::Place::OpenAllocating
+        } else {
+            crate::submitzones::Place::OpenRecycled
+        });
+        with(&lease.pooled.allocator)?
+    };
     Ok((lease, made))
 }
 
@@ -968,7 +1082,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept in this thread's [`Home`] pool or made,
 /// taken by a thread (`taken`) or by one list alone.
 fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> windows::core::Result<Arc<Pooled>> {
-    let kept = home.and_then(|h| h.pop(kind, &FREE_COUNT));
+    let kept = home.and_then(|h| kept(kind, h));
     if let Some(h) = home
         && refresh()
     {
@@ -990,6 +1104,7 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
                 home: home.map(Arc::downgrade).unwrap_or_default(),
                 state: Mutex::default(),
                 resets: AtomicU64::new(0),
+                buffers: Buffers::default(),
             })
         }
     };
