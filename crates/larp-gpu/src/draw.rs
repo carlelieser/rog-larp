@@ -1070,6 +1070,13 @@ struct SlotTable {
     built: Box<Built>,
 }
 
+/// How many entries on a list's build brings in an entry's record, and
+/// its stage entry: the stage entry's look reads the record, which is in
+/// by then (brought in `RECORDS_AHEAD - STAGE_AHEAD` entries before).
+const RECORDS_AHEAD: usize = 4;
+const STAGE_AHEAD: usize = 2;
+const _: () = assert!(RECORDS_AHEAD > STAGE_AHEAD && STAGE_AHEAD > 0);
+
 /// The table plans per stage brought in at a bind's start ([`State::bind`]).
 const PLAN_TABLES_AHEAD: usize = 16;
 
@@ -8094,12 +8101,15 @@ impl State {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
             built.rebuild_entries(|built, i, e| {
-                // Ahead of this entry's work: the stage entry of the next
-                // one's record, and the record of the one after it.
+                // Ahead of this entry's work, far enough for a line from
+                // memory to land while the entries between are worked: the
+                // record of the entry RECORDS_AHEAD on (`read_slot` reads
+                // it), and the stage entry of the record STAGE_AHEAD on,
+                // read from that record (brought in that far back).
                 let next = |n: usize| {
                     built.entries.get(i + n).and_then(|&e| title(e & tablefill::INDEX).map(|_| handle(e & tablefill::INDEX)))
                 };
-                crate::descriptor::prefetch_ahead(next(2), next(1));
+                crate::descriptor::prefetch_ahead(next(RECORDS_AHEAD), next(STAGE_AHEAD));
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
