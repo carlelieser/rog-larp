@@ -2160,9 +2160,10 @@ pub(crate) fn prefetch_line(at: *const u8) {
 /// Brings in, ahead of their reads, the record at `handle` and the
 /// [`stage`] table entry of the record now at `ahead` (read here once:
 /// a record the title rewrites meanwhile only hints at another entry).
-/// For a loop over a table's entries: the next one's entry, the one after's
-/// record, while this one's work runs.
-pub(crate) fn prefetch_ahead(handle: Option<u64>, ahead: Option<u64>) {
+/// And the kept view the stage entry of the record at `nearest` names
+/// ([`stage::prefetch_kept`]): the three links of a look-up brought in at
+/// three distances, each after the one before it.
+pub(crate) fn prefetch_chain(handle: Option<u64>, ahead: Option<u64>, nearest: Option<u64>) {
     if let Some(handle) = handle {
         prefetch_line(handle as *const u8);
     }
@@ -2170,6 +2171,11 @@ pub(crate) fn prefetch_ahead(handle: Option<u64>, ahead: Option<u64>) {
         && let Some(r) = staged_record(ahead)
     {
         stage::prefetch(&r);
+    }
+    if let Some(nearest) = nearest
+        && let Some(r) = staged_record(nearest)
+    {
+        stage::prefetch_kept(&r);
     }
 }
 

@@ -1237,6 +1237,31 @@ pub(crate) fn prefetch(r: &Record) {
     }
 }
 
+/// Asks the processor to bring in the kept view the table entry for record
+/// `r` names now ([`Entry::view`]), ahead of [`take`]'s and the bind's
+/// reads of it: the lines of the view up to [`KEPT_LINES`]. A hint: the
+/// place is read with no order and the view is not read; one let go
+/// meanwhile is only memory brought in for nothing (a hint does not fault).
+/// The entry should be in already ([`prefetch`], entries before).
+pub(crate) fn prefetch_kept(r: &Record) {
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    let Some(e) = entry else { return };
+    let kept = e.view.load(Relaxed).cast::<u8>().cast_const();
+    if kept.is_null() {
+        return;
+    }
+    for line in 0..KEPT_LINES {
+        super::prefetch_line(kept.wrapping_add(line * 64));
+    }
+}
+
+/// The cache lines of a kept view [`prefetch_kept`] brings in.
+const KEPT_LINES: usize = size_of::<Kept>().div_ceil(64);
+
 /// A slot carried in a record ([`carry`]).
 struct Carried {
     index: u32,
@@ -2857,6 +2882,7 @@ mod tests {
                 let r = Record { i, generation, carried: [i, generation, 0, ENTRY, 0xDEAD] };
                 let before = (r.i, r.generation, r.carried);
                 prefetch(&r);
+                prefetch_kept(&r);
                 assert_eq!((r.i, r.generation, r.carried), before);
             }
         }
@@ -2872,10 +2898,10 @@ mod tests {
         let copy = records;
         for at in &records {
             let handle = at.0.as_ptr() as u64;
-            super::super::prefetch_ahead(Some(handle), Some(handle));
+            super::super::prefetch_chain(Some(handle), Some(handle), Some(handle));
         }
-        super::super::prefetch_ahead(None, None);
-        super::super::prefetch_ahead(Some(0), None);
+        super::super::prefetch_chain(None, None, None);
+        super::super::prefetch_chain(Some(0), None, None);
         assert_eq!(records, copy, "nothing written");
     }
 

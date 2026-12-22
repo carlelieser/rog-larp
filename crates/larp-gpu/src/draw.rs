@@ -8154,11 +8154,12 @@ impl State {
                 // memory to land while the entries between are worked: the
                 // record of the entry RECORDS_AHEAD on (`read_slot` reads
                 // it), and the stage entry of the record STAGE_AHEAD on,
-                // read from that record (brought in that far back).
+                // read from that record (brought in that far back), and
+                // the kept view the next entry's stage entry names.
                 let next = |n: usize| {
                     built.entries.get(i + n).and_then(|&e| title(e & tablefill::INDEX).map(|_| handle(e & tablefill::INDEX)))
                 };
-                crate::descriptor::prefetch_ahead(next(RECORDS_AHEAD), next(STAGE_AHEAD));
+                crate::descriptor::prefetch_chain(next(RECORDS_AHEAD), next(STAGE_AHEAD), next(1));
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
