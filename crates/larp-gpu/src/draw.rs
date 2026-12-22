@@ -625,6 +625,17 @@ impl Memo {
     /// found and kept.
     #[track_caller]
     fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        self.find_ref(address, len, asker).cloned()
+    }
+
+    /// The copy [`Memo::find`] gives, as the memo keeps it, with no hold of
+    /// the caller's own on it: for a caller done with it before the memo
+    /// changes (a hold is a locked add and a locked subtract on the copy's
+    /// count, a line that every recording thread drawing from the copy
+    /// writes). A list that must keep the copy holds it itself (its
+    /// refresh does, `crate::shadow::Shadow::refresh`).
+    #[track_caller]
+    fn find_ref(&mut self, address: u64, len: u64, asker: Asker) -> Option<&std::sync::Arc<crate::shadow::Shadow>> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -649,7 +660,7 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            return Some(fed);
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
@@ -664,10 +675,8 @@ impl Memo {
         }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let i = (h >> 58) as usize % MEMO_SLOTS;
-        if let Some((a, l, shadow)) = &self.slots[i]
-            && *a == address
-            && *l == len
-        {
+        if matches!(&self.slots[i], Some((a, l, _)) if *a == address && *l == len) {
+            let Some((_, _, shadow)) = &self.slots[i] else { unreachable!("matched above") };
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_MEMO, 1);
@@ -684,7 +693,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return Some(shadow.clone());
+            return Some(shadow);
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -694,14 +703,12 @@ impl Memo {
             },
             1,
         );
-        let found = crate::shadow::find(address, len);
-        if let Some(shadow) = &found {
-            if self.slots[i].is_none() {
-                self.filled += 1;
-            }
-            self.slots[i] = Some((address, len, shadow.clone()));
+        let found = crate::shadow::find(address, len)?;
+        if self.slots[i].is_none() {
+            self.filled += 1;
         }
-        found
+        let (_, _, kept) = self.slots[i].insert((address, len, found));
+        Some(kept)
     }
 }
 
@@ -1620,7 +1627,7 @@ fn table_constants(
     // copies). The ask for its refresh moves no bytes: the submission reads
     // it as the list's read of that memory.
     if crate::heapfeed::holds(address, u64::from(size))
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
         && shadow.fed()
     {
         if let Some(units) = host.heap_view(address, size) {
@@ -1696,7 +1703,7 @@ fn table_constants(
     };
     if crate::host::late()
         && crate::host::flights_write(address as usize, address as usize + size as usize)
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
         && !shadow.writes_stay()
         && crate::host::flights_write_only(&shadow, address as usize, address as usize + size as usize)
         && let Some(at) = on_card(&shadow, 0)
@@ -1705,7 +1712,7 @@ fn table_constants(
     }
     let len = u64::from(size);
     let card = if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, len))
-        && let Some(shadow) = memo.find(address, len, Asker::Constants)
+        && let Some(shadow) = memo.find_ref(address, len, Asker::Constants)
         && shadow.owned()
     {
         on_card(&shadow, 3)
@@ -3574,7 +3581,7 @@ fn root_view(
     if crate::shadow::in_null_page(address) {
         return crate::shadow::zeros();
     }
-    let shadow = memo.find(address, 1, Asker::RootCbv)?;
+    let shadow = memo.find_ref(address, 1, Asker::RootCbv)?;
     let left = shadow.left(address);
     #[cfg(feature = "diagnostics")]
     crate::copystat::ROOT_WINDOW_REACH.note(shadow.window(), size, left);
@@ -3615,7 +3622,7 @@ fn view_bias(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    offset: impl FnOnce(u64) -> Option<u64>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
@@ -3623,7 +3630,7 @@ fn view_bias(
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| (s.buffer_offset(address) & 15) as u32)
+    offset(address).map_or(0, |offset| (offset & 15) as u32)
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -4914,7 +4921,7 @@ impl State {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
             return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
-                crate::descriptor::host::find_in_list(a, 1)
+                crate::descriptor::host::find_in_list(a, 1).map(|s| s.buffer_offset(a))
             });
         }
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {
@@ -5421,7 +5428,7 @@ impl State {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias)
+                            self.memo.find_ref(a, 1, Asker::ViewBias).map(|s| s.buffer_offset(a))
                         });
                         continue;
                     }
@@ -5732,7 +5739,7 @@ impl State {
             };
             (gpu, offset)
         } else {
-            let Some(s) = self.memo.find(address, 1, Asker::RootSrv) else {
+            let Some(s) = self.memo.find_ref(address, 1, Asker::RootSrv) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
@@ -11741,6 +11748,35 @@ mod picks_tests {
 
     use super::{HeapPass, Mutex, Picked, Picks, Reads};
     use larp_shader::ResourceType;
+
+    /// The memo hands out the copy it keeps without a hold of the
+    /// caller's own; a find holds it as before. A change told, or another
+    /// frame, forgets it.
+    #[test]
+    fn the_memo_lends_its_kept_copy_with_no_hold() {
+        use super::{Asker, Memo, MEMO_SLOTS};
+        let copy = crate::shadow::Shadow::test_owned(0x7000_0000, 4096);
+        let (address, len) = (0x7000_0010u64, 1u64);
+        let mut memo = Memo::default();
+        memo.seq = crate::descriptor::stage::seq();
+        memo.frame = crate::frame::current();
+        memo.slots.resize_with(MEMO_SLOTS, || None);
+        let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        memo.slots[(h >> 58) as usize % MEMO_SLOTS] = Some((address, len, copy.clone()));
+        memo.filled = 1;
+        let held = Arc::strong_count(&copy);
+        let lent = memo.find_ref(address, len, Asker::ViewBias).expect("kept");
+        assert!(Arc::ptr_eq(lent, &copy));
+        assert_eq!(Arc::strong_count(&copy), held, "lent, not held");
+        assert_eq!(lent.buffer_offset(address), 0x10);
+        let found = memo.find(address, len, Asker::RootSrv).expect("kept");
+        assert!(Arc::ptr_eq(&found, &copy));
+        assert_eq!(Arc::strong_count(&copy), held + 1, "a find holds it");
+        drop(found);
+        memo.frame = memo.frame.wrapping_add(1);
+        let _ = memo.find_ref(address, len, Asker::ViewBias);
+        assert_eq!(Arc::strong_count(&copy), held - 1, "another frame forgets it");
+    }
 
     /// A table's reads name what its plan's entries name, by their bits.
     #[test]
