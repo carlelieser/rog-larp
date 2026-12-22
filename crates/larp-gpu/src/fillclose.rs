@@ -83,9 +83,15 @@ impl AtClose {
     /// The held fills, done now on this thread: at the list's close, or
     /// (`closed` false) by the submission for a list that came to it
     /// without one.
-    pub(crate) fn run(&mut self, closed: bool) {
+    /// Returns the fills it left to the submission: at a close, those
+    /// whose source the runtime is remapping as it comes (the kernel's read
+    /// would wait for the remap), to be pushed as the list's steps.
+    #[must_use = "fills left to the submission must become the list's steps"]
+    pub(crate) fn run(&mut self, closed: bool) -> Vec<(usize, usize, usize)> {
+        #[allow(unused_mut)]
+        let mut left = Vec::new();
         if self.fills.is_empty() {
-            return;
+            return left;
         }
         let _zone = larp_tracy::zone!("list: fills of table constant views at the close");
         #[cfg(feature = "diagnostics")]
@@ -119,54 +125,69 @@ impl AtClose {
         }
         #[cfg(not(feature = "diagnostics"))]
         {
-            let _ = closed;
             // Batch the global lock checks (OWNED, COMMITTED, SPANS, VIEWS) once
             // across the bounding source span instead of acquiring 5 global locks
             // per 256 B–4 KB fill across all recording threads.
             let mut failed: Vec<usize> = Vec::new();
-            let batched = if let Some((min_src, span)) = source_bounds(&self.fills) {
-                if !crate::regions::touches_taken(min_src, span) {
-                    if crate::regions::in_committed_heap(min_src, span) {
-                        for (i, &(dst, src, len)) in self.fills.iter().enumerate() {
-                            if len > 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
-                                failed.push(i);
-                            }
-                        }
-                        true
-                    } else if let Some(_held) = crate::watch::title_memory_reading_now(min_src, span) {
-                        if crate::titleviews::shown(min_src, span) {
-                            for (i, &(dst, src, len)) in self.fills.iter().enumerate() {
-                                if len > 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
-                                    failed.push(i);
+            let mut copy_all = |failed: &mut Vec<usize>| {
+                for (i, &(dst, src, len)) in self.fills.iter().enumerate() {
+                    if len > 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
+                        failed.push(i);
+                    }
+                }
+            };
+            let way = match source_bounds(&self.fills) {
+                None => Way::Nothing,
+                Some((min_src, span)) => {
+                    if crate::regions::touches_taken(min_src, span) {
+                        Way::Kernel
+                    } else if crate::regions::in_committed_heap(min_src, span) {
+                        copy_all(&mut failed);
+                        Way::InPlace
+                    } else {
+                        match crate::watch::title_memory_reading_now(min_src, span) {
+                            // The runtime is changing a mapping of these
+                            // bytes: the kernel's read would wait for it.
+                            None => changing_way(closed),
+                            Some(_held) => {
+                                if crate::titleviews::shown(min_src, span) {
+                                    copy_all(&mut failed);
+                                    Way::InPlace
+                                } else {
+                                    Way::Kernel
                                 }
                             }
-                            true
-                        } else {
-                            false
                         }
-                    } else {
-                        false
                     }
-                } else {
-                    false
                 }
-            } else {
-                true
             };
             // `_held` (title_memory_reading_now) is dropped above before any
             // `copy_mapped` fallback, preserving watch.rs's non-reentrant rule.
-            if !batched {
-                for &(dst, src, len) in &self.fills {
-                    crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            match way {
+                Way::Nothing => {}
+                Way::Kernel => {
+                    for &(dst, src, len) in &self.fills {
+                        crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    }
                 }
-            } else if !failed.is_empty() {
-                for i in failed {
-                    let (dst, src, len) = self.fills[i];
-                    crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                Way::InPlace => {
+                    for i in failed {
+                        let (dst, src, len) = self.fills[i];
+                        crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    }
+                }
+                Way::Submission => {
+                    // Left to the submission as steps, in their order: a
+                    // fill's source in the transient pool is changed by no
+                    // step, title copy, shader or flight, so it reads there
+                    // what it reads here.
+                    left.extend(self.fills.drain(..));
+                    return left;
                 }
             }
         }
         self.fills.clear();
+        left
     }
 
     /// Diagnostics builds, at the list's submission: each fill's bytes, kept
@@ -259,6 +280,42 @@ pub(crate) fn line(frames: f64) {
 /// fills: a span that touches what they refuse (gaps included) sends every
 /// fill the per-fill way, as before.
 #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+/// Since the last report: held fills a close left to the submission, as the
+/// runtime was remapping their source.
+static LEFT_CHANGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A close left `n` held fills to the submission ([`AtClose::run`]).
+pub(crate) fn left_at_close(n: usize) {
+    LEFT_CHANGING.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The held fills closes left to the submission since the last call.
+pub(crate) fn take_left_at_close() -> u64 {
+    LEFT_CHANGING.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How the close does its held fills.
+#[cfg(not(feature = "diagnostics"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Way {
+    /// None has bytes.
+    Nothing,
+    /// In place, the faulted ones then through the kernel.
+    InPlace,
+    /// Through the kernel.
+    Kernel,
+    /// Left to the submission.
+    Submission,
+}
+
+/// Where the runtime is remapping the fills' source: at a close, left to
+/// the submission; at the submission itself (no close came), through the
+/// kernel, which waits for the remap.
+#[cfg(not(feature = "diagnostics"))]
+fn changing_way(closed: bool) -> Way {
+    if closed { Way::Submission } else { Way::Kernel }
+}
+
 fn source_bounds(fills: &[(usize, usize, usize)]) -> Option<(usize, usize)> {
     let mut min_src = usize::MAX;
     let mut max_end = 0usize;
@@ -269,6 +326,29 @@ fn source_bounds(fills: &[(usize, usize, usize)]) -> Option<(usize, usize)> {
         }
     }
     (max_end > min_src).then(|| (min_src, max_end - min_src))
+}
+
+#[cfg(all(test, not(feature = "diagnostics")))]
+mod changing_tests {
+    use super::{AtClose, Way, changing_way};
+
+    /// A close never waits for a remap: the fills go to the submission,
+    /// which (with no close to leave them to) reads through the kernel.
+    #[test]
+    fn a_close_leaves_fills_of_memory_being_remapped_to_the_submission() {
+        assert_eq!(changing_way(true), Way::Submission);
+        assert_eq!(changing_way(false), Way::Kernel);
+    }
+
+    /// Fills of no bytes need nothing and are left nowhere.
+    #[test]
+    fn empty_fills_are_neither_done_nor_left() {
+        let mut at = AtClose::default();
+        assert!(at.run(true).is_empty());
+        at.fills.push((0x1000, 0x2000, 0));
+        assert!(at.run(true).is_empty());
+        assert!(at.is_empty());
+    }
 }
 
 #[cfg(test)]

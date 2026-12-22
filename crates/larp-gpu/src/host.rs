@@ -19960,7 +19960,17 @@ impl HostList {
         // that closes the list.
         {
             let _place = crate::submitzones::enter(crate::submitzones::Place::CloseFills);
-            self.deferred().at_close.run(true);
+            let mut deferred = self.deferred();
+            let left = deferred.at_close.run(true);
+            // Fills the close could not do without waiting for a remap:
+            // steps of the submission, as fills not held for a close are.
+            let left_n = left.len();
+            deferred
+                .copies
+                .extend(left.into_iter().map(|(dst, src, len)| Step::Fill(dst, src, len, StepFrom::FillTable)));
+            if left_n > 0 {
+                crate::fillclose::left_at_close(left_n);
+            }
         }
         // After everything else the list records.
         self.own_back();
@@ -22001,7 +22011,8 @@ impl HostList {
                 && deferred.at_close.is_empty());
             // Fills held for a close that did not come; with the check,
             // those done at the close against their sources now.
-            deferred.at_close.run(false);
+            let left = deferred.at_close.run(false);
+            debug_assert!(left.is_empty(), "the submission leaves no fill to itself");
             #[cfg(feature = "diagnostics")]
             deferred.at_close.check();
             // Diagnostics: the constants read in the heap view, as a fill

@@ -267,6 +267,7 @@ pub(crate) fn report(frames: f64) {
         .filter(|&(us, n, _)| us > 0 || n > 0)
         .collect();
     let preludes = PRELUDES_MADE.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let left = crate::fillclose::take_left_at_close();
     if rows.is_empty() {
         return;
     }
@@ -278,9 +279,11 @@ pub(crate) fn report(frames: f64) {
         .collect();
     tracing::info!(
         "the layer's submit path on the CPU (LARP_CARD_TIMES), per frame over {frames:.0} frames, each place's own ms \
-         (times begun a frame), {:.3} ms in all, {:.2} prelude lists recorded a frame: {}",
+         (times begun a frame), {:.3} ms in all, {:.2} prelude lists recorded a frame, {:.2} held fills a close \
+         left to the submission a frame (their source being remapped): {}",
         total as f64 / 1e3 / frames,
         preludes as f64 / frames,
+        left as f64 / frames,
         parts.join("; ")
     );
 }
