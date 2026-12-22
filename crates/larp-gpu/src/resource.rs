@@ -1320,6 +1320,7 @@ pub(crate) extern "system" fn create_heap(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Creates);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -1477,6 +1478,12 @@ impl Layouts {
             vec![(crate::barriers::WHOLE, self.all)]
         } else {
             self.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
+        }
+    }
+
+    fn stated_each(&mut self, shape: [u32; 3], entries: impl IntoIterator<Item = ([u32; 6], u32)>) {
+        for (sub, layout) in entries {
+            self.stated(shape, sub, layout);
         }
     }
 
@@ -2391,6 +2398,12 @@ impl HostTexture {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated(self.shape, sub, layout);
     }
 
+    /// [`HostTexture::stated`] of each of `entries` in order, under one
+    /// taking of the layouts' lock.
+    pub(crate) fn stated_each(&self, entries: impl IntoIterator<Item = ([u32; 6], u32)>) {
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated_each(self.shape, entries);
+    }
+
     /// The layout of flattened subresource `subresource` after the lists
     /// submitted so far, or `None` if out of range for `self.shape`.
     pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
@@ -3244,6 +3257,7 @@ pub(crate) extern "system" fn create_committed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Creates);
     committed(heap, heap_flags, desc, crate::barriers::state_layout(state), clear, &[], iid, out)
 }
 
@@ -3318,6 +3332,7 @@ pub(crate) extern "system" fn create_committed3(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Creates);
     let desc = if desc.is_null() {
         None
     } else {
@@ -3373,6 +3388,7 @@ pub(crate) extern "system" fn create_at_address(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Creates);
     if desc.is_null() {
         return E_INVALIDARG;
     }
@@ -3983,6 +3999,7 @@ pub(crate) extern "system" fn create_placed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Creates);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -4043,6 +4060,7 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Maps);
     // An object at a loaded handle has no memory: the title's use of the
     // pointer faults at the instruction that names the reader (said here
     // first, counted).
@@ -4083,6 +4101,7 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
 /// statement that its memory holds new contents (`crate::texevents`); the
 /// written range is not used (the title passes none for textures).
 extern "system" fn unmap(this: This, _sub: u32, _written: *const c_void) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Maps);
     if resource(this).desc.dimension != BUFFER && !matches!(resource(this).backing, Backing::Handle(_)) {
         crate::texevents::object_unmapped(this);
     }
@@ -5101,6 +5120,28 @@ mod layout_tests {
         let ranges = layouts.ranges();
         assert_eq!(ranges[12].1, 40);
         assert_eq!(ranges[16].1, 10);
+    }
+
+    /// The entries of one texture applied under one lock, in order, leave
+    /// what applying them one by one leaves.
+    #[test]
+    fn stated_in_one_go_leaves_what_one_by_one_does() {
+        let shape = [3, 2, 2];
+        let entries = [
+            ([2, 0, 0, 0, 0, 0], 8),
+            ([0, 1, 1, u32::MAX, 0, 1], 30),
+            ([0, 3, 0, 2, 0, 2], 7),
+            ([5, 0, 0, 0, 0, 0], 9),
+            ([0, 1, 0, 1, 1, u32::MAX], 40),
+        ];
+        let mut one_by_one = Layouts::new(1);
+        for &(sub, layout) in &entries {
+            one_by_one.stated(shape, sub, layout);
+        }
+        let mut together = Layouts::new(1);
+        together.stated_each(shape, entries);
+        assert_eq!(together.ranges(), one_by_one.ranges());
+        assert_ne!(together.ranges(), vec![(crate::barriers::WHOLE, 1)]);
     }
 
     #[test]

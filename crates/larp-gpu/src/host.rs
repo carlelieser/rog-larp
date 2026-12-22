@@ -14711,6 +14711,48 @@ fn first_duplicate_by<T>(runs: &[&T], is_released: impl Fn(&&T) -> bool) -> Opti
 /// D3D12 forbids executing the same native command list concurrently on the
 /// GPU (`COMMAND_LIST_SYNC` #553), so duplicate runs are split across
 /// fence-waited chunks before any repeat executes again.
+/// The indices of `entries` by `key` (a texture's pointer): `each` is given
+/// every key's indices once, in their order in `entries`.
+fn by_texture<T>(entries: &[T], key: impl Fn(&T) -> usize, mut each: impl FnMut(&[u32])) {
+    thread_local! {
+        static ORDER: std::cell::RefCell<(Vec<(usize, u32)>, Vec<u32>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    ORDER.with(|order| {
+        let (order, group) = &mut *order.borrow_mut();
+        order.clear();
+        order.extend(entries.iter().enumerate().map(|(i, e)| (key(e), i as u32)));
+        // Stable: equal keys keep the entries' order.
+        order.sort_by_key(|&(k, _)| k);
+        for run in order.chunk_by(|a, b| a.0 == b.0) {
+            group.clear();
+            group.extend(run.iter().map(|&(_, i)| i));
+            each(group);
+        }
+    });
+}
+
+#[cfg(test)]
+mod by_texture_tests {
+    /// Each key's entries once and in order, whatever the keys between them.
+    #[test]
+    fn each_textures_entries_come_once_in_their_order() {
+        let keys = [7usize, 3, 7, 9, 3, 3, 7, 1, 9];
+        let mut seen = Vec::new();
+        super::by_texture(&keys, |&k| k, |group| {
+            let k = keys[group[0] as usize];
+            assert!(group.iter().all(|&i| keys[i as usize] == k), "one key a group");
+            assert!(group.windows(2).all(|w| w[0] < w[1]), "the entries' order");
+            seen.push((k, group.to_vec()));
+        });
+        seen.sort();
+        assert_eq!(seen, vec![(1, vec![7]), (3, vec![1, 4, 5]), (7, vec![0, 2, 6]), (9, vec![3, 8])]);
+        let mut none = 0;
+        super::by_texture(&[] as &[usize], |&k| k, |_| none += 1);
+        assert_eq!(none, 0);
+    }
+}
+
 fn first_duplicate_run(runs: &[&HostList]) -> Option<usize> {
     first_duplicate_by(runs, |list| list.released())
 }
@@ -20353,9 +20395,21 @@ impl HostList {
     fn layouts_submitted(&self) {
         // Lock order: recording, then the copy's layouts. layout_of_now
         // releases the copy's lock before looking at recording entries.
-        for (copy, sub, layout) in &self.recording().entries {
+        // Each texture's entries under one taking of its lock, in the
+        // entries' order: the layouts of different textures are apart, so
+        // only each texture's own order counts.
+        let entries = &self.recording().entries;
+        if let [(copy, sub, layout)] = entries.as_slice() {
             copy.stated(*sub, *layout);
+            return;
         }
+        by_texture(entries, |(c, _, _)| std::sync::Arc::as_ptr(c) as usize, |group| {
+            let copy = &entries[group[0] as usize].0;
+            copy.stated_each(group.iter().map(|&i| {
+                let (_, sub, layout) = &entries[i as usize];
+                (*sub, *layout)
+            }));
+        });
     }
 
     /// The host layout `copy` is in at this point of the list's recording:
