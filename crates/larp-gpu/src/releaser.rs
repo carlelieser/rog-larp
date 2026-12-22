@@ -12,6 +12,13 @@
 //! Only objects whose release has no effect but the release go here: the
 //! host resources hold their own references to what they need (a placed
 //! resource to its heap), so the order of the releases does not count.
+//!
+//! [`run_soon`] is the same off-thread place for host work already allowed
+//! now, that the thread asking need not wait for: a command allocator's
+//! reset and return to its thread's pool (`crate::allocators`), which resets
+//! every command buffer recorded from it in the host driver (RADV frees
+//! each one's extra command stream chunks and upload buffers there). Jobs
+//! run one at a time, in the order asked.
 
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -78,6 +85,42 @@ fn take_due(finished: u64, queue: &Mutex<Queue>, moved: Option<&Condvar>) -> Vec
     due
 }
 
+/// Jobs for [`run_soon`]'s thread, in the order asked.
+static JOBS: Mutex<VecDeque<Box<dyn FnOnce() + Send>>> = Mutex::new(VecDeque::new());
+static JOB_ADDED: Condvar = Condvar::new();
+
+/// `job`, run on this module's jobs thread, after the jobs asked before it.
+pub(crate) fn run_soon(job: impl FnOnce() + Send + 'static) {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    let started = *STARTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("larp: allocator resets".into())
+            .spawn(|| loop {
+                let job = next_job(&JOBS, &JOB_ADDED);
+                job();
+            })
+            .is_ok()
+    });
+    if !started {
+        // No thread to run it on: here, as before.
+        job();
+        return;
+    }
+    JOBS.lock().unwrap_or_else(|e| e.into_inner()).push_back(Box::new(job));
+    JOB_ADDED.notify_one();
+}
+
+/// The next job, waiting for one while there is none.
+fn next_job(jobs: &Mutex<VecDeque<Box<dyn FnOnce() + Send>>>, added: &Condvar) -> Box<dyn FnOnce() + Send> {
+    let mut q = jobs.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(job) = q.pop_front() {
+            return job;
+        }
+        q = added.wait(q).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +133,19 @@ mod tests {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// Jobs run in the order asked, each once.
+    #[test]
+    fn jobs_run_once_each_in_the_order_asked() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..32u32 {
+            let tx = tx.clone();
+            run_soon(move || tx.send(i).unwrap());
+        }
+        let got: Vec<u32> = (0..32).map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap()).collect();
+        assert_eq!(got, (0..32).collect::<Vec<_>>());
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err(), "each runs once");
     }
 
     /// Nothing is released before the submission it waits for has

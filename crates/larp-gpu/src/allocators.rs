@@ -254,7 +254,7 @@ impl Drop for Lease {
         state.leases -= 1;
         if state.leases == 0 && !state.taken {
             drop(state);
-            free(self.pooled.clone());
+            free_later(self.pooled.clone());
         }
     }
 }
@@ -263,17 +263,43 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// [`free`] on the jobs thread (`crate::releaser::run_soon`), not this one:
+/// the reset resets every command buffer recorded from it in the host
+/// driver, and this thread is often the title's, in a list's reset (a frame
+/// turn lets go of all a thread's allocators at once). Until it is done the
+/// allocator is in no thread's [`Taken`] and in no [`Home`] pool, so no list
+/// can be opened on it: one opened meanwhile takes another kept allocator,
+/// or a new one. Called with no lease out and no thread holding it, which
+/// [`free`] checks again before the reset.
+fn free_later(pooled: Arc<Pooled>) {
+    crate::releaser::run_soon(move || free(pooled));
+}
+
+/// Allocators [`free`] was given while a lease or a thread still held them
+/// (none should be): not reset, not pooled.
+static HELD_AT_FREE: AtomicU64 = AtomicU64::new(0);
+
 /// Resets an allocator no lease and no thread holds and returns it to its
 /// owning thread's [`Home`] pool, or drops it if that thread has ended or
 /// its pool keeps [`HOME_MOST`] of its kind already. (Nothing else can reach
 /// it: no thread takes it, no list is on it; so the card runs nothing
 /// recorded from it, which is what both its reset and its release need.)
 fn free(pooled: Arc<Pooled>) {
+    {
+        let state = lock(&pooled);
+        if state.leases != 0 || state.recording || state.taken {
+            drop(state);
+            HELD_AT_FREE.fetch_add(1, Relaxed);
+            tracing::error!("a command allocator was let go while a list or a thread still held it: not reset");
+            return;
+        }
+    }
     let Some(home) = pooled.home.upgrade() else {
         return;
     };
     // SAFETY: every list recorded from it since its reset gave its lease
-    // back: none is recording, and none the card may still run.
+    // back: none is recording, and none the card may still run (checked
+    // above; and no one can take it until it is back in its pool).
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
@@ -501,6 +527,199 @@ mod tests {
         assert_eq!(free_count.load(Relaxed), 0);
     }
 
+    /// A device, and its allocators and lists of the direct kind, kept in
+    /// [`Pooled`]s of `home` as [`super::take`] makes them.
+    struct Device {
+        device: windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    }
+
+    impl Device {
+        fn new() -> Self {
+            use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+            use windows::Win32::Graphics::Direct3D12::D3D12CreateDevice;
+            let mut device = None;
+            // SAFETY: plain device creation on the default adapter.
+            unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice");
+            Self { device: device.expect("a device") }
+        }
+
+        /// A new allocator in a thread's hands (`taken`), whose pool is `home`.
+        fn pooled(&self, home: &Arc<Home<Arc<super::Pooled>>>) -> Arc<super::Pooled> {
+            // SAFETY: plain object creation.
+            let allocator = unsafe { self.device.CreateCommandAllocator(super::KINDS[DIRECT]) }.expect("an allocator");
+            super::COUNTS[super::ALIVE].fetch_add(1, Relaxed);
+            Arc::new(super::Pooled {
+                allocator,
+                kind: DIRECT,
+                home: Arc::downgrade(home),
+                state: std::sync::Mutex::new(super::State { taken: true, ..super::State::default() }),
+                resets: std::sync::atomic::AtomicU64::new(0),
+            })
+        }
+
+        /// A closed list.
+        fn list(&self, on: &super::Pooled) -> windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList {
+            use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
+            // SAFETY: plain object creation on an allocator no list records on.
+            let list: ID3D12GraphicsCommandList =
+                unsafe { self.device.CreateCommandList(0, super::KINDS[DIRECT], &on.allocator, None) }.expect("a list");
+            // SAFETY: the list is recording.
+            unsafe { list.Close() }.expect("closed");
+            list
+        }
+    }
+
+    /// Opens `list` on `pooled` as [`super::open_with`] does: the lease.
+    fn open(pooled: &Arc<super::Pooled>, list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList) -> super::Lease {
+        assert!(super::claim(pooled, 0), "no list records on it");
+        let lease = super::Lease { pooled: pooled.clone(), recording: std::sync::atomic::AtomicBool::new(true) };
+        // SAFETY: a closed list, onto an allocator no other list records on.
+        unsafe { list.Reset(&lease.pooled.allocator, None) }.expect("the list's reset");
+        lease
+    }
+
+    /// Waits until the jobs asked so far have run.
+    fn jobs_done() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::releaser::run_soon(move || tx.send(()).unwrap());
+        rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the jobs ran");
+    }
+
+    /// An allocator let go while its reset is still to run is in no pool: a
+    /// list opened meanwhile takes another (here a new one, the pool being
+    /// empty) and records on it; once the reset has run the allocator is back
+    /// in its pool, reset once, and takes lists again.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_list_opened_while_a_reset_is_pending_takes_another_allocator() {
+        let d = Device::new();
+        let home = Arc::new(Home::new());
+        let free_count = AtomicUsize::new(0);
+        let held = super::HELD_AT_FREE.load(Relaxed);
+        let first = d.pooled(&home);
+        let list = d.list(&first);
+        let lease = open(&first, &list);
+        // SAFETY: the list is recording.
+        unsafe { list.Close() }.expect("closed");
+        lease.closed();
+        // The jobs thread is kept busy, so the reset stays pending.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        crate::releaser::run_soon(move || {
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(30));
+        });
+        // The frame moves on (as `Taken::let_go`), then the lease comes back.
+        let mut taken = super::Taken { frame: 0, by_kind: [vec![first.clone()], Vec::new()], home: None };
+        taken.let_go();
+        drop(lease);
+        assert!(home.pop(DIRECT, &free_count).is_none(), "not in its pool until reset");
+        assert_eq!(first.resets.load(Relaxed), 0);
+        let other = d.pooled(&home);
+        let lease = open(&other, &list);
+        // SAFETY: the list is recording.
+        unsafe { list.Close() }.expect("closed");
+        lease.closed();
+        drop(lease);
+        go.send(()).unwrap();
+        jobs_done();
+        let back = home.pop(DIRECT, &free_count).expect("back in its pool");
+        assert!(Arc::ptr_eq(&back, &first), "the one let go first");
+        assert_eq!(first.resets.load(Relaxed), 1, "reset once");
+        assert!(!lock_state(&back).taken);
+        lock_state(&back).taken = true;
+        let lease = open(&back, &list);
+        // SAFETY: the list is recording.
+        unsafe { list.Close() }.expect("closed");
+        lease.closed();
+        assert_eq!(super::HELD_AT_FREE.load(Relaxed), held);
+        drop(lease);
+        drop(other);
+    }
+
+    fn lock_state(p: &super::Pooled) -> std::sync::MutexGuard<'_, super::State> {
+        super::lock(p)
+    }
+
+    /// Lists recorded on a thread's allocators while their leases come back
+    /// on other threads and the frame turns: no reset runs while a list is
+    /// recording on, or a thread holds, the allocator (vkd3d's Reset would
+    /// fail on a recording list; `free` counts one held), and each allocator
+    /// is back in its pool only after its reset.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn resets_off_the_thread_never_meet_a_recording_list() {
+        const ROUNDS: usize = 3000;
+        let d = Device::new();
+        let home = Arc::new(Home::new());
+        let free_count = AtomicUsize::new(0);
+        let held = super::HELD_AT_FREE.load(Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel::<super::Lease>();
+        // Leases come back on other threads, a little later.
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        let threads: Vec<_> = (0..3)
+            .map(|i| {
+                let rx = rx.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        let lease = rx.lock().unwrap().recv();
+                        let Ok(lease) = lease else { return };
+                        for _ in 0..(i * 200) {
+                            std::hint::spin_loop();
+                        }
+                        drop(lease);
+                    }
+                })
+            })
+            .collect();
+        let mut taken = super::Taken { frame: 0, by_kind: [Vec::new(), Vec::new()], home: None };
+        let lists: Vec<_> = {
+            let p = d.pooled(&home);
+            let l = (0..4).map(|_| d.list(&p)).collect();
+            taken.by_kind[DIRECT].push(p);
+            l
+        };
+        let mut made = 1;
+        for round in 0..ROUNDS {
+            if round % 5 == 4 {
+                // The frame turns: every allocator of the thread let go.
+                taken.let_go();
+            }
+            let list = &lists[round % lists.len()];
+            // As `open_with`: one of the thread's, its pool's, or a new one.
+            let p = if let Some(p) = taken.by_kind[DIRECT].iter().find(|p| !lock_state(p).recording).cloned() {
+                p
+            } else {
+                let p = match home.pop(DIRECT, &free_count) {
+                    Some(p) => {
+                        assert!(p.resets.load(Relaxed) > 0, "pooled only after its reset");
+                        lock_state(&p).taken = true;
+                        p
+                    }
+                    None => {
+                        made += 1;
+                        d.pooled(&home)
+                    }
+                };
+                taken.by_kind[DIRECT].push(p.clone());
+                p
+            };
+            let lease = open(&p, list);
+            // SAFETY: the list is recording.
+            unsafe {
+                list.Close().expect("closed");
+            }
+            lease.closed();
+            tx.send(lease).unwrap();
+        }
+        drop(tx);
+        for t in threads {
+            t.join().unwrap();
+        }
+        taken.let_go();
+        jobs_done();
+        assert_eq!(super::HELD_AT_FREE.load(Relaxed), held, "no allocator reset while held");
+        assert!(made < ROUNDS / 10, "allocators came back to the pool and were taken again ({made} made)");
+    }
+
     /// A real device (vkd3d-proton under Wine): an allocator reset
     /// `REFRESH_AFTER` times is replaced by a ready one at its next reset and
     /// released on the spares' thread; one unused `IDLE_FRAMES` frames at the
@@ -664,7 +883,7 @@ impl Taken {
                 state.taken = false;
                 if state.leases == 0 {
                     drop(state);
-                    free(pooled);
+                    free_later(pooled);
                 }
             });
         }
