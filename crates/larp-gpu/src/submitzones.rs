@@ -75,6 +75,15 @@ pub(crate) enum Place {
     Wait,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
     FrameWait,
+    // Inside `texture_send`.
+    /// `mips_send`: the streamed mip handles' copies and slots.
+    MipsSend,
+    /// `texture_drain`: what the texture events queued.
+    TextureDrain,
+    /// The held slots due again (`descriptor::mirror_now`).
+    MirrorDue,
+    /// The lingering slots of released textures made null.
+    Lingered,
 }
 
 /// A wait or host call inside a place ([`within`]).
@@ -90,7 +99,7 @@ pub(crate) enum Kind {
 }
 
 /// The places and stages, in [`Place`] order, as the CPU report names them.
-const NAMES: [&str; 26] = [
+const NAMES: [&str; PLACES] = [
     "submit: the submission lock",
     "submit: plan_card_order",
     "submit: late_blocked",
@@ -117,11 +126,18 @@ const NAMES: [&str; 26] = [
     "the title's queue Signal",
     "the title's queue Wait",
     "frame event wait",
+    "texture_send: mips_send",
+    "texture_send: texture_drain",
+    "texture_send: held slots due",
+    "texture_send: lingering slots nulled",
 ];
 
+/// The places and stages there are.
+const PLACES: usize = 30;
+
 /// Per place or stage ([`NAMES`]): microseconds of its own, and times entered.
-static OWN: [[std::sync::atomic::AtomicU64; 2]; 26] =
-    [const { [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)] }; 26];
+static OWN: [[std::sync::atomic::AtomicU64; 2]; PLACES] =
+    [const { [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)] }; PLACES];
 
 thread_local! {
     /// The CPU timing's open places, innermost last: each one's place or
@@ -266,6 +282,10 @@ fn of(place: Place) -> Zone {
         Place::Signal => at!("the title's queue Signal"),
         Place::Wait => at!("the title's queue Wait"),
         Place::FrameWait => at!("frame event wait"),
+        Place::MipsSend => at!("texture_send: mips_send"),
+        Place::TextureDrain => at!("texture_send: texture_drain"),
+        Place::MirrorDue => at!("texture_send: held slots due"),
+        Place::Lingered => at!("texture_send: lingering slots nulled"),
     })
 }
 

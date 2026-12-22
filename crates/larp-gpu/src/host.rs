@@ -15879,8 +15879,12 @@ impl Host {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        let did_mips = self.mips_send(number, pre);
+        let did_mips = {
+            let _place = crate::submitzones::enter(crate::submitzones::Place::MipsSend);
+            self.mips_send(number, pre)
+        };
         let did_events = if let Some(drained) = crate::texevents::take(number) {
+            let _place = crate::submitzones::enter(crate::submitzones::Place::TextureDrain);
             self.texture_drain(number, drained, pre);
             true
         } else {
@@ -15894,6 +15898,7 @@ impl Host {
         let _ = (did_mips, did_events);
         let due = crate::texevents::due();
         if !due.is_empty() {
+            let _place = crate::submitzones::enter(crate::submitzones::Place::MirrorDue);
             let began = std::time::Instant::now();
             for handle in due {
                 crate::descriptor::mirror_now(handle);
@@ -15903,6 +15908,7 @@ impl Host {
         }
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
+        let _place = crate::submitzones::enter(crate::submitzones::Place::Lingered);
         for (handle, hosted) in crate::texevents::lingered(finished()) {
             // (A slot shows only a texture that was made.)
             if let Some(texture) = hosted.made()
