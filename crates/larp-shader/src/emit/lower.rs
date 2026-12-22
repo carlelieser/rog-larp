@@ -12405,10 +12405,8 @@ impl<'a> Lower<'a> {
         let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
         let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
         let lane = self.s.m.select(c, in_lo, flo, fhi);
-        // no lane in EXEC: read this lane (one that is here); the read is not used
-        // (lane pairs: lane 0, which is here as every lane is, so that the lane read is one
-        // value for the wave)
-        let me = if LANE_PAIRS.get() { z } else { self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]) };
+        // no lane in EXEC: read a lane that is here; the read is not used
+        let me = self.a_lane_here();
         let lane = self.s.m.select(c, any, lane, me);
         let at = self.read_lane(x, lane);
         (self.s.m.select(c, any, at, first), any, Some(lo))
@@ -12424,14 +12422,28 @@ impl<'a> Lower<'a> {
         let z = self.s.m.i32(0);
         let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[half_ballot]);
         let any = self.s.m.cmp(c, pred::NE, half_ballot, z);
-        let me = if LANE_PAIRS.get() {
-            z
-        } else {
-            self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[])
-        };
+        let me = self.a_lane_here();
         let lane = self.s.m.select(c, any, flo, me);
         let at = self.read_lane(x, lane);
         self.s.m.select(c, any, at, first)
+    }
+
+    /// A lane of this host wave that is here, the same for every lane: the
+    /// lane [`Self::first_lane`] reads where its guard holds in no lane, whose
+    /// read is not used. One number for the wave keeps that read, and all
+    /// that is computed from it, one value for the wave: with each lane's own
+    /// index (`WaveGetLaneIndex`) the host compiler takes the read, and every
+    /// load at an offset made from it, as differing between lanes (a vector
+    /// register and a vector load each, where the console has a scalar one).
+    /// (Lane pairs: lane 0, which is here as every lane is.)
+    fn a_lane_here(&mut self) -> V {
+        if LANE_PAIRS.get() {
+            return self.s.m.i32(0);
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let me = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[me])
     }
 
     fn read_lane(&mut self, x: V, lane: V) -> V {

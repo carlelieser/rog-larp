@@ -6524,6 +6524,36 @@ pub(super) mod gpu {
         }
     }
 
+    /// `v_readfirstlane_b32` where a guard (EXEC cleared, no branch) holds in some lane or
+    /// in none: the console reads the first lane of EXEC, and with EXEC empty lane 0. The
+    /// lowering reads the first lane where the guard holds through a lane read whose lane,
+    /// where it holds nowhere, is a lane here the same for every lane (`a_lane_here`), so
+    /// the read stays one value for the wave; that read is not used then. On the card both
+    /// give the root constant of the one thread.
+    #[test]
+    fn a_first_lane_read_under_a_guard_reads_the_same_with_the_guard_held_nowhere() {
+        for k in [0u32, 1] {
+            let body = [
+                v_cmp_eq_v0(k),
+                s_and_saveexec_vcc(20),
+                // v_readfirstlane_b32 s16, v1
+                0x7E00_0000 | 16 << 17 | 0x02 << 9 | u32::from(vgpr(1)),
+                s_or_exec(20),
+                vop1(0x001, 0, sgpr(16)),
+            ];
+            let (_, ops) = super::super::shader::recording(|| build_valu_cs(&body));
+            assert!(
+                ops.iter().any(|o| o == "waveActiveBallot"),
+                "k={k}: the read under a guard takes the guard's ballot: {ops:?}"
+            );
+            let cases = [[7u32, 0, 0, 0], [0xdead_beef, 1, 2, 3], [0, 0, 0, 0]];
+            for (backend, got) in host_float_tests::eval_shader(0, &body, &cases) {
+                let want: Vec<u32> = cases.iter().map(|c| c[0]).collect();
+                assert_eq!(got, want, "{backend} k={k}");
+            }
+        }
+    }
+
     /// [`crate::emit::bitcode::Module::zero_tests_as_least_size`] gives the bits the compares
     /// as written give, on the host: two raw factors (the select stays on every host), every
     /// pair of zeros, NaNs, infinities, denormals and ordinary values, with and without it.
