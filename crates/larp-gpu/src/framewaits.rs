@@ -374,10 +374,11 @@ pub(crate) fn report(frames: f64) {
     tracing::info!(
         "the title's frame in the layer (LARP_CARD_TIMES), per frame over {frames:.0} frames: its calls as ms inside (calls a \
          frame, the longest in ms): {}; of the waits for a frame event {:.1} a frame slept, {:.2} ms; from the title's signal \
-         of a fence to the fence's value: {}",
+         of a fence to the fence's value: {}; descriptor writes a frame by kind: {}",
         calls.join("; "),
         slept as f64 / frames,
         slept_us as f64 / 1e3 / frames,
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
+        crate::descwrites::report(frames),
     );
 }

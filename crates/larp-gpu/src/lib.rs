@@ -120,6 +120,7 @@ mod finals;
 pub mod cardzones;
 mod fillclose;
 mod releaser;
+mod descwrites;
 mod formatviews;
 mod halves;
 pub mod hdr;
