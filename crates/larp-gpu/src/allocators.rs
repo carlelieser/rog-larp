@@ -133,11 +133,19 @@ struct Home<T> {
     by_kind: Mutex<[Vec<T>; 2]>,
     /// Let go and waiting for their reset ([`free_later`]).
     pending: Mutex<Vec<T>>,
+    /// By kind, new allocators warmed for this thread's allocators to be
+    /// replaced ([`spares::replace`]), each as many command buffers as the
+    /// one it was made for kept.
+    replacing: Mutex<[Vec<spares::Spare>; 2]>,
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]), pending: Mutex::new(Vec::new()) }
+        Self {
+            by_kind: Mutex::new([Vec::new(), Vec::new()]),
+            pending: Mutex::new(Vec::new()),
+            replacing: Mutex::new([Vec::new(), Vec::new()]),
+        }
     }
 
     /// Keeps `item` for a later [`Home::pop`] if [`home_keeps`] lets it, else
@@ -158,6 +166,11 @@ impl<T> Home<T> {
             free_count.fetch_sub(1, Relaxed);
         }
         item
+    }
+
+    /// A replacement made for one of this thread's allocators of `kind`.
+    fn take_replacement(&self, kind: usize) -> Option<spares::Spare> {
+        self.replacing.lock().unwrap_or_else(|e| e.into_inner())[kind].pop()
     }
 
     fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
@@ -204,6 +217,8 @@ struct Pooled {
     /// Lists opened on it since its last reset, and the command buffers the
     /// host driver has recycled for it ([`Buffers`]).
     buffers: Buffers,
+    /// A replacement was asked for ([`spares::replace`]).
+    replacement_asked: AtomicBool,
 }
 
 /// What vkd3d-proton keeps of an allocator's command buffers: each list
@@ -387,12 +402,15 @@ fn free(pooled: Arc<Pooled>) {
     pooled.buffers.reset();
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    spares::seen_recycled(kind, pooled.buffers.recycled.load(Relaxed));
     let resets = pooled.resets.fetch_add(1, Relaxed) + 1;
-    let pooled = if resets >= REFRESH_AFTER
-        && refresh()
-        && let Some(spare) = spares::take(kind)
-    {
+    let replacing = resets >= REFRESH_AFTER && refresh();
+    let replacement = if replacing { home.take_replacement(kind) } else { None };
+    if replacing && replacement.is_none() && !pooled.replacement_asked.swap(true, Relaxed) {
+        // Made and warmed on the spares' thread; until it is there, this one
+        // serves on (a replacement waits for a later reset).
+        spares::replace(&home, kind, pooled.buffers.recycled.load(Relaxed));
+    }
+    let pooled = if let Some(spare) = replacement {
         // Its memory kept by the resets goes with it, on the spares' thread.
         let new = Arc::new(Pooled {
             allocator: spare.allocator,
@@ -402,6 +420,7 @@ fn free(pooled: Arc<Pooled>) {
             state: Mutex::new(State { frame: crate::queue::presented(), ..State::default() }),
             resets: AtomicU64::new(0),
             buffers: Buffers::warmed(spare.recycled),
+            replacement_asked: AtomicBool::new(false),
         });
         COUNTS[ALIVE].fetch_add(1, Relaxed);
         REFRESHED.fetch_add(1, Relaxed);
@@ -459,8 +478,6 @@ fn refresh() -> bool {
 mod spares {
     use std::sync::{Arc, Condvar, Mutex};
 
-    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-
     use windows::Win32::Graphics::Direct3D12::{ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList};
 
     use super::{KINDS, Pooled, RECYCLED_MOST};
@@ -474,23 +491,9 @@ mod spares {
         pub(super) allocator: ID3D12CommandAllocator,
         pub(super) recycled: u32,
     }
-
-    /// By kind, the most command buffers an allocator was seen to keep
-    /// recycled ([`seen_recycled`]): what a spare is warmed to.
-    static WARM: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-
-    /// An allocator of `kind` kept `recycled` command buffers at its reset.
-    /// A spare made from now on is warmed to the most seen, so the lists
-    /// opened on it, when it replaces one or a thread needs one more, take
-    /// recycled command buffers and allocate none (draws12-c: a list's open
-    /// that allocated one took 321 us on the title's thread, one onto a
-    /// recycled one 7 us; 15 a frame allocated, all on allocators new or
-    /// replaced).
-    pub(super) fn seen_recycled(kind: usize, recycled: u32) {
-        if WARM[kind].fetch_max(recycled.min(RECYCLED_MOST), Relaxed) < recycled.min(RECYCLED_MOST) {
-            WAKE.notify_one();
-        }
-    }
+    // SAFETY: D3D12 allocators are free-threaded; a spare is used by no list
+    // until it is taken.
+    unsafe impl Send for Spare {}
 
     /// Has the host driver keep `n` command buffers recycled for the new
     /// `allocator`, which nothing else uses: one list opened on it `n` times
@@ -518,9 +521,18 @@ mod spares {
         Ok(n)
     }
 
+    /// A replacement asked for ([`replace`]): for that thread's pool, of a
+    /// kind, warmed to so many command buffers.
+    struct Asked {
+        home: std::sync::Weak<super::Home<Arc<Pooled>>>,
+        kind: usize,
+        recycled: u32,
+    }
+
     #[derive(Default)]
     struct Work {
         ready: [Vec<Spare>; 2],
+        asked: Vec<Asked>,
         retired: Vec<Arc<Pooled>>,
         started: bool,
     }
@@ -528,7 +540,8 @@ mod spares {
     // nothing (no lease, no thread holds it).
     unsafe impl Send for Work {}
 
-    static WORK: Mutex<Work> = Mutex::new(Work { ready: [Vec::new(), Vec::new()], retired: Vec::new(), started: false });
+    static WORK: Mutex<Work> =
+        Mutex::new(Work { ready: [Vec::new(), Vec::new()], asked: Vec::new(), retired: Vec::new(), started: false });
     static WAKE: Condvar = Condvar::new();
 
     fn work() -> std::sync::MutexGuard<'static, Work> {
@@ -544,16 +557,25 @@ mod spares {
         got
     }
 
-    /// Tests: `allocator` is ready for a replacement.
-    #[cfg(test)]
-    pub(super) fn ready(kind: usize, allocator: ID3D12CommandAllocator) {
-        work().ready[kind].push(Spare { allocator, recycled: 0 });
-    }
-
     /// Tests: allocators retired and not yet released.
     #[cfg(test)]
     pub(super) fn retired_waiting() -> usize {
         work().retired.len()
+    }
+
+    /// Asks for a replacement of an allocator of `kind` of `home`'s that
+    /// kept `recycled` command buffers: made and warmed to as many on the
+    /// thread ([`warm`]), so the lists opened on it allocate none, and put
+    /// in `home`'s replacements ([`super::Home::take_replacement`]). Warmed
+    /// to that allocator's own count, not more: the buffers are in the PC's
+    /// memory on a card that shares it, which the refresh is there to keep
+    /// down (warming every spare to the most any allocator kept took 680 MB
+    /// more of it, draws13-p).
+    pub(super) fn replace(home: &Arc<super::Home<Arc<Pooled>>>, kind: usize, recycled: u32) {
+        let mut w = work();
+        start(&mut w);
+        w.asked.push(Asked { home: Arc::downgrade(home), kind, recycled });
+        WAKE.notify_one();
     }
 
     /// An allocator no lease and no thread holds, released on the thread.
@@ -577,37 +599,32 @@ mod spares {
 
     fn run() {
         loop {
-            let cold = |w: &Work, k: usize| w.ready[k].iter().position(|s| s.recycled < WARM[k].load(Relaxed));
-            let (retired, want, cool) = {
+            let (retired, want, asked) = {
                 let mut w = work();
-                while w.retired.is_empty()
-                    && w.ready.iter().all(|r| r.len() >= READY)
-                    && (0..2).all(|k| cold(&w, k).is_none())
-                {
+                while w.retired.is_empty() && w.asked.is_empty() && w.ready.iter().all(|r| r.len() >= READY) {
                     w = WAKE.wait(w).unwrap_or_else(|e| e.into_inner());
                 }
                 let want: Vec<usize> = (0..2).filter(|&k| w.ready[k].len() < READY).collect();
-                // Ready ones warmed to less than is seen now are taken out
-                // (no one can take them meanwhile) and warmed again.
-                let cool: Vec<(usize, Spare)> =
-                    (0..2).filter_map(|k| cold(&w, k).map(|i| (k, w.ready[k].swap_remove(i)))).collect();
-                (std::mem::take(&mut w.retired), want, cool)
+                (std::mem::take(&mut w.retired), want, std::mem::take(&mut w.asked))
             };
             // Released here, with no lock held.
             drop(retired);
-            for (kind, spare) in cool {
-                let Some(host) = crate::host::host() else {
-                    work().ready[kind].push(spare);
-                    std::thread::sleep(std::time::Duration::from_millis(200));
+            for Asked { home, kind, recycled } in asked {
+                let Some(host) = crate::host::host() else { continue };
+                if home.strong_count() == 0 {
                     continue;
-                };
-                let n = WARM[kind].load(Relaxed);
-                match warm(&host.device, &spare.allocator, kind, n) {
-                    Ok(recycled) => work().ready[kind].push(Spare { recycled: recycled.max(spare.recycled), ..spare }),
-                    Err(e) => {
-                        // Dropped: what it holds is not known.
-                        tracing::warn!(error = %e, "command allocators: a spare could not be warmed; it is let go");
+                }
+                crate::made::at(if kind == super::COPY { "copy command allocator" } else { "command allocator" }, 0);
+                // SAFETY: plain object creation.
+                let made = unsafe { host.device.CreateCommandAllocator::<ID3D12CommandAllocator>(KINDS[kind]) }
+                    .and_then(|a| warm(&host.device, &a, kind, recycled).map(|recycled| Spare { allocator: a, recycled }));
+                match made {
+                    Ok(spare) => {
+                        if let Some(home) = home.upgrade() {
+                            home.replacing.lock().unwrap_or_else(|e| e.into_inner())[kind].push(spare);
+                        }
                     }
+                    Err(e) => tracing::warn!(error = %e, "command allocators: a replacement could not be made; the old one stays"),
                 }
             }
             for kind in want {
@@ -619,12 +636,7 @@ mod spares {
                 crate::made::at(if kind == super::COPY { "copy command allocator" } else { "command allocator" }, 0);
                 // SAFETY: plain object creation.
                 match unsafe { host.device.CreateCommandAllocator::<ID3D12CommandAllocator>(KINDS[kind]) } {
-                    Ok(a) => match warm(&host.device, &a, kind, WARM[kind].load(Relaxed)) {
-                        Ok(recycled) => work().ready[kind].push(Spare { allocator: a, recycled }),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "command allocators: a spare could not be warmed; it is let go");
-                        }
-                    },
+                    Ok(a) => work().ready[kind].push(Spare { allocator: a, recycled: 0 }),
                     Err(e) => {
                         tracing::warn!(error = %e, "command allocators: a spare could not be made; refreshing pauses");
                         std::thread::sleep(std::time::Duration::from_secs(5));
@@ -740,6 +752,7 @@ mod tests {
                 state: std::sync::Mutex::new(super::State { taken: true, ..super::State::default() }),
                 resets: std::sync::atomic::AtomicU64::new(0),
                 buffers: super::Buffers::default(),
+                replacement_asked: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
@@ -995,13 +1008,13 @@ mod tests {
                 state: Mutex::new(State { frame, ..State::default() }),
                 resets: AtomicU64::new(0),
                 buffers: super::Buffers::default(),
+                replacement_asked: std::sync::atomic::AtomicBool::new(false),
             })
         };
         let first = pooled(0);
         let first_raw = first.allocator.clone();
         let spare = make();
         let spare_raw = spare.clone();
-        spares::ready(DIRECT, spare);
         let refreshed = REFRESHED.load(Relaxed);
         free(first);
         for _ in 1..REFRESH_AFTER {
@@ -1009,8 +1022,17 @@ mod tests {
             assert_eq!(p.allocator, first_raw, "kept until {REFRESH_AFTER} resets");
             free(p);
         }
+        // At reset REFRESH_AFTER with no replacement made for it, it stays,
+        // and one is asked for (once).
         let p = home.pop(DIRECT, &FREE_COUNT).expect("back in its pool");
-        assert_eq!(p.allocator, spare_raw, "replaced by the ready one at reset {REFRESH_AFTER}");
+        assert_eq!(p.allocator, first_raw, "kept while no replacement is there");
+        assert!(p.replacement_asked.load(Relaxed), "a replacement asked for");
+        // The one made for it, warmed: it replaces it at the next reset.
+        home.replacing.lock().unwrap()[DIRECT].push(spares::Spare { allocator: spare, recycled: 3 });
+        free(p);
+        let p = home.pop(DIRECT, &FREE_COUNT).expect("back in its pool");
+        assert_eq!(p.allocator, spare_raw, "replaced by the one made for it");
+        assert_eq!(p.buffers.recycled.load(Relaxed), 3, "its command buffers counted as recycled");
         assert_eq!(REFRESHED.load(Relaxed), refreshed + 1);
         assert_eq!(p.resets.load(Relaxed), 0);
         drop(first_raw);
@@ -1229,8 +1251,8 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
     let pooled = match kept {
         Some(p) => p,
         None => {
-            // One the spares' thread made and warmed ([`spares::warm`]), or
-            // made here.
+            // One the spares' thread made ahead (making one takes
+            // milliseconds), or made here.
             let (allocator, recycled) = match spares::take(kind) {
                 Some(spare) => (spare.allocator, spare.recycled),
                 None => {
@@ -1250,6 +1272,7 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
                 state: Mutex::default(),
                 resets: AtomicU64::new(0),
                 buffers: Buffers::warmed(recycled),
+                replacement_asked: AtomicBool::new(false),
             })
         }
     };
