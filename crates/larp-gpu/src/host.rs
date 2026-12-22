@@ -6520,7 +6520,7 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 }
 
 /// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+const HELD_LATELY: usize = 32;
 
 /// Metadata accumulated during recording and read back at submission.
 /// When both are needed, take deferred before recording; never call back
@@ -33013,6 +33013,72 @@ mod initialized_host_tests {
         assert!(cell.get().is_none());
         cell.set(Some(7)).expect("set test host");
         assert_eq!(initialized(&cell), Some(&7));
+    }
+}
+
+/// The places a list keeps of the copies its draws held lately
+/// ([`HostList::hold_copy`]).
+#[cfg(test)]
+mod held_lately_tests {
+    use std::sync::Arc;
+
+    use super::pix_test_support::mock_host_list;
+    use crate::shadow::Shadow;
+
+    fn copies(n: u64) -> Vec<Arc<Shadow>> {
+        (0..n).map(|i| crate::shadow::cpu_path_tests::copy(0x20_0000_0000 + (i << 16), 0x9000_0000 + (i << 16), 1 << 16)).collect()
+    }
+
+    /// More copies than the places, held in orders that make them meet at
+    /// the same place: each list's first hold of a copy says so, every later
+    /// one does not, whether the place still names it or another copy took
+    /// the place meanwhile; a list cleared for reuse holds nothing.
+    #[test]
+    fn a_list_says_its_first_hold_of_each_copy_once() {
+        let copies = copies(100);
+        let (list, _log) = mock_host_list();
+        for c in &copies {
+            assert!(list.hold_copy(c), "first hold");
+        }
+        assert_eq!(list.deferred().copies_held.len(), copies.len());
+        for round in 0..3 {
+            for c in copies.iter().rev().chain(copies.iter().step_by(3)) {
+                assert!(!list.hold_copy(c), "round {round}: held already");
+            }
+        }
+        assert_eq!(list.deferred().copies_held.len(), copies.len(), "nothing held twice");
+        // Another list holds none of them.
+        let (other, _log) = mock_host_list();
+        for c in copies.iter().take(40) {
+            assert!(other.hold_copy(c));
+            assert!(!other.hold_copy(c));
+        }
+        // Cleared for reuse: no place names a copy, and every hold is a first again.
+        let mut evicted = Default::default();
+        list.clear(&mut evicted);
+        drop(evicted);
+        assert!(list.held_lately.iter().all(|p| p.load(std::sync::atomic::Ordering::Relaxed) == 0));
+        assert!(list.deferred().copies_held.is_empty());
+        for c in copies.iter().take(40) {
+            assert!(list.hold_copy(c), "first hold after the clear");
+            assert!(!list.hold_copy(c));
+        }
+    }
+
+    /// A place names a copy only while the list holds it: the copy cannot
+    /// be freed and its address reused by another while named.
+    #[test]
+    fn a_named_copy_is_always_one_the_list_holds() {
+        let copies = copies(200);
+        let (list, _log) = mock_host_list();
+        for c in copies.iter().chain(copies.iter().rev()) {
+            list.hold_copy(c);
+            let deferred = list.deferred();
+            for p in &list.held_lately {
+                let named = p.load(std::sync::atomic::Ordering::Relaxed);
+                assert!(named == 0 || deferred.copies_held.contains_key(&named));
+            }
+        }
     }
 }
 
