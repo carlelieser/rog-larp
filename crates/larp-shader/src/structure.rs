@@ -1251,6 +1251,11 @@ pub struct Structured {
     /// in EXEC at the branch: after the region a wave the console took past it would have
     /// lanes it does not have on the console.
     pub leaks: HashSet<usize>,
+    /// Per `v_cndmask_b32` (block, index) whose mask is a tracked lane mask: that mask
+    /// where the instruction runs (what holds in every lane reaching its block, and its
+    /// guard), where that is simpler ([`Bools::within`]). A lane that runs the select reads
+    /// the same bit of either; a lane that does not keeps its old value.
+    pub selects: HashMap<(usize, usize), Bool>,
 }
 
 impl Structured {
@@ -1671,7 +1676,7 @@ impl<'a> Lanes<'a> {
         let mut forced_cache: Map<Bool, Option<Vec<u8>>> = Map::default();
         let mut gcache: Map<(Bool, Bool), Option<Bool>> = Map::default();
         let mut bdd_seen: Set<(Bool, Bool)> = Set::default();
-        let guards = blocks
+        let guards: Vec<Vec<Option<Bool>>> = blocks
             .iter()
             .enumerate()
             .map(|(n, block)| {
@@ -1818,7 +1823,32 @@ impl<'a> Lanes<'a> {
         if !sites.is_empty() && self.b.overflow {
             return Err(TOO_LARGE);
         }
+        let mut selects = HashMap::new();
+        let mut cache: Map<(Bool, Bool), Bool> = Map::default();
+        for (n, block) in self.p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                let Fields::Valu(v) = &inst.fields else { continue };
+                if inst.name() != "v_cndmask_b32" {
+                    continue;
+                }
+                let Some(&Operand::Scalar { code, .. }) = v.src.get(2) else { continue };
+                let Some(key) = self.key(|r| inst.read(r), code) else { continue };
+                let Some(&m) = self.masks.get(&key) else { continue };
+                let care = match guards[n][i] {
+                    Some(g) => self.b.and(cond[n], g),
+                    None => cond[n],
+                };
+                let r = *cache.entry((m, care)).or_insert_with(|| self.b.within(m, care));
+                if r != m && self.b.size(r) <= self.b.size(m) {
+                    selects.insert((n, i), r);
+                }
+            }
+        }
+        if self.b.overflow {
+            return Err(TOO_LARGE);
+        }
         Ok(Structured {
+            selects,
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self
                 .masks

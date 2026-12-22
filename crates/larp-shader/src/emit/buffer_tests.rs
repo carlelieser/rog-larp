@@ -4528,6 +4528,125 @@ pub(super) mod gpu {
         );
     }
 
+    /// A console wave of 64 lanes; lanes `0..k` enter a region (`s_and_saveexec` + EXECZ
+    /// skip, each `k` an inline constant 0..=64), and with `inner` lanes `0..inner` a region
+    /// within it. There a select picks 2 or 1 by `pick`, and the lane stores the pick at byte
+    /// `4 * (lane + 1)`. With `leave`, before the store the wave ends where `s1` is not 0.
+    fn region_select_body(k: u32, inner: Option<u32>, pick: Pick, leave: bool) -> Vec<u32> {
+        const fn v_cmp_gt_v0(k: u32) -> u32 {
+            0x7C00_0000 | 0xC4 << 17 | (128 + k) // v_cmp_gt_u32 vcc, k, v0
+        }
+        let s_cselect_b64 = |sdst: u32, src0: u32, src1: u32| 0x8000_0000 | 0x0B << 23 | sdst << 16 | src1 << 8 | src0;
+        let mut select: Vec<u32> = match pick {
+            // s_cmp_eq_u32 s0, 0; s_cselect_b64 s[22:23], exec, 0; v_cndmask_b32 v7, 1, 2, s[22:23]
+            Pick::Uniform => {
+                let mut w = vec![sopc(0x06, 0, 128), s_cselect_b64(22, 126, 128)];
+                w.extend(vop3(0x101, 7, 129, 130, 22));
+                w
+            }
+            // v_cmp_lt_u32 vcc, 2, v0; v_mov_b32 v5, 2; v_cndmask_b32 v7, 1, v5, vcc
+            Pick::Lane => vec![0x7C00_0000 | 0xC1 << 17 | 130, vop1(0x001, 5, 130), host_float_tests::vop2(0x01, 7, 5, 129)],
+        };
+        if leave {
+            // s_cmp_eq_u32 s1, 0; s_cbranch_scc1 +1; s_endpgm
+            select.extend([sopc(0x06, 1, 128), sopp(0x05, 1), S_ENDPGM]);
+        }
+        // buffer_store_dword v7, v6, s[8:11], 0 offen offset:4
+        select.extend([0x38 << 26 | 0x1C << 18 | 1 << 12 | 4, 0x80 << 24 | 2 << 16 | 7 << 8 | 6]);
+        let region = |cond: u32, saved: u32, inside: Vec<u32>| {
+            let mut w = vec![v_cmp_gt_v0(cond), s_and_saveexec_vcc64(saved), s_cbranch_execz(inside.len() as u32)];
+            w.extend(inside);
+            w.push(s_or_exec64(saved));
+            w
+        };
+        let inside = match inner {
+            Some(j) => region(j, 24, select),
+            None => select,
+        };
+        // v_lshlrev_b32 v6, 2, v0
+        let mut body = vec![0x3400_0000 | 6 << 17 | 0x82];
+        body.extend(region(k, 20, inside));
+        body
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Pick {
+        /// On SCC of a root constant, through a mask of EXEC or nothing.
+        Uniform,
+        /// On a compare of the lane's id.
+        Lane,
+    }
+
+    /// A select's mask is read as the lanes that run it see it (`Structured::selects`): a
+    /// mask of EXEC-or-nothing on a uniform condition, under one or two regions of lanes,
+    /// is that condition alone, the same for every lane; a mask of a compare of the lane's
+    /// own stays the lane's. On the card each lane stores what the console stores, with the
+    /// regions entered by none, some or all lanes and the wave ending early or not.
+    #[test]
+    fn a_select_in_a_region_reads_its_mask_as_the_lanes_that_run_it_do() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, inner, pick, leave) in [
+            (5, None, Pick::Uniform, false),
+            (64, None, Pick::Uniform, false),
+            (0, None, Pick::Uniform, false),
+            (40, Some(9), Pick::Uniform, false),
+            (9, Some(40), Pick::Uniform, false),
+            (7, None, Pick::Uniform, true),
+            (20, Some(6), Pick::Uniform, true),
+            (5, None, Pick::Lane, false),
+            (40, Some(9), Pick::Lane, false),
+        ] {
+            let body = region_select_body(k, inner, pick, leave);
+            let what = format!("k={k} inner={inner:?} {pick:?} leave={leave}");
+            let native = cs_native(&body, false, test_cs_io([64, 1, 1]), true, None, 0);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+            let st = structure::structure(&p).expect("structure");
+            let cnd = p
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(b, block)| block.insts.iter().enumerate().map(move |(i, inst)| (b, i, inst)))
+                .find(|(_, _, inst)| inst.name() == "v_cndmask_b32")
+                .map(|(b, i, _)| (b, i))
+                .expect("the select");
+            let lane_atoms = |m: structure::Bool| {
+                st.bools.support(m).iter().filter(|a| !matches!(a, structure::Atom::Uniform(_))).count()
+            };
+            match pick {
+                Pick::Uniform => {
+                    let m = st.selects.get(&cnd).copied().unwrap_or_else(|| panic!("{what}: the mask is restricted"));
+                    assert_eq!(lane_atoms(m), 0, "{what}: the uniform pick reads no lane's bit");
+                }
+                Pick::Lane => {
+                    let m = st.selects.get(&cnd).copied();
+                    assert!(m.is_none_or(|m| lane_atoms(m) > 0), "{what}: the lane's compare stays the lane's");
+                }
+            }
+            let shader = build_cs_full(&body, false, test_cs_io([64, 1, 1]), true, false, None, 0, (|_| {}, |_| {}));
+            for case in [[0u32, 0, 0, 0], [1, 0, 0, 0], [0, 1, 0, 0], [3, 1, 0, 0]] {
+                let entered = |l: u32| l < k && inner.is_none_or(|j| l < j);
+                let ended = leave && case[1] != 0 && (0..64).any(entered);
+                let want: Vec<u32> = (0..64u32)
+                    .map(|l| {
+                        if !entered(l) || ended {
+                            return 0;
+                        }
+                        match pick {
+                            Pick::Uniform => if case[0] == 0 { 2 } else { 1 },
+                            Pick::Lane => if l > 2 { 2 } else { 1 },
+                        }
+                    })
+                    .collect();
+                run_on_capable_backends(device, |label, host| {
+                    let got = run_words(host, &shader, case, 65)?;
+                    assert_eq!(&got[1..], &want[..], "{label} {what} case {case:?}");
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("{e}"));
+            }
+        }
+    }
+
     /// Regression test (High #3): an escaping per-lane scalar (`s16`) driving a whole-wave
     /// `s_cbranch_scc0` around `s_mov_b32 s17, 1` must NOT let `s17_phi` enter `wave_uniform`
     /// even though both incoming values are constants and `all_lane_blocks` marks both

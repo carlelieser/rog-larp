@@ -1838,6 +1838,9 @@ struct Lower<'a> {
     /// The instruction being lowered is one of `scalars`: its VGPR operands are read as what
     /// the scalars make ([`Self::get`]).
     free_on: bool,
+    /// The (block, index) of the vector instruction being lowered: where a select's
+    /// mask is read as it is in the lanes that run it ([`Structured::selects`]).
+    valu_at: (usize, usize),
     /// The joins of `free` values, filled like the other joins: (phi, IR block, phi index).
     free_phis: Vec<(V, usize, usize)>,
     /// Lane masks (low dwords) written by a compare of `scalars.compares` lowered that way:
@@ -7457,6 +7460,7 @@ impl<'a> Lower<'a> {
             scalars,
             free: FxHashMap::default(),
             free_on: false,
+            valu_at: (usize::MAX, usize::MAX),
             free_phis: Vec::new(),
             free_bits: HashSet::new(),
             sections: HashMap::new(),
@@ -16410,6 +16414,7 @@ impl<'a> Lower<'a> {
                 .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x))),
             _ => false,
         };
+        self.valu_at = (b, i);
         let r = self.valu_op(inst, guard);
         self.free_on = false;
         self.src0 = None;
@@ -17246,7 +17251,10 @@ impl<'a> Lower<'a> {
                 if answer.is_none() {
                     self.free_on = false;
                 }
-                let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
+                // The mask as the lanes that run the select see it, where that is known.
+                let at = self.valu_at;
+                let restricted = self.x.st.selects.get(&at).copied();
+                let cond = match mask.and_then(|m| restricted.or_else(|| self.x.st.masks.get(&m).copied())) {
                     _ if answer.is_some() => answer.expect("checked"),
                     Some(m) => self.boolean(m, c)?,
                     // A mask the code holds as a number (a constant bit
