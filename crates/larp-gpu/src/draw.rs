@@ -1068,6 +1068,9 @@ struct SlotTable {
     built: Box<Built>,
 }
 
+/// The table plans per stage brought in at a bind's start ([`State::bind`]).
+const PLAN_TABLES_AHEAD: usize = 16;
+
 /// Max capacity kept per vector inside a [`Built`] across list resets.
 const BUILT_KEEP_BYTES: usize = 4 << 10;
 /// Max recycled [`Built`] boxes kept per idle [`State`].
@@ -5234,6 +5237,13 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
+        // Each stage's table plans are read where its lists are built,
+        // after the work below: brought in now, while it runs (a hint).
+        for stage in &p.stages {
+            for table_plan in stage.plan.tables.iter().take(PLAN_TABLES_AHEAD) {
+                crate::descriptor::prefetch_line(std::ptr::from_ref(&table_plan.slot).cast());
+            }
+        }
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
@@ -8047,6 +8057,12 @@ impl State {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
             built.rebuild_entries(|built, i, e| {
+                // Ahead of this entry's work: the stage entry of the next
+                // one's record, and the record of the one after it.
+                let next = |n: usize| {
+                    built.entries.get(i + n).and_then(|&e| title(e & tablefill::INDEX).map(|_| handle(e & tablefill::INDEX)))
+                };
+                crate::descriptor::prefetch_ahead(next(2), next(1));
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);

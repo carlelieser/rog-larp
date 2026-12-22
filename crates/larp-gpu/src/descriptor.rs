@@ -2144,6 +2144,35 @@ pub(crate) fn read_slot(handle: u64) -> SlotRead {
     decode_slot(read_record::<8>(handle))
 }
 
+/// Asks the processor to bring the cache line at `at` in, ahead of a read:
+/// a hint only (it neither faults nor reads, whatever `at` is).
+#[inline]
+pub(crate) fn prefetch_line(at: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch is a hint; no address makes it fault.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(at.cast());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = at;
+}
+
+/// Brings in, ahead of their reads, the record at `handle` and the
+/// [`stage`] table entry of the record now at `ahead` (read here once:
+/// a record the title rewrites meanwhile only hints at another entry).
+/// For a loop over a table's entries: the next one's entry, the one after's
+/// record, while this one's work runs.
+pub(crate) fn prefetch_ahead(handle: Option<u64>, ahead: Option<u64>) {
+    if let Some(handle) = handle {
+        prefetch_line(handle as *const u8);
+    }
+    if let Some(ahead) = ahead
+        && let Some(r) = staged_record(ahead)
+    {
+        stage::prefetch(&r);
+    }
+}
+
 /// The view named by a previously read [`Record`], without re-reading
 /// descriptor memory.
 pub(crate) fn record_view(record: Record) -> Option<View> {

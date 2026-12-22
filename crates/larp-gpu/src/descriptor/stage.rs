@@ -1202,6 +1202,21 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
     }
 }
 
+/// Asks the processor to bring in the table entry [`quick`] and [`take`]
+/// read for record `r`, ahead of them: a hint, which reads nothing and
+/// changes nothing (a record read while the title rewrites it only hints
+/// at another entry).
+pub(crate) fn prefetch(r: &Record) {
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    if let Some(e) = entry {
+        super::prefetch_line(std::ptr::from_ref(&e.key).cast());
+    }
+}
+
 /// A slot carried in a record ([`carry`]).
 struct Carried {
     index: u32,
@@ -2789,6 +2804,38 @@ mod tests {
         k.is_texture = super::super::host::is_texture_view(&view);
         k.view = view;
         kept
+    }
+
+    /// The prefetch hints read nothing they change and fault on nothing:
+    /// records of each kind, of entries in and past the tables, torn ones,
+    /// and no record at all.
+    #[test]
+    fn prefetch_hints_are_harmless_for_any_record() {
+        for generation in [0u32, 1, PLACED << KIND_SHIFT | 5, MIP << KIND_SHIFT | 5, u32::MAX] {
+            for i in [0u32, 1, 4096, u32::MAX] {
+                let r = Record { i, generation, carried: [i, generation, 0, ENTRY, 0xDEAD] };
+                let before = (r.i, r.generation, r.carried);
+                prefetch(&r);
+                assert_eq!((r.i, r.generation, r.carried), before);
+            }
+        }
+        // Slots as the title's heaps lay them: 32 bytes on a 32-byte boundary.
+        #[repr(C, align(32))]
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        struct Slot([u32; 8]);
+        let records = [
+            Slot([0; 8]),
+            Slot([super::super::VIEW_TAG, 7, 0, 0, 0, 0, 0, 0]),
+            Slot([super::super::VIEW_TAG, u32::MAX, PLACED << KIND_SHIFT, 1, 2, 0, ENTRY, 3]),
+        ];
+        let copy = records;
+        for at in &records {
+            let handle = at.0.as_ptr() as u64;
+            super::super::prefetch_ahead(Some(handle), Some(handle));
+        }
+        super::super::prefetch_ahead(None, None);
+        super::super::prefetch_ahead(Some(0), None);
+        assert_eq!(records, copy, "nothing written");
     }
 
     /// A taken kept view answers whether it is of a texture as the view
