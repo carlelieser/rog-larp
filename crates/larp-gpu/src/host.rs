@@ -247,6 +247,15 @@ pub(crate) struct Host {
     /// on the graphics queue ([`Host::scope_barrier`]), each with the value of
     /// that queue's fence past which its last call has run.
     scope_barriers: Mutex<Vec<(ID3D12CommandList, u64)>>,
+    /// Title submissions held for the next call to the graphics queue
+    /// ([`join`]): their signals, behind the lists held in `ahead`. Taken
+    /// and put during a graphics turn only; `join_moved` wakes the thread
+    /// that sends them when due ([`Host::join_watch`]).
+    join: Mutex<join::Join>,
+    join_moved: std::sync::Condvar,
+    /// The last value signalled on the graphics queue's fence by a call to
+    /// the queue (`signalled` counts the held ones too).
+    issued: std::sync::atomic::AtomicU64,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
@@ -937,6 +946,23 @@ struct PreSend {
 /// are (for the process).
 static SCOPE_BARRIER_ALLOCATORS: Mutex<Vec<ID3D12CommandAllocator>> = Mutex::new(Vec::new());
 
+/// Held title submissions sent, since the start, by [`join::Why`].
+static JOINS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// `n` held title submissions sent for `why`; the counts said at powers of
+/// two of their total.
+fn join_count(why: join::Why, n: usize) {
+    JOINS[why as usize].fetch_add(n as u64, Ordering::Relaxed);
+    let c: [u64; 4] = std::array::from_fn(|k| JOINS[k].load(Ordering::Relaxed));
+    let total: u64 = c.iter().sum();
+    if (total.saturating_sub(n as u64)..total).any(|t| (t + 1).is_power_of_two()) {
+        tracing::info!(
+            call = c[0], observed = c[1], card = c[2], time = c[3],
+            "graphics queue: title submissions held and sent with the next call, by what sent them, since the start"
+        );
+    }
+}
+
 /// Execution scopes ended by a barrier list in place of a call, since the
 /// start ([`Host::scope_barrier`]).
 static SCOPES_JOINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1593,6 +1619,7 @@ impl Spans {
 }
 
 mod copy_stream;
+mod join;
 mod scopes;
 
 /// The copies `copies` in the order they were taken, as the copy
@@ -6385,6 +6412,9 @@ fn create() -> windows::core::Result<Host> {
             graphics_turn: GraphicsTurn::default(),
             ahead: Mutex::default(),
             scope_barriers: Mutex::default(),
+            join: Mutex::default(),
+            join_moved: std::sync::Condvar::new(),
+            issued: std::sync::atomic::AtomicU64::new(0),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -14870,6 +14900,10 @@ fn relay_worker() {
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
             Err((queue, target)) => {
+                // A held signal goes to the queue before the relay waits for it ([`join`]).
+                if queue == crate::queues::GRAPHICS {
+                    host.release_held(target);
+                }
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
@@ -18354,6 +18388,10 @@ impl Host {
         if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
             return false;
         }
+        // A wait for a held signal of the graphics queue: it goes there first ([`join`]).
+        if crate::queues::other(queue) == crate::queues::GRAPHICS {
+            self.release_held(value);
+        }
         // SAFETY: our queue and the other queue's fence, at a committed value
         // already signalled on that queue or guaranteed to be signalled (else
         // fail-closed) without reacquiring `submitted` or `waited`.
@@ -18489,6 +18527,9 @@ impl Host {
         // SAFETY: our queue and its fence.
         self.with_queue_before(queue, before, |q| unsafe { q.Signal(&self.fences[queue], value) })?;
         self.signalled[queue].store(value, Ordering::Release);
+        if queue == crate::queues::GRAPHICS {
+            self.issued.store(value, Ordering::Release);
+        }
         self.card_sent_at(queue, value);
         Ok(value)
     }
@@ -18526,6 +18567,20 @@ impl Host {
                         true => std::mem::take(&mut *self.ahead.lock().unwrap_or_else(|e| e.into_inner())),
                         false => Vec::new(),
                     };
+                    // Held title lists end with a title list: what vkd3d-proton
+                    // puts between two calls goes between them and this call's
+                    // ([`join`]); with no barrier list, they go in a call of their own.
+                    if graphics && self.join.lock().unwrap_or_else(|e| e.into_inner()).open() {
+                        match self.scope_barrier() {
+                            Some(b) => held.push(b),
+                            None => {
+                                // SAFETY: closed lists and our queue.
+                                unsafe { q.ExecuteCommandLists(&held) };
+                                held.clear();
+                            }
+                        }
+                        self.join.lock().unwrap_or_else(|e| e.into_inner()).lists_taken();
+                    }
                     let call = if held.is_empty() {
                         call
                     } else {
@@ -18617,7 +18672,7 @@ impl Host {
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         groups_from(lists, first, ends, |group, base, last| {
             if last {
-                return self.send_lists(submitted, queue, group, scopes, base);
+                return self.send_lists_or_hold(submitted, queue, group, scopes, base);
             }
             crate::cardzones::sending(self, queue);
             self.execute_scoped(queue, group, scopes, base);
@@ -18747,6 +18802,8 @@ impl Host {
     /// wait behind these mappings via `signal_copies` / `behind_copies`.
     pub(crate) fn geometry_tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         if unmaps {
+            // The copy queue waits below for the graphics queue's last value: held, it goes there first ([`join`]).
+            self.release_held(self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire));
             for q in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
                 let target = self.signalled[q].load(Ordering::Acquire);
                 if target > 0 {
@@ -19180,13 +19237,146 @@ impl Host {
     /// The lists held for the graphics queue go there now, in a call of
     /// their own. During a graphics turn.
     fn send_held(&self) {
+        self.send_held_for(join::Why::Call);
+    }
+
+    /// [`Host::send_held`], and the signals of the title submissions held
+    /// behind those lists ([`join`]), in order: counted for `why`.
+    fn send_held_for(&self, why: join::Why) {
         let held = std::mem::take(&mut *self.ahead.lock().unwrap_or_else(|e| e.into_inner()));
+        let signals = self.join.lock().unwrap_or_else(|e| e.into_inner()).take();
         if !held.is_empty() {
             ahead::count(ahead::Count::Alone, 1);
             // SAFETY: closed lists and our queue.
             crate::heapfeed::settle();
             unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&held) };
         }
+        if signals.is_empty() {
+            return;
+        }
+        let queue = crate::queues::GRAPHICS;
+        for &value in &signals {
+            // SAFETY: our queue and its fence; the values rise, as they were given.
+            if let Err(e) = unsafe { self.queues[queue].Signal(&self.fences[queue], value) } {
+                fail(format_args!("a held submission's signal could not be sent ({e})"));
+            }
+            self.issued.store(value, Ordering::Release);
+            self.card_sent_at(queue, value);
+        }
+        join_count(why, signals.len());
+    }
+
+    /// Sends what is held for the graphics queue, in a graphics turn of its
+    /// own, where a wait for `value` of its fence would wait for a held
+    /// signal ([`join::Join::holds_value`]): before a wait for it is put on
+    /// another queue or made on the CPU. Not in a graphics turn.
+    fn release_held(&self, value: u64) {
+        let holds = self.join.lock().unwrap_or_else(|e| e.into_inner()).holds_value(value);
+        if holds {
+            with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || self.send_held_for(join::Why::Observed));
+        }
+    }
+
+    /// A title submission's `lists` (from place `base` of its own, with the
+    /// cuts of `scopes`) and the signal behind them, as [`Host::send_lists`]
+    /// does, or held for the next call to the graphics queue while the card
+    /// is behind ([`join`]): the value either way.
+    fn send_lists_or_hold(
+        &self,
+        submitted: &mut [u64; 2],
+        queue: usize,
+        lists: &[Option<ID3D12CommandList>],
+        scopes: &scopes::Scopes,
+        base: usize,
+    ) -> windows::core::Result<u64> {
+        let graphics = crate::queues::GRAPHICS;
+        let barriers = scopes.barriers_within(base, lists.len());
+        if queue != graphics || lists.is_empty() || !ahead::holds() || !join::on() || barriers.is_none() {
+            return self.send_lists(submitted, queue, lists, scopes, base);
+        }
+        let held = with_graphics_turn(&self.graphics_turn, graphics, || {
+            let mut join = self.join.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: a plain query.
+            let done = unsafe { self.fences[graphics].GetCompletedValue() };
+            if !join::may_hold(join.held(), done, self.issued.load(Ordering::Acquire)) {
+                return false;
+            }
+            // Every barrier list it takes, made before anything is held: one
+            // behind the lists held already, one at each cut within.
+            let need = barriers.unwrap_or(0) + usize::from(join.open());
+            let mut made: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(need);
+            for _ in 0..need {
+                match self.scope_barrier() {
+                    Some(b) => made.push(b),
+                    None => return false,
+                }
+            }
+            let mut ahead = self.ahead.lock().unwrap_or_else(|e| e.into_inner());
+            if join.open() {
+                ahead.push(made.pop().flatten());
+            }
+            // (One the cuts did not take goes back unused: its value is reached all the same.)
+            scopes.execute_joined(lists, base, || made.pop(), |call| ahead.extend_from_slice(call));
+            crate::cardzones::sending(self, graphics);
+            submitted[graphics] += 1;
+            let value = submitted[graphics];
+            join.hold(value, std::time::Instant::now());
+            self.signalled[graphics].store(value, Ordering::Release);
+            true
+        });
+        if !held {
+            return self.send_lists(submitted, queue, lists, scopes, base);
+        }
+        crate::queues::sent(queue, false);
+        self.join_watch();
+        self.join_moved.notify_one();
+        Ok(submitted[graphics])
+    }
+
+    /// Starts, once, the thread that sends what is held for the graphics
+    /// queue when it is due ([`join::Join::due`]): when the card starts the
+    /// last submission sent ahead of it, or [`join::HOLD_MOST`] after the
+    /// first was held.
+    fn join_watch(&self) {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let spawned = std::thread::Builder::new().name("larp-join".into()).spawn(|| {
+                let Some(host) = host() else { return };
+                // SAFETY: a plain event of this thread's own.
+                let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+                    fail(format_args!("no event for the thread that sends held submissions"));
+                };
+                let graphics = crate::queues::GRAPHICS;
+                loop {
+                    let step = {
+                        let mut join = host.join.lock().unwrap_or_else(|e| e.into_inner());
+                        while join.held() == 0 {
+                            join = host.join_moved.wait(join).unwrap_or_else(|e| e.into_inner());
+                        }
+                        // SAFETY: a plain query.
+                        let done = unsafe { host.fences[graphics].GetCompletedValue() };
+                        join.due(std::time::Instant::now(), done, host.issued.load(Ordering::Acquire))
+                    };
+                    match step {
+                        Ok(why) => with_graphics_turn(&host.graphics_turn, graphics, || host.send_held_for(why)),
+                        Err((left, reach)) => {
+                            let ms = (left.as_micros().div_ceil(1000) as u32).max(1);
+                            // SAFETY: the host's fence and this thread's event.
+                            unsafe {
+                                if host.fences[graphics].SetEventOnCompletion(reach, event).is_ok() {
+                                    WaitForSingleObject(event, ms);
+                                } else {
+                                    std::thread::sleep(left);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            if let Err(e) = spawned {
+                fail(format_args!("no thread to send held submissions ({e})"));
+            }
+        });
     }
 
     /// Closes `list`, an open list of the layer's own that goes to the
@@ -19198,7 +19388,19 @@ impl Host {
         if ahead::holds() {
             let list = ahead::close(list)?;
             with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || {
+                // Behind a held title submission's lists, what vkd3d-proton puts
+                // between two calls goes first ([`join`]); with no barrier list,
+                // what is held goes to the queue now.
+                let open = self.join.lock().unwrap_or_else(|e| e.into_inner()).open();
+                if open {
+                    match self.scope_barrier() {
+                        Some(b) => self.ahead.lock().unwrap_or_else(|e| e.into_inner()).push(b),
+                        None => self.send_held_for(join::Why::Call),
+                    }
+                }
                 self.ahead.lock().unwrap_or_else(|e| e.into_inner()).push(Some(list));
+                // (it ends with that barrier itself, `ahead::close`)
+                self.join.lock().unwrap_or_else(|e| e.into_inner()).lists_taken();
             });
             return Ok(());
         }
@@ -19331,6 +19533,9 @@ impl Host {
                 .or_else(|_| queue.Signal(&self.fences[graphics], mark));
             (caller, host)
         };
+        if host.is_ok() {
+            self.issued.store(mark, Ordering::Release);
+        }
         drop(turn);
         if let Err(error) = host {
             fail(format_args!("frame generation: graphics fence signal failed after retry ({error})"));

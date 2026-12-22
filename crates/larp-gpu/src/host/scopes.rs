@@ -94,6 +94,24 @@ impl Scopes {
         self.copyback(lists, list, sources);
     }
 
+    /// For `lists` from place `base` of the submission's, `len` of them, as
+    /// one run of lists with barrier lists at its cuts
+    /// ([`Scopes::execute_joined`]): how many barriers that takes, or None
+    /// where a cut inside them must be a call.
+    pub(super) fn barriers_within(&self, base: usize, len: usize) -> Option<usize> {
+        let mut n = 0;
+        for &(cut, joinable) in &self.cuts {
+            let at = cut.saturating_sub(base);
+            if cut > base && at < len {
+                if !joinable {
+                    return None;
+                }
+                n += 1;
+            }
+        }
+        Some(n)
+    }
+
     #[cfg(test)]
     pub(super) fn execute<T: Clone>(&self, lists: &[T], base: usize, call: impl FnMut(&[T])) {
         self.execute_joined(lists, base, || None, call);
@@ -222,6 +240,22 @@ mod tests {
         assert_eq!(joined(&scopes, &lists, 0, false), vec![vec!["a", "b"], vec!["c"], vec!["d"]]);
         // from place 2 on: the cut at 2 is at the start, nothing goes ahead of it
         assert_eq!(joined(&scopes, &lists[2..], 2, true), vec![vec!["c", "|", "d"]]);
+    }
+
+    #[test]
+    fn the_barriers_within_a_run_are_its_joinable_cuts() {
+        let mut scopes = Scopes::default();
+        scopes.title(0, [(7, [false; 2])]);
+        scopes.title(1, [(7, [true, false])]);
+        scopes.title(2, [(7, [true, false])]);
+        assert_eq!(scopes.barriers_within(0, 3), Some(2));
+        assert_eq!(scopes.barriers_within(1, 2), Some(1), "the cut at its start is not within");
+        assert_eq!(scopes.barriers_within(0, 1), Some(0));
+        let mut rr = Scopes::default();
+        rr.title_with_rr(0, [(7, [false; 2])], false, true);
+        let mut lists = vec!["a"];
+        rr.rr_prelude(&mut lists, "convert", &[(9, false, false)]);
+        assert_eq!(rr.barriers_within(0, 2), None, "a cut for the guides is a call");
     }
 
     #[test]
