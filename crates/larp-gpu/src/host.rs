@@ -24344,6 +24344,10 @@ impl Meter {
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (now, 0, drawn);
         crate::vramtrace::second();
+        // The layer's CPU times alone (`LARP_CPU_TIMES`): reported with this line.
+        if crate::cardzones::cpu_only() {
+            crate::framewaits::report(frames);
+        }
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames

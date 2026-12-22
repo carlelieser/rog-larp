@@ -188,7 +188,7 @@ fn charge(open: &mut [(Place, std::time::Instant)], now: std::time::Instant) {
 
 /// Opens `place` for the CPU timing (inside whatever is open): true when timed.
 fn time_open(place: Place) -> bool {
-    if !crate::cardzones::times() {
+    if !crate::cardzones::cpu_times() {
         return false;
     }
     time_open_at(place, std::time::Instant::now());
@@ -222,7 +222,7 @@ fn time_close_at(now: std::time::Instant) {
 
 /// The innermost timed place moves on to stage `place` (`to`).
 fn time_to(place: Place) {
-    if !crate::cardzones::times() {
+    if !crate::cardzones::cpu_times() {
         return;
     }
     time_to_at(place, std::time::Instant::now());
@@ -254,7 +254,7 @@ pub(crate) fn prelude_recorded() {
 /// `frames` frames: each place's and stage's own ms and how often it began,
 /// heaviest first.
 pub(crate) fn report(frames: f64) {
-    if !crate::cardzones::times() || frames <= 0.0 {
+    if !crate::cardzones::cpu_times() || frames <= 0.0 {
         return;
     }
     let mut rows: Vec<(u64, u64, &str)> = OWN

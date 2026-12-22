@@ -99,7 +99,7 @@ mod tests {
         let queue = Mutex::new(Queue { held: VecDeque::new() });
         let gone = Arc::new(AtomicUsize::new(0));
         let order = Arc::new(Mutex::new(Vec::new()));
-        struct Named(u32, Arc<Mutex<Vec<u32>>>, Dropped);
+        struct Named(u32, Arc<Mutex<Vec<u32>>>, #[allow(dead_code)] Dropped);
         impl Drop for Named {
             fn drop(&mut self) {
                 self.1.lock().unwrap().push(self.0);
