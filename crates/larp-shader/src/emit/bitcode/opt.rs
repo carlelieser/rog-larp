@@ -1615,7 +1615,6 @@ impl Module {
     /// masked: a select it leaves is one no host changes ([`Self::select_is_kept`]), or one
     /// whose zero's sign nothing sees.
     fn zero_tests_as_least_size(&mut self) -> bool {
-        let b_of = |m: &Self, i: u32| m.blocks.iter().position(|blk| blk.body.contains(&i));
         let zero_test = |m: &Self, c: V| -> Option<V> {
             let V::Inst(i) = c else { return None };
             let Op::Cmp(pred::OEQ, x, y) = m.insts[i as usize].op else { return None };
@@ -1629,49 +1628,10 @@ impl Module {
             }
         };
         let float = |m: &Self, v: V| m.types[m.type_of(v).0 as usize] == TypeDef::Float;
-        // How many instructions read each value (for the masked form below).
-        let mut uses: FxHashMap<V, u32> = FxHashMap::default();
-        for block in &self.blocks {
-            for &i in &block.body {
-                for_each_operand(&self.insts[i as usize].op, |v| *uses.entry(v).or_default() += 1);
-            }
-        }
-        let once = |v: V| uses.get(&v).copied() == Some(1);
         // (select, its block, the factors)
         let mut found: Vec<(u32, usize, V, V)> = Vec::new();
         for (b, block) in self.blocks.iter().enumerate() {
             for &i in &block.body {
-                // The masked form, `bits(a * b) & ((a == 0 || b == 0) ? 0 : !0)`
-                // (`masked_bits`): no host makes one instruction of it, so the least size
-                // is worth it only where it takes both compares and their `or` away (two
-                // instructions and a lane mask for three and two masks): where nothing
-                // else reads them.
-                if let Op::Bin(Bin::And, x, y) = self.insts[i as usize].op {
-                    for (bits, mask) in [(x, y), (y, x)] {
-                        let V::Inst(m) = mask else { continue };
-                        let Op::Select(c, none, all) = self.insts[m as usize].op else { continue };
-                        if self.int_value(none) != Some(0) || !self.int_value(all).is_some_and(|k| k as u32 == u32::MAX) {
-                            continue;
-                        }
-                        let Some((_, a, bb)) = self.product_of_bits(bits) else { continue };
-                        let V::Inst(ci) = c else { continue };
-                        let Op::Bin(Bin::Or, zx, zy) = self.insts[ci as usize].op else { continue };
-                        let (Some(p), Some(q)) = (zero_test(self, zx), zero_test(self, zy)) else { continue };
-                        if (p == a && q == bb || p == bb && q == a)
-                            && a != bb
-                            && float(self, a)
-                            && float(self, bb)
-                            && once(c)
-                            && once(zx)
-                            && once(zy)
-                            && once(mask)
-                            && !found.iter().any(|f| f.0 == m)
-                        {
-                            found.push((m, b_of(self, m).unwrap_or(b), a, bb));
-                        }
-                    }
-                    continue;
-                }
                 let Op::Select(c, t, f) = self.insts[i as usize].op else { continue };
                 let none = self.int_value(t).or_else(|| self.float_k(t).map(|k| i64::from(k.to_bits())));
                 if none != Some(0) {
@@ -9916,73 +9876,6 @@ mod tests {
             };
             assert_eq!(selects.iter().filter(|&&c| least_size_test(c)).count(), 2);
             assert!(matches!(selects[2], V::Inst(i) if matches!(m.insts[i as usize].op, Op::Cmp(pred::OLT, ..))));
-            m.write();
-        }
-    }
-
-    /// [`Module::zero_tests_as_least_size`] on legacy products under an integer mask
-    /// (`bits(a * b) & ((a == 0 || b == 0) ? 0 : !0)`, factors no host proves finite and no
-    /// zero, so the mask stays): the condition becomes `min(|a|, |b|) == 0` where nothing else
-    /// reads its compares or their `or`, and stays as written where another product shares a
-    /// compare.
-    #[test]
-    fn masked_legacy_zero_tests_become_one_compare_where_nothing_else_reads_them() {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                crate::emit::lower::TEST_LEAST_SIZE_ZERO_TESTS.set(None);
-            }
-        }
-        let _reset = Reset;
-        let build = |on: bool| {
-            crate::emit::lower::TEST_LEAST_SIZE_ZERO_TESTS.set(Some(on));
-            let mut k = kit();
-            let i32t = k.m.int(32);
-            let f32t = k.m.float();
-            let ks: Vec<V> = (0..5).map(|n| k.m.i32(n)).collect();
-            // integers' values: finite, and zero for a zero word
-            let number = |k: &mut Kit, at| {
-                let x = k.m.call(k.b, k.reads, vec![ks[0], at]);
-                k.m.cast(k.b, Cast::UiToFp, x, f32t)
-            };
-            let (a, b, c, d, e) =
-                (number(&mut k, ks[0]), number(&mut k, ks[1]), number(&mut k, ks[2]), number(&mut k, ks[3]), number(&mut k, ks[4]));
-            let (f0, none, all) = (k.m.f32(0), k.m.i32(0), k.m.i32(u32::MAX));
-            let masked = |k: &mut Kit, za: V, zb: V, x: V, y: V| {
-                let z = k.m.bin(k.b, Bin::Or, za, zb);
-                let mask = k.m.select(k.b, z, none, all);
-                let p = k.m.bin(k.b, Bin::Mul, x, y);
-                let bits = k.m.cast(k.b, Cast::Bitcast, p, i32t);
-                k.m.bin(k.b, Bin::And, bits, mask)
-            };
-            // a * b alone; c * d and c * e share `c == 0`
-            let (za, zb) = (k.m.cmp(k.b, pred::OEQ, a, f0), k.m.cmp(k.b, pred::OEQ, b, f0));
-            let (zc, zd, ze) = (k.m.cmp(k.b, pred::OEQ, c, f0), k.m.cmp(k.b, pred::OEQ, d, f0), k.m.cmp(k.b, pred::OEQ, e, f0));
-            let ab = masked(&mut k, za, zb, a, b);
-            let cd = masked(&mut k, zc, zd, c, d);
-            let ce = masked(&mut k, zc, ze, c, e);
-            k.m.call(k.b, k.writes, vec![ab, cd]);
-            k.m.call(k.b, k.writes, vec![ce, ce]);
-            k.m.terminate(k.b, Term::Ret);
-            k.m.optimise(ALL);
-            k.m
-        };
-        let named = |m: &Module, f: u32| m.funcs[f as usize].name.clone();
-        for on in [false, true] {
-            let m = build(on);
-            let ops: Vec<&Op> = m.blocks[0].body.iter().map(|&i| &m.insts[i as usize].op).collect();
-            let ors = ops.iter().filter(|o| matches!(o, Op::Bin(Bin::Or, ..))).count();
-            let least = ops
-                .iter()
-                .filter(|o| matches!(o, Op::Call(f, args) if named(&m, *f) == "dx.op.binary.f32" && m.int_value(args[0]) == Some(36)))
-                .count();
-            let ands = ops.iter().filter(|o| matches!(o, Op::Bin(Bin::And, ..))).count();
-            assert_eq!(ands, 3, "on={on}: the three masks stay");
-            if on {
-                assert_eq!((ors, least), (2, 1), "on: a * b's test is one least size; c's shared compare keeps its `or`s");
-            } else {
-                assert_eq!((ors, least), (3, 0), "off: the compares as written");
-            }
             m.write();
         }
     }

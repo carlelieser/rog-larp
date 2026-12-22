@@ -6554,44 +6554,6 @@ pub(super) mod gpu {
         }
     }
 
-    /// The masked form of a legacy product (factors no host proves finite and no zero, here
-    /// two integers' values: the mask stays) with its zero test as one compare of the least
-    /// size and as written: the same bits, +0 wherever a factor is a zero.
-    #[test]
-    fn masked_legacy_mul_least_size_zero_test_gives_the_same_bits() {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                crate::emit::lower::TEST_LEAST_SIZE_ZERO_TESTS.set(None);
-            }
-        }
-        let _reset = Reset;
-        let body = [
-            vop1(0x006, 3, vgpr(1)), // v_cvt_f32_u32 v3, v1
-            vop1(0x006, 4, vgpr(2)), // v_cvt_f32_u32 v4, v2
-            host_float_tests::vop2(0x07, 0, 4, 256 + 3), // v_mul_legacy_f32 v0, v3, v4
-        ];
-        let values = [0u32, 1, 2, 3, 0x7fff_ffff, 0x8000_0000, u32::MAX, 12345];
-        let cases: Vec<[u32; 4]> =
-            values.iter().flat_map(|&a| values.iter().map(move |&b| [a, b, 0, 0])).collect();
-        let run = |on: bool| {
-            crate::emit::lower::TEST_LEAST_SIZE_ZERO_TESTS.set(Some(on));
-            host_float_tests::eval_shader(0, &body, &cases)
-        };
-        let (off, on) = (run(false), run(true));
-        assert_eq!(off.len(), on.len());
-        for ((backend, a), (_, b)) in off.iter().zip(&on) {
-            assert_eq!(a, b, "{backend}: least size and as written");
-            for (case, &got) in cases.iter().zip(a) {
-                if case[0] == 0 || case[1] == 0 {
-                    assert_eq!(got, 0, "{backend} {case:?}: +0 where a factor is a zero");
-                } else {
-                    assert_eq!(got, (case[0] as f32 * case[1] as f32).to_bits(), "{backend} {case:?}");
-                }
-            }
-        }
-    }
-
     /// [`crate::emit::bitcode::Module::zero_tests_as_least_size`] gives the bits the compares
     /// as written give, on the host: two raw factors (the select stays on every host), every
     /// pair of zeros, NaNs, infinities, denormals and ordinary values, with and without it.
