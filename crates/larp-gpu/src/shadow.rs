@@ -3372,6 +3372,19 @@ impl Shadow {
         self.owned && self.uploaded.is_none() && !self.fed
     }
 
+    /// A copy of title memory `[start, start + len)` whose bytes the CPU
+    /// writes in place at `direct`, as [`Shadow::fed_copy`]'s on a card that
+    /// shares the PC's memory, on a mock buffer (no device).
+    #[cfg(test)]
+    pub(crate) fn test_in_place(start: u64, len: u64, direct: *mut u8) -> Arc<Shadow> {
+        let buffer = crate::host::pix_test_support::mock_resource_at(0x40_0000_0000);
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), start, len);
+        shadow.owned = true;
+        shadow.fed = true;
+        shadow.direct = direct;
+        Arc::new(shadow)
+    }
+
     #[cfg(test)]
     pub(crate) fn test_fed(bytes: &'static [u8]) -> Arc<Shadow> {
         Arc::new(Self::fed_copy(bytes.as_ptr() as u64, bytes.len() as u64).unwrap())
@@ -5474,6 +5487,12 @@ fn owned_upload_held(
 ) {
     let len = shadow.len;
     let Some(data) = piece.as_ref().map(|p| p.data).or_else(|| shadow.direct()) else { return };
+    // Written in place: behind every copy of the fed heap handed off before
+    // (`crate::heapfeed::settle`), should this copy's memory be the fed
+    // heap's card buffer, so that the later write lands later.
+    if piece.is_none() {
+        crate::heapfeed::settle();
+    }
     // SAFETY: the upload memory's mapping, or the copy's own, `len` bytes at
     // least, written under the lock alone.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
@@ -8201,6 +8220,7 @@ mod direct_tests {
                 host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &memory, None).unwrap();
             list.CopyBufferRegion(&back, 0, buffer, 0, len as u64);
             list.Close().unwrap();
+            crate::heapfeed::settle();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             queue.Signal(&fence, 1).unwrap();

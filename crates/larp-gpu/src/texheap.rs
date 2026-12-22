@@ -1996,6 +1996,7 @@ mod tests {
                 }
                 cmd_list.Close().expect("close list");
                 let list: ID3D12CommandList = cmd_list.cast().expect("cast list");
+                crate::heapfeed::settle();
                 cmd_queue.ExecuteCommandLists(&[Some(list)]);
                 fence_val += 1;
                 cmd_queue.Signal(&fence, fence_val).expect("signal fence");

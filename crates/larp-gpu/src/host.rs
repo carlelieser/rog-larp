@@ -4965,6 +4965,7 @@ fn early_feed_versions_survive_a_delayed_graphics_read_body() {
             h.behind_copies(queue);
             h.with_queue(queue, |q| {
                 q.Wait(&gate, version).unwrap();
+                crate::heapfeed::settle();
                 q.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
                 q.Signal(&done, version).unwrap();
             });
@@ -15396,6 +15397,7 @@ impl Host {
         };
         // SAFETY: our queue, a closed list and our fence.
         let signalled = unsafe {
+            crate::heapfeed::settle();
             self.mip_queue.ExecuteCommandLists(&[Some(command)]);
             self.mip_queue.Signal(&self.mip_fence, value)
         };
@@ -15648,6 +15650,7 @@ impl Host {
                             emit_run(&list, r_idx, &mut local);
                         }
                         list.Close()?;
+                        crate::heapfeed::settle();
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })
@@ -15675,6 +15678,7 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, r_idx, &mut local);
                     list.Close()?;
+                    crate::heapfeed::settle();
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })
@@ -16273,6 +16277,7 @@ impl Host {
         // reservation must also finish before SubmitStart.
         let _start = SubmitStartPending::enter();
         // SAFETY: a closed list and our queue.
+        crate::heapfeed::settle();
         crate::submitzones::host(|| self.with_queue(crate::queues::GRAPHICS, |q| unsafe { q.ExecuteCommandLists(&list) }));
         PRE_SENDS[1].fetch_add(1, Ordering::Relaxed);
         pre.sent(number);
@@ -16918,6 +16923,7 @@ impl Host {
                 }
                 list.Close()?;
                 self.with_queue(crate::queues::GRAPHICS, |graphics| -> windows::core::Result<()> {
+                    crate::heapfeed::settle();
                     graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
                     graphics.Signal(fence, sent)
                 })?;
@@ -17079,6 +17085,7 @@ impl Host {
                     crate::queues::WHY_SEND,
                 );
                 self.with_queue(crate::queues::GRAPHICS, |graphics| -> windows::core::Result<()> {
+                    crate::heapfeed::settle();
                     graphics.ExecuteCommandLists(&lists);
                     graphics.Signal(&fence, sent)
                 })?;
@@ -17520,6 +17527,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    crate::heapfeed::settle();
                     let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
@@ -17763,6 +17771,7 @@ impl Host {
                         &held
                     };
                     // SAFETY: closed lists and our queue.
+                    crate::heapfeed::settle();
                     unsafe { q.ExecuteCommandLists(call) };
                 },
             );
@@ -18342,6 +18351,7 @@ impl Host {
         if !held.is_empty() {
             ahead::count(ahead::Count::Alone, 1);
             // SAFETY: closed lists and our queue.
+            crate::heapfeed::settle();
             unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&held) };
         }
     }
@@ -18363,6 +18373,7 @@ impl Host {
         unsafe {
             list.Close()?;
             let cmd: ID3D12CommandList = list.cast()?;
+            crate::heapfeed::settle();
             self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
         }
         Ok(())
@@ -18435,6 +18446,7 @@ impl Host {
                     work.start();
                 }
             }, |queue| unsafe {
+                crate::heapfeed::settle();
                 queue.ExecuteCommandLists(&[Some(cmd)]);
                 queue.Signal(fence, value)
             });
@@ -18479,6 +18491,7 @@ impl Host {
         // SAFETY: closed list, caller fence and host fence are live. Our turn
         // excludes Present and higher queue marks without holding a mutex.
         let (caller, host) = unsafe {
+            crate::heapfeed::settle();
             queue.ExecuteCommandLists(&[Some(cmd)]);
             let caller = queue.Signal(fence, value);
             let host = queue.Signal(&self.fences[graphics], mark)

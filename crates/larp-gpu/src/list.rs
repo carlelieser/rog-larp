@@ -7094,6 +7094,7 @@ mod spec_guard_tests {
                         .Close()
                         .expect("close copy command list");
                     let cmd: ID3D12CommandList = copy_cmd.cast().expect("cast to ID3D12CommandList");
+                    crate::heapfeed::settle();
                     copy_queue.ExecuteCommandLists(&[Some(cmd)]);
                     copy_queue.Signal(&copy_fence, 1).expect("signal copy fence");
                     copy_fence

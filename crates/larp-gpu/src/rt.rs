@@ -6998,6 +6998,7 @@ mod helper_shader_gpu_tests {
                 list.Close().unwrap();
 
                 let cmd: ID3D12CommandList = windows::core::Interface::cast(&list).unwrap();
+                crate::heapfeed::settle();
                 queue.ExecuteCommandLists(&[Some(cmd)]);
                 fence_val += 1;
                 queue.Signal(&fence, fence_val).unwrap();
@@ -7171,6 +7172,7 @@ mod helper_shader_gpu_tests {
                 }
                 multi_list.Close().unwrap();
                 let cmd: ID3D12CommandList = windows::core::Interface::cast(&multi_list).unwrap();
+                crate::heapfeed::settle();
                 multi_queue.ExecuteCommandLists(&[Some(cmd)]);
                 multi_fence_val += 1;
                 multi_queue.Signal(&multi_fence, multi_fence_val).unwrap();
