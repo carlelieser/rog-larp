@@ -7296,10 +7296,13 @@ pub(super) mod gpu {
             // byte 0 or 16) or a slot's raw view from its start (slot 0): each read at its
             // immediate offset past where they begin (the base the translation clamps to
             // 2^31 - 1 so the host folds the offset into the load).
+            // A word whose units pass 2^27 (bytes past 2^31, past any heap view) reads
+            // past the view's end: zeros (`src_dword` past its data).
             for (word, base) in [
                 (super::super::CONSTANTS_IN_HEAP | 1, 16u32),
                 (super::super::CONSTANTS_IN_HEAP, 0),
                 (0, 0),
+                (super::super::CONSTANTS_IN_HEAP | 0x0800_0001, 1 << 20),
             ] {
                 let case = format!("{label} constants word {word:#x}");
                 let (out, sentinel) = run_p3c1(&host, &constants_reading, &[word, 1], &poison_t253, 0, 0)

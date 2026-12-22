@@ -15393,9 +15393,20 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let zero = self.s.m.i32(0);
-        let (in_heap, slot, offset) = self.in_heap(entry);
+        let (in_heap, slot, _) = self.in_heap(entry);
+        // The 16-byte units of the word (the low 28 bits, `in_heap`'s offset), clamped
+        // before the shift: `at` stays a multiple of 16 the host compiler sees (rows of
+        // the constants load as one 16-byte read), and below 2^31 (see `within_reach`).
+        // The same offset for every word the host writes (inside the heap view); one past
+        // it stays past the view's end.
+        let low = self.s.m.i32(0x0fff_ffff);
+        let units = self.s.m.bin(c, Bin::And, entry, low);
+        let most = self.s.m.i32(0x07ff_ffff);
+        let i32t = self.s.t.i32;
+        let units = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[units, most]); // UMin
+        let four = self.s.m.i32(4);
+        let offset = self.s.m.bin(c, Bin::Shl, units, four);
         let at = self.s.m.select(c, in_heap, offset, zero);
-        let at = self.within_reach(at);
         // (`slot` is a list word's low 28 bits where it is not the heap view's:
         // clamped to the null slot like every other list word, see `listed`.)
         let h = self.heap_handle(c, slot, false, per_lane, (11, 0), false);
