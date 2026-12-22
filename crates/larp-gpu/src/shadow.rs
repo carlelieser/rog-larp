@@ -3373,12 +3373,12 @@ impl Shadow {
     }
 
     /// A copy of title memory `[start, start + len)` whose card buffer is
-    /// the layer's ([`Shadow::only_held`]), on a mock buffer (no device).
+    /// the layer's ([`Shadow::only_held`]), on a mock buffer (no device),
+    /// not write-watched, as the layer's own copies are made.
     #[cfg(test)]
     pub(crate) fn test_owned(start: u64, len: u64) -> Arc<Shadow> {
         let buffer = crate::host::pix_test_support::mock_resource_at(0x50_0000_0000 + start);
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), start, len);
-        // As the layer's own copies are made: not write-watched.
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         Arc::new(shadow)
