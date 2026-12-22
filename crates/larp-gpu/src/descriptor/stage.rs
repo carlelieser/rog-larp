@@ -806,20 +806,38 @@ impl Hasher for KeyHasher {
 }
 
 /// A kept view: a record's staged view, the one all threads name.
+///
+/// In declared order (`repr(C)`): what a bind's look at it reads
+/// ([`kept_answers`], [`Taken::is_texture`], the frame of its last use) first, next
+/// to the count words of its `Arc`, so that a look reads one or two cache
+/// lines of it, not lines spread over it. The fields with drop glue keep
+/// their order among themselves (they are dropped in it).
+#[repr(C)]
 pub(crate) struct Kept {
-    staged: Staged,
-    view: View,
     /// The record's words (generation above, `i` below).
     key: u64,
+    /// `staged.index`, here beside `key` for [`kept_answers`]: set with
+    /// it at the making and never changed.
+    index: u32,
+    /// Whether the view is of a texture the title may fill itself
+    /// (`super::host::is_texture_view`), found at its making: the view does
+    /// not change, and the title object a shader view names lives as long
+    /// as the view answers (its release ends the view), so neither does
+    /// the answer. A use asks it here, not of the object.
+    is_texture: bool,
+    /// Kept by address ([`SHARED`]): a change told since its making met
+    /// `range` ([`changed`], which finds the view in [`RANGED_PLACED`]). It
+    /// answers no more.
+    met: AtomicBool,
+    /// Kept by address: the frame of its last use plus one.
+    used: AtomicU64,
+    staged: Staged,
+    view: View,
     /// The addresses whose changes the view is made again for ([`range`]).
     range: Option<(u64, u64)>,
     /// [`SEQ`] when its making began: every change up to it was there for
     /// the making to see.
     stamp: u64,
-    /// Kept by address ([`SHARED`]): a change told since its making met
-    /// `range` ([`changed`], which finds the view in [`RANGED_PLACED`]). It
-    /// answers no more.
-    met: AtomicBool,
     /// Of a buffer view: the host copy it reads, resolved at its making
     /// after `stamp` was taken. It stands while the view answers. It holds
     /// the copy no longer than `staged` holds the copy's buffer (a window
@@ -835,14 +853,6 @@ pub(crate) struct Kept {
     /// host side has a twin (an unordered view of a depth texture, whose
     /// host view is of the twin) keeps none, and its uses find it again.
     texture: Option<super::host::TextureUse>,
-    /// Whether the view is of a texture the title may fill itself
-    /// (`super::host::is_texture_view`), found at its making: the view does
-    /// not change, and the title object a shader view names lives as long
-    /// as the view answers (its release ends the view), so neither does
-    /// the answer. A use asks it here, not of the object.
-    is_texture: bool,
-    /// Kept by address: the frame of its last use plus one.
-    used: AtomicU64,
 }
 
 impl Drop for Kept {
@@ -1514,7 +1524,7 @@ fn touch(used: &AtomicU64, now: u64) {
 /// [`PLACED_TABLE`], the record's words, whose view it must be).
 fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool {
     answers(key, generation)
-        && k.staged.index == key as u32
+        && k.index == key as u32
         && match words {
             Some(words) => k.key == words,
             None => (k.key >> 32) as u32 == generation,
@@ -1911,6 +1921,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     };
     let is_texture = super::host::is_texture_view(&view);
     Ok(Arc::new(Kept {
+        index: staged.index,
         staged,
         view,
         key,
@@ -2778,6 +2789,7 @@ mod tests {
 
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
         Arc::new(Kept {
+            index: 0,
             staged: Staged {
                 slot: 0,
                 index: 0,
@@ -2804,6 +2816,25 @@ mod tests {
         k.is_texture = super::super::host::is_texture_view(&view);
         k.view = view;
         kept
+    }
+
+    /// A kept view answers a key whose index is its slot's, as the index
+    /// beside its key says; and that index is its staged slot's.
+    #[test]
+    fn a_kept_view_answers_by_the_index_kept_beside_its_key() {
+        let generation = 7u32;
+        let mut kept = fake_kept(u64::from(generation) << 32 | 3, None);
+        let k = Arc::get_mut(&mut kept).unwrap();
+        k.staged.index = 3;
+        k.index = 3;
+        let key = u64::from(generation) << 32 | 3;
+        assert!(kept_answers(&kept, key, generation, None));
+        assert!(kept_answers(&kept, key, generation, Some(key)));
+        assert!(!kept_answers(&kept, u64::from(generation) << 32 | 4, generation, None), "another slot's key");
+        assert!(!kept_answers(&kept, key, generation, Some(key + 1)), "other words");
+        // The look's fields lie at the start of the view, before its slot.
+        assert!(std::mem::offset_of!(Kept, used) < std::mem::offset_of!(Kept, staged));
+        assert!(std::mem::offset_of!(Kept, used) + 8 <= 48, "within the first line with the Arc's counts");
     }
 
     /// The prefetch hints read nothing they change and fault on nothing:
@@ -2903,6 +2934,7 @@ mod tests {
         let k = Arc::get_mut(&mut kept).unwrap();
         k.view = View::Shader(0, None);
         k.staged.index = heap.base;
+        k.index = heap.base;
         k.staged.resource = Some(buffer.clone());
         retire(Ended::Kept(kept));
 
