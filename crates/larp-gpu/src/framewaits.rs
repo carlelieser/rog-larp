@@ -352,6 +352,7 @@ pub(crate) fn report(frames: f64) {
             )
         })
         .collect();
+    crate::submitzones::report(frames);
     if calls.is_empty() && fences.is_empty() {
         return;
     }

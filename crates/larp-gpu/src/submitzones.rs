@@ -11,12 +11,17 @@
 //! with it, and the stage goes on after it: zones end in the order they
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
+//!
+//! With `LARP_CARD_TIMES` on ([`crate::cardzones::times`]) the same places
+//! and stages are also timed on the CPU without the profiler ([`report`]):
+//! each one's own time, a place entered inside a stage or place pausing
+//! it, summed per frame for the report.
 
 use std::cell::{Cell, RefCell};
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
@@ -84,6 +89,144 @@ pub(crate) enum Kind {
     Host,
 }
 
+/// The places and stages, in [`Place`] order, as the CPU report names them.
+const NAMES: [&str; 26] = [
+    "submit: the submission lock",
+    "submit: plan_card_order",
+    "submit: late_blocked",
+    "submit: sweep",
+    "submit: make_waiting",
+    "submit: the write-watch asking",
+    "submit: steps (copies, refreshes, fills)",
+    "submit: preludes",
+    "submit: flushes",
+    "submit: snapshots",
+    "submit: pieces_send",
+    "submit: texture_send",
+    "submit: small_send",
+    "submit: card_before",
+    "submit: execute and signal",
+    "submit: after the send",
+    "submit: waited-for submission",
+    "the title's ExecuteCommandLists, outside the rest",
+    "execute_late: join the line",
+    "execute_late: the wait under 256 lists",
+    "land: lists reset",
+    "release_held",
+    "the title's present, outside the rest",
+    "the title's queue Signal",
+    "the title's queue Wait",
+    "frame event wait",
+];
+
+/// Per place or stage ([`NAMES`]): microseconds of its own, and times entered.
+static OWN: [[std::sync::atomic::AtomicU64; 2]; 26] =
+    [const { [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)] }; 26];
+
+thread_local! {
+    /// The CPU timing's open places, innermost last: each one's place or
+    /// current stage and when its own time last began.
+    static TIMED: RefCell<Vec<(Place, std::time::Instant)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Adds the own time of the innermost open place up to `now`.
+fn charge(open: &mut [(Place, std::time::Instant)], now: std::time::Instant) {
+    if let Some((place, since)) = open.last_mut() {
+        let us = now.saturating_duration_since(*since).as_micros() as u64;
+        OWN[*place as usize][0].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+        *since = now;
+    }
+}
+
+/// Opens `place` for the CPU timing (inside whatever is open): true when timed.
+fn time_open(place: Place) -> bool {
+    if !crate::cardzones::times() {
+        return false;
+    }
+    time_open_at(place, std::time::Instant::now());
+    true
+}
+
+fn time_open_at(place: Place, now: std::time::Instant) {
+    TIMED.with(|t| {
+        let mut t = t.borrow_mut();
+        charge(&mut t, now);
+        OWN[place as usize][1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        t.push((place, now));
+    });
+}
+
+/// Closes the innermost timed place; what it interrupted goes on from now.
+fn time_close() {
+    time_close_at(std::time::Instant::now());
+}
+
+fn time_close_at(now: std::time::Instant) {
+    TIMED.with(|t| {
+        let mut t = t.borrow_mut();
+        charge(&mut t, now);
+        t.pop();
+        if let Some((_, since)) = t.last_mut() {
+            *since = now;
+        }
+    });
+}
+
+/// The innermost timed place moves on to stage `place` (`to`).
+fn time_to(place: Place) {
+    if !crate::cardzones::times() {
+        return;
+    }
+    time_to_at(place, std::time::Instant::now());
+}
+
+fn time_to_at(place: Place, now: std::time::Instant) {
+    TIMED.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.is_empty() {
+            return;
+        }
+        charge(&mut t, now);
+        OWN[place as usize][1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(last) = t.last_mut() {
+            last.0 = place;
+        }
+    });
+}
+
+/// The report's line of the CPU timing (`LARP_CARD_TIMES`), per frame over
+/// `frames` frames: each place's and stage's own ms and how often it began,
+/// heaviest first.
+pub(crate) fn report(frames: f64) {
+    if !crate::cardzones::times() || frames <= 0.0 {
+        return;
+    }
+    let mut rows: Vec<(u64, u64, &str)> = OWN
+        .iter()
+        .zip(NAMES)
+        .map(|(c, name)| {
+            let [us, n] = c.each_ref().map(|x| x.swap(0, std::sync::atomic::Ordering::Relaxed));
+            (us, n, name)
+        })
+        .filter(|&(us, n, _)| us > 0 || n > 0)
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+    let total: u64 = rows.iter().map(|r| r.0).sum();
+    let parts: Vec<String> = rows
+        .iter()
+        .map(|&(us, n, name)| format!("{name} {:.3} ({:.1})", us as f64 / 1e3 / frames, n as f64 / frames))
+        .collect();
+    tracing::info!(
+        "the layer's submit path on the CPU (LARP_CARD_TIMES), per frame over {frames:.0} frames, each place's own ms \
+         (times begun a frame), {:.3} ms in all: {}",
+        total as f64 / 1e3 / frames,
+        parts.join("; ")
+    );
+}
+
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
@@ -129,6 +272,8 @@ fn of(place: Place) -> Zone {
 /// A place's zone and the stage it interrupts, until the guard goes.
 #[must_use]
 pub(crate) struct Opened {
+    /// Open in the CPU timing ([`time_open`]).
+    timed: bool,
     zone: Option<Zone>,
     outer: Option<Zone>,
     owns: bool,
@@ -137,31 +282,31 @@ pub(crate) struct Opened {
 
 fn enter_if(connected: bool, open: impl FnOnce() -> Zone) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None, owns: false, prev_owned: false };
+        return Opened { timed: false, zone: None, outer: None, owns: false, prev_owned: false };
     }
     if !connected {
         let prev_owned = OWNED.with(|o| o.get() && o.replace(false));
-        return Opened { zone: None, outer: None, owns: false, prev_owned };
+        return Opened { timed: false, zone: None, outer: None, owns: false, prev_owned };
     }
     let prev_owned = OWNED.with(|o| o.replace(true));
     let zone = open();
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer, owns: true, prev_owned }
+    Opened { timed: false, zone: Some(zone), outer, owns: true, prev_owned }
 }
 
 fn submission_if(connected: bool, open_sub: impl FnOnce() -> Zone, open_lock: impl FnOnce() -> Zone) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None, owns: false, prev_owned: false };
+        return Opened { timed: false, zone: None, outer: None, owns: false, prev_owned: false };
     }
     if !connected {
         let prev_owned = OWNED.with(|o| o.get() && o.replace(false));
-        return Opened { zone: None, outer: None, owns: false, prev_owned };
+        return Opened { timed: false, zone: None, outer: None, owns: false, prev_owned };
     }
     let prev_owned = OWNED.with(|o| o.replace(true));
     let zone = open_sub();
     let lock = open_lock();
     let outer = STAGE.with(|s| s.replace(Some(lock)));
-    Opened { zone: Some(zone), outer, owns: true, prev_owned }
+    Opened { timed: false, zone: Some(zone), outer, owns: true, prev_owned }
 }
 
 fn to_if(connected: bool, open: impl FnOnce() -> Zone) {
@@ -177,22 +322,33 @@ fn to_if(connected: bool, open: impl FnOnce() -> Zone) {
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
-    if !larp_tracy::ON {
-        return Opened { zone: None, outer: None, owns: false, prev_owned: false };
-    }
-    enter_if(larp_tracy::connected(), || of(place))
+    let timed = time_open(place);
+    let mut opened = if larp_tracy::ON {
+        enter_if(larp_tracy::connected(), || of(place))
+    } else {
+        Opened { timed: false, zone: None, outer: None, owns: false, prev_owned: false }
+    };
+    opened.timed = timed;
+    opened
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
-    if !larp_tracy::ON {
-        return Opened { zone: None, outer: None, owns: false, prev_owned: false };
-    }
-    submission_if(larp_tracy::connected(), || larp_tracy::zone!("submission"), || of(Place::Lock))
+    let timed = time_open(Place::Lock);
+    let mut opened = if larp_tracy::ON {
+        submission_if(larp_tracy::connected(), || larp_tracy::zone!("submission"), || of(Place::Lock))
+    } else {
+        Opened { timed: false, zone: None, outer: None, owns: false, prev_owned: false }
+    };
+    opened.timed = timed;
+    opened
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.timed {
+            time_close();
+        }
         if !larp_tracy::ON || (!self.owns && !self.prev_owned) {
             return;
         }
@@ -210,6 +366,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    time_to(place);
     if !larp_tracy::ON {
         return;
     }
@@ -239,6 +396,37 @@ pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// Each place's own time: a stage runs until the next, a place entered inside it pauses
+    /// it, and what it interrupted goes on after it.
+    #[test]
+    fn the_cpu_timing_gives_each_place_and_stage_its_own_time() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::{Duration, Instant};
+        let own = |p: Place| OWN[p as usize].each_ref().map(|c| c.swap(0, Relaxed));
+        for p in [Place::Lock, Place::Steps, Place::Execute, Place::Land, Place::Queue] {
+            own(p);
+        }
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        time_open_at(Place::Queue, at(0)); // the title's call
+        time_open_at(Place::Lock, at(1)); // a submission inside it
+        time_to_at(Place::Steps, at(3));
+        time_open_at(Place::Land, at(4)); // a place inside the steps
+        time_close_at(at(7));
+        time_to_at(Place::Execute, at(9));
+        time_close_at(at(10)); // the submission ends
+        time_close_at(at(12)); // the call returns
+        assert_eq!(own(Place::Queue), [1_000 + 2_000, 1]);
+        assert_eq!(own(Place::Lock), [2_000, 1]);
+        assert_eq!(own(Place::Steps), [1_000 + 2_000, 1]);
+        assert_eq!(own(Place::Land), [3_000, 1]);
+        assert_eq!(own(Place::Execute), [1_000, 1]);
+        assert!(TIMED.with(|t| t.borrow().is_empty()));
+        // a stage with nothing open is not counted
+        time_to_at(Place::Steps, at(13));
+        assert_eq!(own(Place::Steps), [0, 0]);
+    }
 
     fn stage_some() -> bool {
         STAGE.with(|s| s.borrow().is_some())
