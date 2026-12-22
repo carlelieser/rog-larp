@@ -106,6 +106,13 @@ pub(crate) enum Place {
     ResetClear,
     /// The host list opened on an allocator.
     ResetOpen,
+    // The title's ExecuteCommandLists outside the submissions.
+    /// `sendprep`: the signals, the lists' weight and summaries, the plan.
+    Weigh,
+    /// `list::detach`: the title lists' host sides taken.
+    Detach,
+    /// `queue::submit_cut`: the lists that may run at once, and the upscaler's note.
+    CutScan,
 }
 
 /// A wait or host call inside a place ([`within`]).
@@ -162,10 +169,13 @@ const NAMES: [&str; PLACES] = [
     "list reset: the rest",
     "list reset: what it kept cleared",
     "list reset: the host list opened",
+    "sendprep: weighing and planning",
+    "the title lists detached",
+    "the title's submission cut",
 ];
 
 /// The places and stages there are.
-const PLACES: usize = 40;
+const PLACES: usize = 43;
 
 /// Per place or stage ([`NAMES`]): microseconds of its own, and times entered.
 static OWN: [[std::sync::atomic::AtomicU64; 2]; PLACES] =
@@ -341,6 +351,9 @@ fn of(place: Place) -> Zone {
         Place::ListReset => at!("list reset: the rest"),
         Place::ResetClear => at!("list reset: what it kept cleared"),
         Place::ResetOpen => at!("list reset: the host list opened"),
+        Place::Weigh => at!("sendprep: weighing and planning"),
+        Place::Detach => at!("the title lists detached"),
+        Place::CutScan => at!("the title's submission cut"),
     })
 }
 

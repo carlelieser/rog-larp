@@ -1283,6 +1283,7 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    let _place = crate::submitzones::enter(crate::submitzones::Place::Detach);
     take_in_order(lists, |this, taken| {
         let Some(fresh) = spare_list() else {
             return;

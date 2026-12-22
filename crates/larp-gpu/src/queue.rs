@@ -294,6 +294,7 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
+    let scan = crate::submitzones::enter(crate::submitzones::Place::CutScan);
     let first = if lock(&queue(this).held).is_empty() {
         lists
             .iter()
@@ -317,6 +318,7 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
+    drop(scan);
     if first > 0 && crate::host::late() {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)

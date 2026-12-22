@@ -409,7 +409,8 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     host.send_late(queue, &mut evicted, |submitted, evicted| {
         execute_locked(host, submitted, evicted, lists, queue)
     });
-    drop(evicted);
+    // Off the title's thread, once the card is done with them.
+    evicted.release_later();
 }
 
 fn execute_locked(
@@ -427,6 +428,7 @@ fn execute_locked(
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
     }
+    let weighing = crate::submitzones::enter(crate::submitzones::Place::Weigh);
     let threshold = min_weight();
     let pace = || PACE[queue].lock().unwrap_or_else(|e| e.into_inner());
     let began = Instant::now();
@@ -441,6 +443,7 @@ fn execute_locked(
     let weight = weight_of(&hosts);
     let covered = weight >= threshold && pace().covers(signalled.saturating_sub(done), weight);
     if weight < threshold || covered {
+        drop(weighing);
         drop(hosts);
         if covered {
             super::ahead::count(super::ahead::Count::Whole, 1);
@@ -463,6 +466,7 @@ fn execute_locked(
     // Drop borrowed host lists before any group is detached.
     drop(hosts);
     let bounds = plan_bounds(&sums, threshold);
+    drop(weighing);
     let total_lists = execute_groups(
         submitted,
         &bounds,
