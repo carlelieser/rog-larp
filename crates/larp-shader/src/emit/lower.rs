@@ -1860,8 +1860,6 @@ struct Lower<'a> {
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
-    /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
-    abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
     /// IR blocks in which the lowering put a group barrier.
@@ -7468,7 +7466,6 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             latch_next: HashMap::new(),
-            abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: &fixed.every,
@@ -21680,11 +21677,14 @@ impl<'a> Lower<'a> {
         self.s.m.i32(limit)
     }
 
-    /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
+    /// A block a lane stopped by [`LOOP_LIMIT`] leaves the program through: one of its own
+    /// for each back edge that counts, so a loop's second exit is a return of that loop's,
+    /// not a branch to a block every loop shares. Behind a translation to SPIR-V
+    /// (vkd3d-proton's dxil-spirv) a shared return block is a join outside every loop that
+    /// reaches it: each loop around it then carries a flag and a copy of every value it
+    /// keeps live out to it (a53a7977fe762268: 284 boolean phis and 4,300 phis, against 57
+    /// and 3,202 with a return per loop). The lanes do the same either way.
     fn abort_block(&mut self) -> usize {
-        if let Some(a) = self.abort {
-            return a;
-        }
         let a = self.s.m.new_block();
         if self.s.pixel {
             let t = self.s.m.bool(true);
@@ -21692,7 +21692,6 @@ impl<'a> Lower<'a> {
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
         self.s.m.terminate(a, Term::Ret);
-        self.abort = Some(a);
         a
     }
 

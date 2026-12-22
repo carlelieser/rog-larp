@@ -4528,6 +4528,64 @@ pub(super) mod gpu {
         );
     }
 
+    /// Two loops in a row in a wave of 64 lanes, each lane leaving them on its own count:
+    /// in the first, lanes `32..64` count from 2^31 - 1 (past the iteration limit) and the
+    /// others from 10; in the second, lanes `8..16` from 2^31 - 1 and the others from 5. Each
+    /// lane that is left stores its iterations at byte `4 * (lane + 1)`.
+    fn two_limited_loops() -> Vec<u32> {
+        const S_AND_EXEC_VCC: u32 = 0x8000_0000 | 0x0F << 23 | 126 << 16 | 106 << 8 | 126;
+        const SAVE: u32 = 0xBE80_0000 | 20 << 16 | 0x04 << 8 | 126; // s_mov_b64 s[20:21], exec
+        const RESTORE: u32 = 0xBE80_0000 | 126 << 16 | 0x04 << 8 | 20; // s_mov_b64 exec, s[20:21]
+        let lp = host_float_tests::vop2;
+        let count_down = [
+            lp(0x25, 7, 7, 129),                       // v_add_nc_u32 v7, 1, v7
+            lp(0x25, 8, 8, 193),                       // v_add_nc_u32 v8, -1, v8
+            0x7C00_0000 | 0xC5 << 17 | 8 << 9 | 128,   // v_cmp_ne_u32 vcc, 0, v8
+            S_AND_EXEC_VCC,                            // s_and_b64 exec, exec, vcc
+            sopp(0x09, -5) ,                           // s_cbranch_execnz the loop's head
+        ];
+        let mut body = vec![
+            0x3400_0000 | 6 << 17 | 0x82,              // v_lshlrev_b32 v6, 2, v0
+            vop1(0x001, 7, 128),                       // v_mov_b32 v7, 0
+            vop1(0x001, 9, 138),                       // v_mov_b32 v9, 10
+            vop1(0x001, 8, 0xFF), 0x7FFF_FFFF,         // v_mov_b32 v8, 2^31 - 1
+            0x7C00_0000 | 0xC4 << 17 | 160,            // v_cmp_gt_u32 vcc, 32, v0
+            lp(0x01, 8, 9, vgpr(8)),                   // v_cndmask_b32 v8, v8, v9, vcc
+            SAVE,
+        ];
+        body.extend(count_down);
+        body.extend([
+            RESTORE,
+            lp(0x25, 10, 0, 200),                      // v_add_nc_u32 v10, -8, v0
+            vop1(0x001, 9, 0xFF), 0x7FFF_FFFF,         // v_mov_b32 v9, 2^31 - 1
+            vop1(0x001, 8, 133),                       // v_mov_b32 v8, 5
+            0x7C00_0000 | 0xC4 << 17 | 10 << 9 | 136,  // v_cmp_gt_u32 vcc, 8, v10
+            lp(0x01, 8, 9, vgpr(8)),                   // v_cndmask_b32 v8, v8, v9, vcc
+            SAVE,
+        ]);
+        body.extend(count_down);
+        // buffer_store_dword v7, v6, s[8:11], 0 offen offset:4
+        body.extend([RESTORE, 0x38 << 26 | 0x1C << 18 | 1 << 12 | 4, 0x80 << 24 | 2 << 16 | 7 << 8 | 6]);
+        body
+    }
+
+    /// A lane a loop stops at the iteration limit leaves the program, whichever loop stops it,
+    /// now that each counted back edge returns through a block of its own: the lanes that
+    /// leave both loops by their own test store 15, those stopped in either store nothing.
+    #[test]
+    fn a_lane_stopped_by_the_iteration_limit_leaves_from_either_loop() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let body = two_limited_loops();
+        let shader = build_cs_full(&body, false, test_cs_io([64, 1, 1]), true, false, None, 0, (|_| {}, |_| {}));
+        let want: Vec<u32> = (0..64u32).map(|l| if l >= 32 || (8..16).contains(&l) { 0 } else { 15 }).collect();
+        run_on_capable_backends(device, |label, host| {
+            let got = run_words(host, &shader, [0; 4], 65)?;
+            assert_eq!(&got[1..], &want[..], "{label}");
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+
     /// A console wave of 64 lanes; lanes `0..k` enter a region (`s_and_saveexec` + EXECZ
     /// skip, each `k` an inline constant 0..=64), and with `inner` lanes `0..inner` a region
     /// within it. There a select picks 2 or 1 by `pick`, and the lane stores the pick at byte
