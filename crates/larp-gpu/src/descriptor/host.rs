@@ -1959,18 +1959,6 @@ impl HostHeap {
         write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
     }
 
-    /// The shift in bytes currently recorded for host slot `slot` in this
-    /// heap's shift table (0 for non-raw views, out-of-range slots, or heaps
-    /// without a shift table; 0, 4, 8 or 12 for raw buffer views;
-    /// `SHIFT_STRUCTURE` for acceleration-structure views).
-    #[inline]
-    pub(crate) fn shift_of(&self, slot: u32) -> u32 {
-        self.shifts
-            .as_ref()
-            .and_then(|s| s.1.held.get(slot as usize))
-            .map_or(0, |h| u32::from(h.load(std::sync::atomic::Ordering::Acquire)))
-    }
-
     /// Host slot `index` now holds a view with stride/kind word `stride_val`
     /// (`larp_shader::emit::SLOT_STRIDES`), written outside the title's view writes:
     /// kept with [`table_atomics`] only ([`write_stride`]).

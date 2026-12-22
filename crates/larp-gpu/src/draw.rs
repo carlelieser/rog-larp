@@ -1209,60 +1209,32 @@ enum Source {
     Own(usize),
 }
 
-/// Packed 2-bit raw-view shift (`shift >> 2` for shifts `4, 8, 12`) in bits
-/// `28..29` of a non-`BYTES_IN_HEAP` `t252` (`SLOT_TABLES`) word. Bit 31
-/// (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is unchanged; bit 30 is always 0.
-const PACKED_SHIFT_MASK: u32 = 0x3000_0000;
-/// Host descriptor slot mask for a non-`BYTES_IN_HEAP` `t252` word (bits `0..27`).
-const PACKED_SLOT_MASK: u32 = 0x0FFF_FFFF;
+/// Host descriptor slot mask for a non-`BYTES_IN_HEAP` `t252` (`SLOT_TABLES`)
+/// word (bits `0..27`; every host slot lies below 2^28).
+const TABLE_SLOT_MASK: u32 = 0x0FFF_FFFF;
 
+/// The `t252` (`SLOT_TABLES`) word of a list entry made from `word`: a
+/// `BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP` word unchanged, a slot as itself,
+/// bits `28..30` clear.
+///
+/// Translated shaders take a slot word as it is (larp-shader `emit::lower`
+/// `listed` and `in_heap`: no mask before the `UMin` to the null slot), so
+/// nothing may ride in a slot word's high bits. (The raw view's shift once
+/// rode in bits `28..29`; no shader read it, as a slot's view and its `t253`
+/// shift are rewritten in place while a word made before stands.)
 #[inline]
-fn pack_shift_into_word(word: u32, shift: u32) -> u32 {
+fn table_word(word: u32) -> u32 {
     if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
-        return word;
-    }
-    let slot = word & PACKED_SLOT_MASK;
-    if shift != 0 && shift <= 12 && (shift & 3) == 0 {
-        slot | ((shift >> 2) << 28)
+        word
     } else {
-        slot
+        word & TABLE_SLOT_MASK
     }
-}
-
-#[inline]
-fn pack_table_word(word: u32, host: &crate::descriptor::host::HostHeap) -> u32 {
-    if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
-        return word;
-    }
-    let slot = word & PACKED_SLOT_MASK;
-    pack_shift_into_word(slot, host.shift_of(slot))
 }
 
 #[inline]
 fn table_word_slot(word: u32) -> u32 {
     debug_assert_eq!(word & larp_shader::emit::BYTES_IN_HEAP, 0);
-    word & PACKED_SLOT_MASK
-}
-
-#[inline]
-fn has_packed_shift(words: &[u32]) -> bool {
-    words.iter().any(|&w| (w & larp_shader::emit::BYTES_IN_HEAP) == 0 && (w & PACKED_SHIFT_MASK) != 0)
-}
-
-#[inline]
-fn strip_table_word_shift(word: u32) -> u32 {
-    if word & larp_shader::emit::BYTES_IN_HEAP == 0 {
-        word & PACKED_SLOT_MASK
-    } else {
-        word
-    }
-}
-
-#[inline]
-fn strip_table_words_shifts(words: &mut [u32]) {
-    for w in words {
-        *w = strip_table_word_shift(*w);
-    }
+    word & TABLE_SLOT_MASK
 }
 
 /// The staged slots (`crate::descriptor::stage::numbered`) a draw state's
@@ -7788,7 +7760,6 @@ impl State {
                         }),
                 );
             }
-            let strip_shifts = t.replaced && has_packed_shift(&built.words);
             // With ray tracing off, the estimate's light in place of the
             // world's cache, which has none (`crate::norays`).
             let lent = match table_plan.reader {
@@ -7796,7 +7767,7 @@ impl State {
                 None => None,
             };
             let built = self.built_ref(compute, at);
-            if lent.is_none() && !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            if lent.is_none() && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -7846,9 +7817,6 @@ impl State {
                     if let Some(w) = words.get_mut(start + (place / 8) as usize) {
                         *w = word;
                     }
-                }
-                if t.replaced {
-                    strip_table_words_shifts(&mut words[start..]);
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
@@ -8524,7 +8492,7 @@ impl State {
                 count(staged_kind);
                 as_constants();
                 let lasts = ready.unwrap_or(Lasts::Counts);
-                return Some(Entry { word: pack_table_word(q.index, host), owed: ready.is_none(), lasts, own: Own::None });
+                return Some(Entry { word: table_word(q.index), owed: ready.is_none(), lasts, own: Own::None });
             }
         }
         // What follows a view's slot: its memory made readable if the stage
@@ -8587,7 +8555,7 @@ impl State {
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(Lasts::Counts);
-                    return Some(Entry { word: pack_table_word(index, host), owed: ready.is_none(), lasts, own: Own::None });
+                    return Some(Entry { word: table_word(index), owed: ready.is_none(), lasts, own: Own::None });
                 }
                 Got::Direct(view) | Got::Other(view) => Some(view),
                 Got::Refused(view) => {
@@ -8603,7 +8571,7 @@ impl State {
                     let steady = after(&view, None);
                     count(single_kind);
                     as_constants();
-                    return Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
+                    return Some(Entry { word: table_word(index), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
                 }
                 Got::Gone => None,
             },
@@ -8677,7 +8645,7 @@ impl State {
                 let steady = after(&view, None);
                 count(single_kind);
                 as_constants();
-                Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
+                Some(Entry { word: table_word(index), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
             }
             None => {
                 once!("table entry: one its layout names holds no view, it is given the null slot");
@@ -8711,7 +8679,7 @@ impl State {
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-        Some(pack_table_word(index, host))
+        Some(table_word(index))
     }
 
     /// A list's entry for `view`, at a place the shader moves halves
@@ -8734,7 +8702,7 @@ impl State {
         }
         readable(list, kind, view, None);
         crate::halves::add(crate::halves::N::Twins, 1);
-        Some(pack_table_word(index, host))
+        Some(table_word(index))
     }
 
     /// Diagnostics builds, at an entry of
@@ -12428,63 +12396,21 @@ mod picks_tests {
 
 #[cfg(test)]
 mod table_word_tests {
-    use super::{
-        PACKED_SHIFT_MASK, PACKED_SLOT_MASK, has_packed_shift, pack_shift_into_word, strip_table_word_shift,
-        strip_table_words_shifts, table_word_slot,
-    };
+    use super::{table_word, table_word_slot};
 
     #[test]
-    fn pack_table_word_packs_raw_shifts_and_preserves_heap_words() {
-        let slot = 0x000A_BCDE;
-
-        // Raw buffer view shifts {0, 4, 8, 12} pack into bits 28..29.
-        assert_eq!(pack_shift_into_word(slot, 0), slot);
-        assert_eq!(pack_shift_into_word(slot, 4), slot | (1 << 28));
-        assert_eq!(pack_shift_into_word(slot, 8), slot | (2 << 28));
-        assert_eq!(pack_shift_into_word(slot, 12), slot | (3 << 28));
-
-        for shift in [0u32, 4, 8, 12] {
-            let packed = pack_shift_into_word(slot, shift);
-            assert_eq!(packed & larp_shader::emit::BYTES_IN_HEAP, 0);
-            assert_eq!(packed & (1 << 30), 0);
-            assert_eq!(table_word_slot(packed), slot);
-            assert_eq!(((packed & PACKED_SHIFT_MASK) >> 28) << 2, shift);
-            // Idempotent when re-packed with the same shift.
-            assert_eq!(pack_shift_into_word(packed, shift), packed);
+    fn table_words_carry_a_slot_alone_and_keep_heap_words() {
+        // A slot word is its slot: bits 28..30 clear, so a shader's `UMin`
+        // to the null slot needs no mask first.
+        for slot in [0u32, 123, 0x000A_BCDE, 999_999, 0x0FFF_FFFF] {
+            assert_eq!(table_word(slot), slot);
+            assert_eq!(table_word(slot) & 0x7000_0000, 0);
+            assert_eq!(table_word_slot(table_word(slot)), slot);
         }
-
-        // Never pack RTAS SHIFT_STRUCTURE (0x80), shifts > 12, or unaligned shifts.
-        for shift in [1u32, 2, 3, 5, 6, 7, 9, 10, 11, 13, 16, 20, larp_shader::emit::SHIFT_STRUCTURE, 255, 260] {
-            let packed = pack_shift_into_word(slot, shift);
-            assert_eq!(packed, slot, "unexpected shift bits packed for shift {shift}");
-            assert_eq!(packed & PACKED_SHIFT_MASK, 0);
-            assert_eq!(table_word_slot(packed), slot);
-        }
-
-        // BYTES_IN_HEAP / CONSTANTS_IN_HEAP words must NEVER be altered, even when bits 28..29 are set in units.
+        assert_eq!(table_word(0x3000_0000 | 456), 456);
+        // BYTES_IN_HEAP / CONSTANTS_IN_HEAP words are never altered, place bits included.
         let heap_word = larp_shader::emit::BYTES_IN_HEAP | 0x3234_5678;
-        assert_eq!(pack_shift_into_word(heap_word, 0), heap_word);
-        assert_eq!(pack_shift_into_word(heap_word, 4), heap_word);
-        assert_eq!(pack_shift_into_word(heap_word, 8), heap_word);
-        assert_eq!(pack_shift_into_word(heap_word, 12), heap_word);
-        assert_eq!(strip_table_word_shift(heap_word), heap_word);
-
-        // Replacement-shader stripping clears bits 28..29 on slots only, leaving BYTES_IN_HEAP intact.
-        let mut table = vec![
-            pack_shift_into_word(123, 0),
-            pack_shift_into_word(456, 4),
-            pack_shift_into_word(789, 8),
-            pack_shift_into_word(999_999, 12),
-            heap_word,
-        ];
-        assert!(has_packed_shift(&table));
-        strip_table_words_shifts(&mut table);
-        assert!(!has_packed_shift(&table));
-        assert_eq!(table, vec![123, 456, 789, 999_999, heap_word]);
-        assert_eq!(table[3] & PACKED_SLOT_MASK, 999_999);
-
-        // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
-        assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
+        assert_eq!(table_word(heap_word), heap_word);
     }
 }
 

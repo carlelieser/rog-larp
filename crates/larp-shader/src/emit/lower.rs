@@ -15169,11 +15169,12 @@ impl<'a> Lower<'a> {
     ///
     /// A raw handle of a shader view (`props == (11, 0)`) read through a
     /// table's list takes the word either way ([`Self::in_heap`]): the heap
-    /// view's slot where bit 31 is set, and otherwise the word with bits
-    /// `28..29` (packed shift) stripped. Every other handle takes the word as
-    /// a slot, masking ONLY bits `28..29` (`0xCFFF_FFFF`) while preserving bit
-    /// 31 (`CONSTANTS_IN_HEAP` from `CONSTANTS_OTHER_KIND`) and keeping the
-    /// `VIEW_LIMIT` `UMin` clamp so bit-31 words always map to `NULL_SLOT`.
+    /// view's slot where bit 31 is set, and otherwise the word itself. Every
+    /// other handle takes the word as a slot as it is (the layer writes a
+    /// slot word with nothing above its slot, larp-gpu `draw.rs`
+    /// `table_word`), bit 31 (`CONSTANTS_IN_HEAP` from `CONSTANTS_OTHER_KIND`)
+    /// included, and keeps the `VIEW_LIMIT` `UMin` clamp so bit-31 words
+    /// always map to `NULL_SLOT`.
     fn listed(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
         if sampler {
             return (index, false);
@@ -15187,9 +15188,11 @@ impl<'a> Lower<'a> {
         };
         if props != (11, 0) {
             self.note_slot(src);
+            // A tabled word is a slot as it is (the layer keeps a slot word's
+            // bits 28..30 clear, larp-gpu `draw.rs` `table_word`), or has bit 31
+            // (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`): unbounded, the heap
+            // handle's `UMin` to the null slot takes the latter there.
             if self.through_tables(src, false) {
-                let mask = self.s.m.i32(0xcfff_ffff);
-                let index = self.s.m.bin(self.cur, Bin::And, index, mask);
                 return (index, false);
             }
             return (index, heap_bounded(self));
@@ -15261,18 +15264,17 @@ impl<'a> Lower<'a> {
     /// whether its top bit says the bytes lie in the heap view
     /// ([`super::shader::CONSTANTS_IN_HEAP`],
     /// [`super::shader::BYTES_IN_HEAP`]); the heap slot of the raw view to
-    /// read them through, the heap view's then and else the word with bits
-    /// `28..29` (packed raw-view shift) stripped (`& 0x0FFF_FFFF`); and the
+    /// read them through, the heap view's then and else the word itself (a
+    /// slot word carries nothing above its slot); and the
     /// byte at which they begin in the heap view (the low 28 bits, in units
     /// of 16 bytes), which means nothing otherwise.
     fn in_heap(&mut self, entry: V) -> (V, V, V) {
         let c = self.cur;
         let zero = self.s.m.i32(0);
         let in_heap = self.s.m.cmp(c, pred::SLT, entry, zero);
-        let mask = self.s.m.i32(0x0fff_ffff);
-        let clean = self.s.m.bin(c, Bin::And, entry, mask);
+        // (A word without the flag is its slot alone: larp-gpu `draw.rs` `table_word`.)
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
-        let slot = self.s.m.select(c, in_heap, heap_view, clean);
+        let slot = self.s.m.select(c, in_heap, heap_view, entry);
         // (The shift drops the flag: offsets are below 2^32 bytes.)
         let four = self.s.m.i32(4);
         let offset = self.s.m.bin(c, Bin::Shl, entry, four);
@@ -16013,14 +16015,12 @@ impl<'a> Lower<'a> {
     /// (`SLOT_SHIFTS`) dword of the word's slot (`shift_at`), or on raw SRVs
     /// (`allow_in_heap == true`) where its bytes begin in the heap view
     /// ([`Self::heap_bytes`]) when bit 31 (`BYTES_IN_HEAP`) is set. A tabled
-    /// word is masked to the table's slots first, which clears bits `28..29`
-    /// (the shift the layer packed into it) and bit 31.
+    /// word is masked to the table's slots first, which clears bit 31 and
+    /// keeps a slot word as it is.
     ///
-    /// The packed bits are not read. They hold the slot's shift as it was
-    /// when the layer built the table word, while the heap slot and its
-    /// `t253` dword are rewritten in place when the slot takes another view;
-    /// a word built before that rewrite and read after it gives the old
-    /// shift for the new view.
+    /// The shift is read by slot, never from the word: the heap slot and its
+    /// `t253` dword are rewritten in place when the slot takes another view,
+    /// while a table word built before that rewrite still stands.
     fn listed_shift_bounded(&mut self, src: &Source, index: V, allow_in_heap: bool) -> (V, u32) {
         if !self.through_tables(src, false) {
             return (self.shift_at(index), super::shader::CONSTANTS_REACH as u32);
