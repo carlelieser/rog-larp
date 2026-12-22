@@ -1593,7 +1593,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });
-    drop(evicted);
+    // Off this thread, once the card is done with them.
+    evicted.release_later();
     S_OK
 }
 

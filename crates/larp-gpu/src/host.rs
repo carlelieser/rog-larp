@@ -9292,6 +9292,22 @@ impl<R> Default for RecycledBindBuffers<R> {
     }
 }
 
+impl RecycledBindBuffers {
+    /// Released off this thread once the card is done with them
+    /// (`crate::releaser`): each release frees memory in the host driver.
+    pub(crate) fn release_later(self) {
+        if self.consts.is_empty() && self.indirect.is_empty() {
+            return;
+        }
+        /// The evicted buffers, sent to the releasing thread (held only to be dropped there).
+        struct Evicted(#[allow(dead_code)] RecycledBindBuffers);
+        // SAFETY: host D3D12 resources are free-threaded; the buffers are
+        // the spares' evictions, referenced from nowhere else.
+        unsafe impl Send for Evicted {}
+        crate::releaser::later(Evicted(self));
+    }
+}
+
 impl<R> RecycledBindBuffers<R> {
     fn push_consts(&mut self, excess: SpareExcess<R>) {
         append_excess(&mut self.consts, excess);
