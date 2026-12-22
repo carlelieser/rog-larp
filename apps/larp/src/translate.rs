@@ -165,6 +165,35 @@ impl Tally {
 struct Checks {
     validator: Option<Validator>,
     host: Option<Host>,
+    /// The title's shader of the other stage of the draws checked
+    /// (`LARP_CHECK_PAIR`), in place of a stub.
+    pair: Option<emit::HostShader>,
+    /// Translating that shader: what it emits is kept here, not checked.
+    capture: Option<Vec<emit::HostShader>>,
+}
+
+/// `LARP_CHECK_PAIR=<file>`: the shader container of the other stage of
+/// the title's draws (a pixel shader's vertex or mesh shader, a vertex or
+/// mesh shader's pixel shader), translated as the layer does. The pipeline
+/// check then pairs each shader with it rather than with a stub, so the
+/// host compiles both as in those draws (what the one passes on and the
+/// other reads, and no more).
+fn pair_from_env() -> Result<Option<emit::HostShader>> {
+    let Some(path) = std::env::var_os("LARP_CHECK_PAIR").map(PathBuf::from) else {
+        return Ok(None);
+    };
+    let data = std::fs::read(&path)?;
+    let mut checks = Checks { validator: None, host: None, pair: None, capture: Some(Vec::new()) };
+    let seen = Mutex::new(HashSet::new());
+    let mut t = Tally::default();
+    for job in &sources(&data) {
+        translate(job, &path, &seen, &mut t, &mut checks);
+    }
+    // The first translation: the one the layer binds (a pixel shader is
+    // translated again only where its kills need it).
+    let shader = checks.capture.and_then(|c| c.into_iter().next());
+    anyhow::ensure!(shader.is_some(), "LARP_CHECK_PAIR {}: nothing translated", path.display());
+    Ok(shader)
 }
 
 pub fn run(
@@ -217,6 +246,10 @@ pub fn run(
     {
         eprintln!("LARP_HOST_NATIVE16=1 ignored: the host device did not pass the check");
     }
+    let pair = if pipelines { pair_from_env()? } else { None };
+    if let Some(p) = &pair {
+        println!("pair         {:?} shader of LARP_CHECK_PAIR", p.stage);
+    }
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
@@ -253,6 +286,8 @@ pub fn run(
                             host: pipelines
                                 .then(|| Host::new().ok())
                                 .flatten(),
+                            pair: pair.clone(),
+                            capture: None,
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             translate(job, entry.path(), &seen, &mut t, &mut checks);
@@ -579,6 +614,10 @@ fn check(
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
+    if let Some(captured) = &mut checks.capture {
+        captured.push(shader);
+        return;
+    }
     if t.list && !shader.half_views.is_empty() {
         t.lines.push(format!(
             "{}  moves halves as unsigned integers through table places {:?} ({} accesses)",
@@ -614,10 +653,15 @@ fn check(
         // Each stage with a stub on the other side that reads all it
         // passes on, or feeds all it reads with values not known before the
         // draw: the host compiles the stage as in the title's draws.
-        let made = match shader.stage {
-            HwStage::Vs => host::stub_ps_for(&shader).and_then(|ps| h.pipeline(&shader, &ps).map(drop)),
-            HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-            HwStage::Ms => host::stub_ps_for(&shader).and_then(|ps| h.mesh_pipeline(&shader, &ps).map(drop)),
+        let pair = checks.pair.as_ref();
+        let made = match (shader.stage, pair.map(|p| p.stage)) {
+            (HwStage::Cs, _) => h.compute_pipeline(&shader).map(drop),
+            (HwStage::Vs, Some(HwStage::Ps)) => h.pipeline(&shader, pair.unwrap()).map(drop),
+            (HwStage::Ms, Some(HwStage::Ps)) => h.mesh_pipeline(&shader, pair.unwrap()).map(drop),
+            (HwStage::Ps, Some(HwStage::Vs)) => h.pipeline(pair.unwrap(), &shader).map(drop),
+            (HwStage::Ps, Some(HwStage::Ms)) => h.mesh_pipeline(pair.unwrap(), &shader).map(drop),
+            (HwStage::Vs, _) => host::stub_ps_for(&shader).and_then(|ps| h.pipeline(&shader, &ps).map(drop)),
+            (HwStage::Ms, _) => host::stub_ps_for(&shader).and_then(|ps| h.mesh_pipeline(&shader, &ps).map(drop)),
             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
         };
         match made {
