@@ -835,6 +835,12 @@ pub(crate) struct Kept {
     /// host side has a twin (an unordered view of a depth texture, whose
     /// host view is of the twin) keeps none, and its uses find it again.
     texture: Option<super::host::TextureUse>,
+    /// Whether the view is of a texture the title may fill itself
+    /// (`super::host::is_texture_view`), found at its making: the view does
+    /// not change, and the title object a shader view names lives as long
+    /// as the view answers (its release ends the view), so neither does
+    /// the answer. A use asks it here, not of the object.
+    is_texture: bool,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
 }
@@ -1355,6 +1361,16 @@ impl Taken {
         }
     }
 
+    /// `super::host::is_texture_view` of [`Taken::view`]: a kept view's as
+    /// found at its making ([`Kept::is_texture`]), with no look at the
+    /// title's object.
+    pub(crate) fn is_texture(&self) -> bool {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).is_texture,
+            Shows::Framed(f) => super::host::is_texture_view(&live_ref(*f).view),
+        }
+    }
+
     /// Its resolved copy, if it has one.
     pub(crate) fn answer(&self) -> Option<Answer<'_>> {
         fn r((copy, at, len): &Resolved) -> (&Arc<crate::shadow::Shadow>, u64, u64) {
@@ -1554,7 +1570,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1634,7 +1650,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1878,6 +1894,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
     };
+    let is_texture = super::host::is_texture_view(&view);
     Ok(Arc::new(Kept {
         staged,
         view,
@@ -1887,6 +1904,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         met: AtomicBool::new(false),
         resolved,
         texture,
+        is_texture,
         used: AtomicU64::new(0),
     }))
 }
@@ -2759,8 +2777,45 @@ mod tests {
             met: AtomicBool::new(false),
             resolved: None,
             texture: None,
+            is_texture: false,
             used: AtomicU64::new(0),
         })
+    }
+
+    /// A kept view of `view`, its flag found as at a making.
+    fn kept_of(view: View) -> Arc<Kept> {
+        let mut kept = fake_kept(0, None);
+        let k = Arc::get_mut(&mut kept).unwrap();
+        k.is_texture = super::super::host::is_texture_view(&view);
+        k.view = view;
+        kept
+    }
+
+    /// A taken kept view answers whether it is of a texture as the view
+    /// itself does, for each kind of view, without asking the object.
+    #[test]
+    fn a_taken_view_says_it_is_of_a_texture_as_its_view_does() {
+        use crate::resource::title_test_support::{title_buffer, title_texture};
+        let mut bytes = vec![0u8; 256];
+        let buffer = title_buffer(bytes.as_mut_ptr(), 256);
+        let texture = title_texture();
+        let mut placed_texture = [0u32; 14];
+        placed_texture[0] = 3;
+        let mut placed_buffer = [0u32; 14];
+        placed_buffer[0] = 1;
+        for (view, expected) in [
+            (View::Constant(0x1000, 256), false),
+            (View::Shader(buffer.this() as usize, None), false),
+            (View::Shader(texture.this() as usize, None), true),
+            (View::Placed(false, placed_texture, [0; 16]), true),
+            (View::Placed(false, placed_buffer, [0; 16]), false),
+            (View::Placed(true, placed_texture, [0; 16]), false),
+            (View::Unordered(texture.this() as usize, 0, None), false),
+        ] {
+            assert_eq!(super::super::host::is_texture_view(&view), expected, "{view:?}");
+            let kept = kept_of(view);
+            assert_eq!(Taken::kept(&kept, Found::Table, false).is_texture(), expected);
+        }
     }
 
     #[cfg(feature = "diagnostics")]

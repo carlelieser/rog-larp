@@ -4228,6 +4228,13 @@ pub(crate) mod title_test_support {
         let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
         TitleResource(new_resource(desc, heap, 0, Backing::Address(data), 0, std::ptr::null(), &[]))
     }
+    /// A 2D title texture, as the title makes one (no memory behind it).
+    pub(crate) fn title_texture() -> TitleResource {
+        let desc = copyable_footprints_tests::tex2d_desc(28, 16, 16, 1, 1);
+        let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        TitleResource(new_resource(desc, heap, 0, Backing::Address(std::ptr::null_mut()), 0, std::ptr::null(), &[]))
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod copyback_tests {
