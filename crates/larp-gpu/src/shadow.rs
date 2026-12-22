@@ -2989,6 +2989,14 @@ impl Shadow {
         self.gpu + (address - self.start)
     }
 
+    /// The byte offset of a title address in [`Shadow::buffer`]: what
+    /// `gpu(address)` less the buffer's GPU address is, with no call into
+    /// the host (a copy's `gpu` is its buffer's GPU address, read by
+    /// [`Shadow::new`], the one place either field is set).
+    pub(crate) fn buffer_offset(&self, address: u64) -> u64 {
+        address - self.start
+    }
+
     /// The title memory the copy is of: its start and length.
     pub(crate) fn span(&self) -> (u64, u64) {
         (self.start, self.len)
@@ -3176,7 +3184,12 @@ impl Shadow {
         })
     }
 
-    fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+    /// The copy's GPU address is its buffer's, read here: the one
+    /// [`Shadow::gpu`] and [`Shadow::buffer_offset`] count from (no field
+    /// sets either again).
+    fn new(buffer: ID3D12Resource, data: *mut u8, start: u64, len: u64) -> Shadow {
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
@@ -3230,9 +3243,7 @@ impl Shadow {
     /// [`Shadow::owned_copy`]'s, with no page of it noted and not counted
     /// with the copies.
     pub(crate) fn pieces(buffer: ID3D12Resource, start: u64, len: u64) -> Shadow {
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, 0);
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), start, 0);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         shadow.len = len;
         *shadow.watched.get_mut() = NOT_WATCHED;
@@ -3326,9 +3337,7 @@ impl Shadow {
             record_owned_copy_stats(owned_copy_route(fallback_route, placed, slab.is_some(), packed), size);
         }
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
@@ -3361,6 +3370,31 @@ impl Shadow {
     /// their bytes too, and the layer's readers read them there.
     pub(crate) fn owned(&self) -> bool {
         self.owned && self.uploaded.is_none() && !self.fed
+    }
+
+    /// A copy of title memory `[start, start + len)` whose card buffer is
+    /// the layer's ([`Shadow::only_held`]), on a mock buffer (no device),
+    /// not write-watched, as the layer's own copies are made.
+    #[cfg(test)]
+    pub(crate) fn test_owned(start: u64, len: u64) -> Arc<Shadow> {
+        let buffer = crate::host::pix_test_support::mock_resource_at(0x50_0000_0000 + start);
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), start, len);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.owned = true;
+        Arc::new(shadow)
+    }
+
+    /// A copy of title memory `[start, start + len)` whose bytes the CPU
+    /// writes in place at `direct`, as [`Shadow::fed_copy`]'s on a card that
+    /// shares the PC's memory, on a mock buffer (no device).
+    #[cfg(test)]
+    pub(crate) fn test_in_place(start: u64, len: u64, direct: *mut u8) -> Arc<Shadow> {
+        let buffer = crate::host::pix_test_support::mock_resource_at(0x40_0000_0000);
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), start, len);
+        shadow.owned = true;
+        shadow.fed = true;
+        shadow.direct = direct;
+        Arc::new(shadow)
     }
 
     #[cfg(test)]
@@ -3404,9 +3438,7 @@ impl Shadow {
             }
         };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
@@ -3561,9 +3593,7 @@ impl Shadow {
             }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
@@ -5469,6 +5499,12 @@ fn owned_upload_held(
 ) {
     let len = shadow.len;
     let Some(data) = piece.as_ref().map(|p| p.data).or_else(|| shadow.direct()) else { return };
+    // Written in place: behind every copy of the fed heap handed off before
+    // (`crate::heapfeed::settle`), should this copy's memory be the fed
+    // heap's card buffer, so that the later write lands later.
+    if piece.is_none() {
+        crate::heapfeed::settle();
+    }
     // SAFETY: the upload memory's mapping, or the copy's own, `len` bytes at
     // least, written under the lock alone.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
@@ -6531,14 +6567,12 @@ fn mirrored(start: u64, len: u64, hot: bool) -> Option<(Shadow, Option<crate::ca
         }
         None => (buffer, None, None),
     };
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     if len >= 16 << 20 {
         tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a large buffer's made");
     } else {
         tracing::trace!(start = format_args!("{start:#x}"), len, "host copy: a buffer's made");
     }
-    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    let mut shadow = Shadow::new(buffer, data, start, len);
     // A small one in the PC's memory alone: counted alive until its drop.
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
@@ -6762,8 +6796,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
     };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     tracing::trace!(
         start = format_args!("{start:#x}"),
         len,
@@ -6773,7 +6805,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     if crate::bufobj::counts_miss(address as usize) {
         padded::window_made();
     }
-    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    let mut shadow = Shadow::new(buffer, data, start, len);
     shadow.window = true;
     shadow.skip_taken = true;
     shadow.mapped = charge.is_some();
@@ -8200,6 +8232,7 @@ mod direct_tests {
                 host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &memory, None).unwrap();
             list.CopyBufferRegion(&back, 0, buffer, 0, len as u64);
             list.Close().unwrap();
+            crate::heapfeed::settle();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             queue.Signal(&fence, 1).unwrap();
@@ -9315,8 +9348,7 @@ mod pending_and_shed_tests {
 
     fn make_mapped_window(device: &ID3D12Device, start: u64, len: u64) -> Arc<Shadow> {
         let buf = warp_buffer(device);
-        let gpu = unsafe { buf.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buf, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buf, std::ptr::null_mut(), start, len);
         shadow.window = true;
         shadow.mapped = true;
         MAPPED[0].fetch_add(len, Ordering::Relaxed);
@@ -9325,8 +9357,7 @@ mod pending_and_shed_tests {
 
     fn make_owned_shadow(device: &ID3D12Device, start: u64, len: u64, window: bool) -> Arc<Shadow> {
         let buf = warp_buffer(device);
-        let gpu = unsafe { buf.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buf, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buf, std::ptr::null_mut(), start, len);
         shadow.owned = true;
         shadow.window = window;
         let aligned = len.next_multiple_of(1 << 16);
@@ -9343,8 +9374,7 @@ mod pending_and_shed_tests {
         assert!(size >= CARD_LEAST);
         let buf = warp_buffer(device);
         let staging = warp_buffer(device);
-        let gpu = unsafe { buf.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buf, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buf, std::ptr::null_mut(), start, len);
         shadow.card = Some(Card {
             staging,
             before: Mutex::default(),
@@ -9361,8 +9391,7 @@ mod pending_and_shed_tests {
     fn make_pc_mirror(device: &ID3D12Device, start: u64, len: u64) -> Arc<Shadow> {
         assert!(len.next_multiple_of(1 << 16) >= CARD_LEAST);
         let buf = warp_buffer(device);
-        let gpu = unsafe { buf.GetGPUVirtualAddress() };
-        Arc::new(Shadow::new(buf, std::ptr::null_mut(), gpu, start, len))
+        Arc::new(Shadow::new(buf, std::ptr::null_mut(), start, len))
     }
 
     #[test]
@@ -9380,7 +9409,7 @@ mod pending_and_shed_tests {
         let mut backing = vec![0u8; len];
         let data = backing.as_mut_ptr();
         let buf = warp_buffer(&device);
-        let shadow = Shadow::new(buf, data, 0, start as u64, len as u64);
+        let shadow = Shadow::new(buf, data, start as u64, len as u64);
         *shadow.before.lock().unwrap() = Some(vec![0; len]);
         assert_eq!(shadow.last_write.load(Ordering::Relaxed), u64::MAX);
         assert!(!shadow.writes_pending());
@@ -9737,5 +9766,36 @@ mod pending_and_shed_tests {
         let map = buffers.read().unwrap();
         assert!(map[&(0x9200_0000, 3)].shadow.is_none());
         assert!(map[&(0x9300_0000, 4)].shadow.is_none());
+    }
+}
+
+/// A copy's offsets in its buffer, taken without a call into the host
+/// (`crate::draw`'s views and root arguments).
+#[cfg(test)]
+pub(crate) mod cpu_path_tests {
+    use std::sync::Arc;
+
+    use super::Shadow;
+    use crate::host::pix_test_support::mock_resource_at;
+
+    /// A copy made as every constructor makes one ([`Shadow::new`]), on a
+    /// buffer whose GPU address is `gpu`.
+    pub(crate) fn copy(gpu: u64, start: u64, len: u64) -> Arc<Shadow> {
+        Arc::new(Shadow::new(mock_resource_at(gpu), std::ptr::null_mut(), start, len))
+    }
+
+    #[test]
+    fn a_buffer_offset_is_the_gpu_address_less_the_buffers() {
+        for (gpu, start) in [(0x10_0000_0000u64, 0x8000_0000u64), (0x10_0001_0000, 0x8000_0010), (0x7_FFFF_0000, 0x8123_4567)] {
+            let s = copy(gpu, start, 64 << 10);
+            // SAFETY: a live (mock) resource.
+            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+            assert_eq!(base, gpu);
+            for at in [0u64, 1, 15, 16, 255, 256, 4097, (64 << 10) - 1] {
+                let address = start + at;
+                assert_eq!(s.buffer_offset(address), s.gpu(address) - base, "{start:#x}+{at:#x}");
+                assert_eq!(s.buffer_offset(address), at);
+            }
+        }
     }
 }

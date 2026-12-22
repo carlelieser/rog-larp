@@ -4965,6 +4965,7 @@ fn early_feed_versions_survive_a_delayed_graphics_read_body() {
             h.behind_copies(queue);
             h.with_queue(queue, |q| {
                 q.Wait(&gate, version).unwrap();
+                crate::heapfeed::settle();
                 q.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
                 q.Signal(&done, version).unwrap();
             });
@@ -6520,7 +6521,7 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 }
 
 /// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+const HELD_LATELY: usize = 32;
 
 /// Metadata accumulated during recording and read back at submission.
 /// When both are needed, take deferred before recording; never call back
@@ -15396,6 +15397,7 @@ impl Host {
         };
         // SAFETY: our queue, a closed list and our fence.
         let signalled = unsafe {
+            crate::heapfeed::settle();
             self.mip_queue.ExecuteCommandLists(&[Some(command)]);
             self.mip_queue.Signal(&self.mip_fence, value)
         };
@@ -15648,6 +15650,7 @@ impl Host {
                             emit_run(&list, r_idx, &mut local);
                         }
                         list.Close()?;
+                        crate::heapfeed::settle();
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })
@@ -15675,6 +15678,7 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, r_idx, &mut local);
                     list.Close()?;
+                    crate::heapfeed::settle();
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })
@@ -16273,6 +16277,7 @@ impl Host {
         // reservation must also finish before SubmitStart.
         let _start = SubmitStartPending::enter();
         // SAFETY: a closed list and our queue.
+        crate::heapfeed::settle();
         crate::submitzones::host(|| self.with_queue(crate::queues::GRAPHICS, |q| unsafe { q.ExecuteCommandLists(&list) }));
         PRE_SENDS[1].fetch_add(1, Ordering::Relaxed);
         pre.sent(number);
@@ -16918,6 +16923,7 @@ impl Host {
                 }
                 list.Close()?;
                 self.with_queue(crate::queues::GRAPHICS, |graphics| -> windows::core::Result<()> {
+                    crate::heapfeed::settle();
                     graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
                     graphics.Signal(fence, sent)
                 })?;
@@ -17079,6 +17085,7 @@ impl Host {
                     crate::queues::WHY_SEND,
                 );
                 self.with_queue(crate::queues::GRAPHICS, |graphics| -> windows::core::Result<()> {
+                    crate::heapfeed::settle();
                     graphics.ExecuteCommandLists(&lists);
                     graphics.Signal(&fence, sent)
                 })?;
@@ -17520,6 +17527,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    crate::heapfeed::settle();
                     let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
@@ -17763,6 +17771,7 @@ impl Host {
                         &held
                     };
                     // SAFETY: closed lists and our queue.
+                    crate::heapfeed::settle();
                     unsafe { q.ExecuteCommandLists(call) };
                 },
             );
@@ -18342,6 +18351,7 @@ impl Host {
         if !held.is_empty() {
             ahead::count(ahead::Count::Alone, 1);
             // SAFETY: closed lists and our queue.
+            crate::heapfeed::settle();
             unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&held) };
         }
     }
@@ -18363,6 +18373,7 @@ impl Host {
         unsafe {
             list.Close()?;
             let cmd: ID3D12CommandList = list.cast()?;
+            crate::heapfeed::settle();
             self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
         }
         Ok(())
@@ -18435,6 +18446,7 @@ impl Host {
                     work.start();
                 }
             }, |queue| unsafe {
+                crate::heapfeed::settle();
                 queue.ExecuteCommandLists(&[Some(cmd)]);
                 queue.Signal(fence, value)
             });
@@ -18479,6 +18491,7 @@ impl Host {
         // SAFETY: closed list, caller fence and host fence are live. Our turn
         // excludes Present and higher queue marks without holding a mutex.
         let (caller, host) = unsafe {
+            crate::heapfeed::settle();
             queue.ExecuteCommandLists(&[Some(cmd)]);
             let caller = queue.Signal(fence, value);
             let host = queue.Signal(&self.fences[graphics], mark)
@@ -21727,8 +21740,9 @@ impl HostList {
         first
     }
 
-    /// Diagnostics (the repeat check): whether the list holds `shadow`.
-    #[cfg(feature = "diagnostics")]
+    /// Diagnostics (the repeat check), and tests: whether the list holds
+    /// `shadow`.
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let deferred = self.deferred();
         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -33016,6 +33030,72 @@ mod initialized_host_tests {
     }
 }
 
+/// The places a list keeps of the copies its draws held lately
+/// ([`HostList::hold_copy`]).
+#[cfg(test)]
+mod held_lately_tests {
+    use std::sync::Arc;
+
+    use super::pix_test_support::mock_host_list;
+    use crate::shadow::Shadow;
+
+    fn copies(n: u64) -> Vec<Arc<Shadow>> {
+        (0..n).map(|i| crate::shadow::cpu_path_tests::copy(0x20_0000_0000 + (i << 16), 0x9000_0000 + (i << 16), 1 << 16)).collect()
+    }
+
+    /// More copies than the places, held in orders that make them meet at
+    /// the same place: each list's first hold of a copy says so, every later
+    /// one does not, whether the place still names it or another copy took
+    /// the place meanwhile; a list cleared for reuse holds nothing.
+    #[test]
+    fn a_list_says_its_first_hold_of_each_copy_once() {
+        let copies = copies(100);
+        let (list, _log) = mock_host_list();
+        for c in &copies {
+            assert!(list.hold_copy(c), "first hold");
+        }
+        assert_eq!(list.deferred().copies_held.len(), copies.len());
+        for round in 0..3 {
+            for c in copies.iter().rev().chain(copies.iter().step_by(3)) {
+                assert!(!list.hold_copy(c), "round {round}: held already");
+            }
+        }
+        assert_eq!(list.deferred().copies_held.len(), copies.len(), "nothing held twice");
+        // Another list holds none of them.
+        let (other, _log) = mock_host_list();
+        for c in copies.iter().take(40) {
+            assert!(other.hold_copy(c));
+            assert!(!other.hold_copy(c));
+        }
+        // Cleared for reuse: no place names a copy, and every hold is a first again.
+        let mut evicted = Default::default();
+        list.clear(&mut evicted);
+        drop(evicted);
+        assert!(list.held_lately.iter().all(|p| p.load(std::sync::atomic::Ordering::Relaxed) == 0));
+        assert!(list.deferred().copies_held.is_empty());
+        for c in copies.iter().take(40) {
+            assert!(list.hold_copy(c), "first hold after the clear");
+            assert!(!list.hold_copy(c));
+        }
+    }
+
+    /// A place names a copy only while the list holds it: the copy cannot
+    /// be freed and its address reused by another while named.
+    #[test]
+    fn a_named_copy_is_always_one_the_list_holds() {
+        let copies = copies(200);
+        let (list, _log) = mock_host_list();
+        for c in copies.iter().chain(copies.iter().rev()) {
+            list.hold_copy(c);
+            let deferred = list.deferred();
+            for p in &list.held_lately {
+                let named = p.load(std::sync::atomic::Ordering::Relaxed);
+                assert!(named == 0 || deferred.copies_held.contains_key(&named));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod pix_test_support {
     use super::*;
@@ -33274,11 +33354,20 @@ pub(crate) mod pix_test_support {
     }
 
     const RES_VTBL_SLOTS: usize = size_of::<ID3D12Resource_Vtbl>() / size_of::<*const ()>();
+    const RES_SLOT_GET_GPU_VIRTUAL_ADDRESS: usize =
+        std::mem::offset_of!(ID3D12Resource_Vtbl, GetGPUVirtualAddress) / size_of::<*const ()>();
 
     #[repr(C)]
     struct MockD3D12Resource {
         vtbl: *const [*const (); RES_VTBL_SLOTS],
         refs: AtomicU32,
+        gpu: u64,
+    }
+
+    /// `ID3D12Resource::GetGPUVirtualAddress`: the address it was made with.
+    unsafe extern "system" fn mock_res_gpu(this: *mut c_void) -> u64 {
+        // SAFETY: `this` is a live `MockD3D12Resource` allocated by `mock_resource_at`.
+        unsafe { (*this.cast::<MockD3D12Resource>()).gpu }
     }
 
     /// # Safety
@@ -33340,6 +33429,7 @@ pub(crate) mod pix_test_support {
         t[0] = mock_res_query_interface as *const ();
         t[SLOT_ADD_REF] = mock_res_add_ref as *const ();
         t[SLOT_RELEASE] = mock_res_release as *const ();
+        t[RES_SLOT_GET_GPU_VIRTUAL_ADDRESS] = mock_res_gpu as *const ();
         t
     }
 
@@ -33353,9 +33443,15 @@ pub(crate) mod pix_test_support {
     /// Builds a standalone [`ID3D12Resource`] backed by an in-memory COM vtable
     /// for unit tests comparing resource identities or recording targeted barriers.
     pub(crate) fn mock_resource() -> ID3D12Resource {
+        mock_resource_at(0)
+    }
+
+    /// [`mock_resource`], whose GPU virtual address is `gpu`.
+    pub(crate) fn mock_resource_at(gpu: u64) -> ID3D12Resource {
         let raw = Box::into_raw(Box::new(MockD3D12Resource {
             vtbl: &raw const MOCK_RES_VTBL.0,
             refs: AtomicU32::new(1),
+            gpu,
         }));
         // SAFETY: `raw` points to a live `MockD3D12Resource` with refcount 1 and an `ID3D12Resource`-compatible vtable.
         unsafe { ID3D12Resource::from_raw(raw.cast()) }

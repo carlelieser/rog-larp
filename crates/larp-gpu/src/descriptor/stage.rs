@@ -806,20 +806,38 @@ impl Hasher for KeyHasher {
 }
 
 /// A kept view: a record's staged view, the one all threads name.
+///
+/// In declared order (`repr(C)`): what a bind's look at it reads
+/// ([`kept_answers`], [`Taken::is_texture`], the frame of its last use) first, next
+/// to the count words of its `Arc`, so that a look reads one or two cache
+/// lines of it, not lines spread over it. The fields with drop glue keep
+/// their order among themselves (they are dropped in it).
+#[repr(C)]
 pub(crate) struct Kept {
-    staged: Staged,
-    view: View,
     /// The record's words (generation above, `i` below).
     key: u64,
+    /// `staged.index`, here beside `key` for [`kept_answers`]: set with
+    /// it at the making and never changed.
+    index: u32,
+    /// Whether the view is of a texture the title may fill itself
+    /// (`super::host::is_texture_view`), found at its making: the view does
+    /// not change, and the title object a shader view names lives as long
+    /// as the view answers (its release ends the view), so neither does
+    /// the answer. A use asks it here, not of the object.
+    is_texture: bool,
+    /// Kept by address ([`SHARED`]): a change told since its making met
+    /// `range` ([`changed`], which finds the view in [`RANGED_PLACED`]). It
+    /// answers no more.
+    met: AtomicBool,
+    /// Kept by address: the frame of its last use plus one.
+    used: AtomicU64,
+    staged: Staged,
+    view: View,
     /// The addresses whose changes the view is made again for ([`range`]).
     range: Option<(u64, u64)>,
     /// [`SEQ`] when its making began: every change up to it was there for
     /// the making to see.
     stamp: u64,
-    /// Kept by address ([`SHARED`]): a change told since its making met
-    /// `range` ([`changed`], which finds the view in [`RANGED_PLACED`]). It
-    /// answers no more.
-    met: AtomicBool,
     /// Of a buffer view: the host copy it reads, resolved at its making
     /// after `stamp` was taken. It stands while the view answers. It holds
     /// the copy no longer than `staged` holds the copy's buffer (a window
@@ -835,8 +853,6 @@ pub(crate) struct Kept {
     /// host side has a twin (an unordered view of a depth texture, whose
     /// host view is of the twin) keeps none, and its uses find it again.
     texture: Option<super::host::TextureUse>,
-    /// Kept by address: the frame of its last use plus one.
-    used: AtomicU64,
 }
 
 impl Drop for Kept {
@@ -904,6 +920,16 @@ const TEXTURE: u32 = 1 << 31;
 /// table.
 fn entry(i: u32) -> Option<&'static Entry> {
     TABLE.entry(i)
+}
+
+/// Tests: table entry `i`'s key set to `key`, counted as a change of the
+/// slots it gives ([`MOVED`]) when `counted`, as the layer's stores are.
+#[cfg(test)]
+pub(crate) fn test_key(i: u32, key: u64, counted: bool) {
+    entry(i).expect("an entry of the table").key.store(key, Release);
+    if counted {
+        moved_now();
+    }
 }
 
 /// The table's entry `i`, if its page is made.
@@ -1196,6 +1222,46 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
     }
 }
 
+/// Asks the processor to bring in the table entry [`quick`] and [`take`]
+/// read for record `r`, ahead of them: a hint, which reads nothing and
+/// changes nothing (a record read while the title rewrites it only hints
+/// at another entry).
+pub(crate) fn prefetch(r: &Record) {
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    if let Some(e) = entry {
+        super::prefetch_line(std::ptr::from_ref(&e.key).cast());
+    }
+}
+
+/// Asks the processor to bring in the kept view the table entry for record
+/// `r` names now ([`Entry::view`]), ahead of [`take`]'s and the bind's
+/// reads of it: the lines of the view up to [`KEPT_LINES`]. A hint: the
+/// place is read with no order and the view is not read; one let go
+/// meanwhile is only memory brought in for nothing (a hint does not fault).
+/// The entry should be in already ([`prefetch`], entries before).
+pub(crate) fn prefetch_kept(r: &Record) {
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    let Some(e) = entry else { return };
+    let kept = e.view.load(Relaxed).cast::<u8>().cast_const();
+    if kept.is_null() {
+        return;
+    }
+    for line in 0..KEPT_LINES {
+        super::prefetch_line(kept.wrapping_add(line * 64));
+    }
+}
+
+/// The cache lines of a kept view [`prefetch_kept`] brings in.
+const KEPT_LINES: usize = size_of::<Kept>().div_ceil(64);
+
 /// A slot carried in a record ([`carry`]).
 struct Carried {
     index: u32,
@@ -1355,6 +1421,16 @@ impl Taken {
         }
     }
 
+    /// `super::host::is_texture_view` of [`Taken::view`]: a kept view's as
+    /// found at its making ([`Kept::is_texture`]), with no look at the
+    /// title's object.
+    pub(crate) fn is_texture(&self) -> bool {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).is_texture,
+            Shows::Framed(f) => super::host::is_texture_view(&live_ref(*f).view),
+        }
+    }
+
     /// Its resolved copy, if it has one.
     pub(crate) fn answer(&self) -> Option<Answer<'_>> {
         fn r((copy, at, len): &Resolved) -> (&Arc<crate::shadow::Shadow>, u64, u64) {
@@ -1483,7 +1559,7 @@ fn touch(used: &AtomicU64, now: u64) {
 /// [`PLACED_TABLE`], the record's words, whose view it must be).
 fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool {
     answers(key, generation)
-        && k.staged.index == key as u32
+        && k.index == key as u32
         && match words {
             Some(words) => k.key == words,
             None => (k.key >> 32) as u32 == generation,
@@ -1554,7 +1630,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1634,7 +1710,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1878,7 +1954,9 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
     };
+    let is_texture = super::host::is_texture_view(&view);
     Ok(Arc::new(Kept {
+        index: staged.index,
         staged,
         view,
         key,
@@ -1887,6 +1965,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         met: AtomicBool::new(false),
         resolved,
         texture,
+        is_texture,
         used: AtomicU64::new(0),
     }))
 }
@@ -2745,6 +2824,7 @@ mod tests {
 
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
         Arc::new(Kept {
+            index: 0,
             staged: Staged {
                 slot: 0,
                 index: 0,
@@ -2759,8 +2839,97 @@ mod tests {
             met: AtomicBool::new(false),
             resolved: None,
             texture: None,
+            is_texture: false,
             used: AtomicU64::new(0),
         })
+    }
+
+    /// A kept view of `view`, its flag found as at a making.
+    fn kept_of(view: View) -> Arc<Kept> {
+        let mut kept = fake_kept(0, None);
+        let k = Arc::get_mut(&mut kept).unwrap();
+        k.is_texture = super::super::host::is_texture_view(&view);
+        k.view = view;
+        kept
+    }
+
+    /// A kept view answers a key whose index is its slot's, as the index
+    /// beside its key says; and that index is its staged slot's.
+    #[test]
+    fn a_kept_view_answers_by_the_index_kept_beside_its_key() {
+        let generation = 7u32;
+        let mut kept = fake_kept(u64::from(generation) << 32 | 3, None);
+        let k = Arc::get_mut(&mut kept).unwrap();
+        k.staged.index = 3;
+        k.index = 3;
+        let key = u64::from(generation) << 32 | 3;
+        assert!(kept_answers(&kept, key, generation, None));
+        assert!(kept_answers(&kept, key, generation, Some(key)));
+        assert!(!kept_answers(&kept, u64::from(generation) << 32 | 4, generation, None), "another slot's key");
+        assert!(!kept_answers(&kept, key, generation, Some(key + 1)), "other words");
+        // The look's fields lie at the start of the view, before its slot.
+        assert!(std::mem::offset_of!(Kept, used) < std::mem::offset_of!(Kept, staged));
+        assert!(std::mem::offset_of!(Kept, used) + 8 <= 48, "within the first line with the Arc's counts");
+    }
+
+    /// The prefetch hints read nothing they change and fault on nothing:
+    /// records of each kind, of entries in and past the tables, torn ones,
+    /// and no record at all.
+    #[test]
+    fn prefetch_hints_are_harmless_for_any_record() {
+        for generation in [0u32, 1, PLACED << KIND_SHIFT | 5, MIP << KIND_SHIFT | 5, u32::MAX] {
+            for i in [0u32, 1, 4096, u32::MAX] {
+                let r = Record { i, generation, carried: [i, generation, 0, ENTRY, 0xDEAD] };
+                let before = (r.i, r.generation, r.carried);
+                prefetch(&r);
+                prefetch_kept(&r);
+                assert_eq!((r.i, r.generation, r.carried), before);
+            }
+        }
+        // Slots as the title's heaps lay them: 32 bytes on a 32-byte boundary.
+        #[repr(C, align(32))]
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        struct Slot([u32; 8]);
+        let records = [
+            Slot([0; 8]),
+            Slot([super::super::VIEW_TAG, 7, 0, 0, 0, 0, 0, 0]),
+            Slot([super::super::VIEW_TAG, u32::MAX, PLACED << KIND_SHIFT, 1, 2, 0, ENTRY, 3]),
+        ];
+        let copy = records;
+        for at in &records {
+            let handle = at.0.as_ptr() as u64;
+            super::super::prefetch_chain(Some(handle), Some(handle), Some(handle));
+        }
+        super::super::prefetch_chain(None, None, None);
+        super::super::prefetch_chain(Some(0), None, None);
+        assert_eq!(records, copy, "nothing written");
+    }
+
+    /// A taken kept view answers whether it is of a texture as the view
+    /// itself does, for each kind of view, without asking the object.
+    #[test]
+    fn a_taken_view_says_it_is_of_a_texture_as_its_view_does() {
+        use crate::resource::title_test_support::{title_buffer, title_texture};
+        let mut bytes = vec![0u8; 256];
+        let buffer = title_buffer(bytes.as_mut_ptr(), 256);
+        let texture = title_texture();
+        let mut placed_texture = [0u32; 14];
+        placed_texture[0] = 3;
+        let mut placed_buffer = [0u32; 14];
+        placed_buffer[0] = 1;
+        for (view, expected) in [
+            (View::Constant(0x1000, 256), false),
+            (View::Shader(buffer.this() as usize, None), false),
+            (View::Shader(texture.this() as usize, None), true),
+            (View::Placed(false, placed_texture, [0; 16]), true),
+            (View::Placed(false, placed_buffer, [0; 16]), false),
+            (View::Placed(true, placed_texture, [0; 16]), false),
+            (View::Unordered(texture.this() as usize, 0, None), false),
+        ] {
+            assert_eq!(super::super::host::is_texture_view(&view), expected, "{view:?}");
+            let kept = kept_of(view);
+            assert_eq!(Taken::kept(&kept, Found::Table, false).is_texture(), expected);
+        }
     }
 
     #[cfg(feature = "diagnostics")]
@@ -2801,6 +2970,7 @@ mod tests {
         let k = Arc::get_mut(&mut kept).unwrap();
         k.view = View::Shader(0, None);
         k.staged.index = heap.base;
+        k.index = heap.base;
         k.staged.resource = Some(buffer.clone());
         retire(Ended::Kept(kept));
 

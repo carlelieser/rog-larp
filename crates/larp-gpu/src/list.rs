@@ -1895,6 +1895,28 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Whether `b` is an unordered access barrier on every resource, as
+/// [`UAV_BARRIER`] (its flags none: not split).
+fn is_uav_on_all(b: &Barrier) -> bool {
+    b.kind == UAV_BARRIER.kind && b.flags == 0 && b.first.is_null()
+}
+
+/// Puts an unordered access barrier on every resource among a call's host
+/// barriers, unless one is there already (it orders all shader writes
+/// before against all work after; a second one in the same call orders
+/// nothing more).
+fn wait_for_all_writes(host: &mut Vec<Barrier>) {
+    if !host.iter().any(is_uav_on_all) {
+        host.push(UAV_BARRIER);
+    }
+}
+
+thread_local! {
+    /// The host barriers of the thread's barrier calls ([`barrier`]): kept
+    /// for their room, taken out while a call runs.
+    static HOST_BARRIERS: std::cell::Cell<Vec<Barrier>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
@@ -1906,16 +1928,19 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         crate::barriers::flush(list);
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        // The host barriers, in the thread's vector (a barrier call made
+        // one each time).
+        let mut host = HOST_BARRIERS.take();
+        host.clear();
+        host.extend(barriers.iter().filter_map(|b| host_barrier(list, b)));
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
+        // a barrier on one waits for every shader write before it. (One
+        // such barrier on every resource does it for all of the call's
+        // buffers, and a second one beside it would wait for nothing more.)
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
-            host.push(UAV_BARRIER);
+            wait_for_all_writes(&mut host);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
@@ -1935,6 +1960,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
+        }
+        // (A call of many barriers keeps no more room than this.)
+        if host.capacity() <= 256 {
+            host.clear();
+            HOST_BARRIERS.set(host);
         }
     }
     0
@@ -4732,7 +4762,7 @@ mod pix_table_tests {
     use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
     use crate::pix::{DecodedMarker, EventKind, MAX_LIST_EVENT_DEPTH, MarkerColor};
 
-    fn test_list(host: crate::host::HostList) -> Box<List> {
+    pub(super) fn test_list(host: crate::host::HostList) -> Box<List> {
         Box::new(List {
             object: Object::new(&NEWER_LIST_FUNCTIONS),
             kind: 0,
@@ -5108,6 +5138,147 @@ mod pix_table_tests {
             returned_saw_free.load(Ordering::SeqCst),
             "returned value (e.g. evicted bind buffers from reset) must drop strictly after List::state unlocks"
         );
+    }
+}
+
+#[cfg(test)]
+mod buffer_wait_tests {
+    use super::{Barrier, This, UAV_BARRIER, is_uav_on_all, wait_for_all_writes};
+
+    fn uav(first: usize, flags: u32) -> Barrier {
+        Barrier { kind: 2, flags, first: first as This, second: 0, last: 0 }
+    }
+
+    fn transition(first: usize) -> Barrier {
+        Barrier { kind: 0, flags: 0, first: first as This, second: 0xFFFF_FFFF, last: 0x8 }
+    }
+
+    fn all_resource_uavs(host: &[Barrier]) -> usize {
+        host.iter().filter(|b| is_uav_on_all(b)).count()
+    }
+
+    #[test]
+    fn a_call_gets_one_barrier_on_every_resource_for_its_buffers() {
+        // None among the call's: one is added, behind them.
+        let mut host = vec![transition(0x1000), uav(0x2000, 0)];
+        wait_for_all_writes(&mut host);
+        assert_eq!(host.len(), 3);
+        assert!(is_uav_on_all(&host[2]));
+        // The title's own one on every resource is enough.
+        let mut host = vec![transition(0x1000), uav(0, 0)];
+        wait_for_all_writes(&mut host);
+        assert_eq!(host.len(), 2);
+        assert_eq!(all_resource_uavs(&host), 1);
+        // Asked again for the same call: still one.
+        wait_for_all_writes(&mut host);
+        assert_eq!(all_resource_uavs(&host), 1);
+    }
+
+    #[test]
+    fn only_a_whole_unsplit_barrier_on_every_resource_counts() {
+        assert!(is_uav_on_all(&UAV_BARRIER));
+        assert!(!is_uav_on_all(&uav(0x2000, 0)), "on one resource");
+        assert!(!is_uav_on_all(&uav(0, 1)), "the beginning of a split barrier");
+        assert!(!is_uav_on_all(&uav(0, 2)), "the end of a split barrier");
+        assert!(!is_uav_on_all(&transition(0)), "a transition");
+        assert!(!is_uav_on_all(&Barrier { kind: 1, flags: 0, first: std::ptr::null(), second: 0, last: 0 }), "aliasing");
+        // So beside any of those the barrier is still added.
+        for b in [uav(0x2000, 0), uav(0, 1), uav(0, 2), transition(0)] {
+            let mut host = vec![b];
+            wait_for_all_writes(&mut host);
+            assert_eq!(host.len(), 2);
+            assert!(is_uav_on_all(&host[1]));
+        }
+    }
+}
+
+/// The title's barrier calls ([`barrier`]) on a mock host list: what the
+/// host list is given, and the thread's vector they are made in.
+#[cfg(test)]
+mod barrier_call_tests {
+    use super::pix_table_tests::test_list;
+    use super::{Barrier, HOST_BARRIERS, List, This, barrier};
+    use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+    use crate::resource::title_test_support::title_buffer;
+
+    fn uav(first: This) -> Barrier {
+        Barrier { kind: 2, flags: 0, first, second: 0, last: 0 }
+    }
+
+    /// The unordered access barriers the host list was given since `from`
+    /// (the resource each names; 0: every resource).
+    fn uavs(ops: &[MockListPixOp], from: usize) -> Vec<usize> {
+        ops[from..]
+            .iter()
+            .filter_map(|op| match op {
+                MockListPixOp::UavBarrier(r) => Some(*r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_call_on_buffers_gives_the_host_one_barrier_on_every_resource() {
+        let (host, log) = mock_host_list();
+        let mut list = test_list(host);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        let mut bytes = vec![0u8; 256];
+        let (a, b) = (title_buffer(bytes.as_mut_ptr(), 128), title_buffer(bytes[128..].as_mut_ptr(), 128));
+        let mut seen = 0;
+        let mut call = |barriers: &[Barrier]| -> Vec<usize> {
+            assert_eq!(barrier(this, barriers.len() as u32, barriers.as_ptr()), 0);
+            let ops = log.ops.lock().unwrap();
+            let new = uavs(&ops, seen);
+            seen = ops.len();
+            new
+        };
+        // Two buffers: one barrier on every resource, not one each.
+        assert_eq!(call(&[uav(a.this()), uav(b.this())]), [0]);
+        // The title's own barrier on every resource beside a buffer's: that one only.
+        assert_eq!(call(&[uav(a.this()), uav(std::ptr::null())]), [0]);
+        assert_eq!(call(&[uav(std::ptr::null()), uav(b.this())]), [0]);
+        // No buffer: the title's barriers as they are, nothing added; and
+        // nothing kept from the call before.
+        assert_eq!(call(&[uav(std::ptr::null()), uav(std::ptr::null())]), [0, 0]);
+        // A split barrier's end on every resource is not the whole barrier:
+        // the buffer's is added beside it.
+        let split_end = Barrier { flags: 2, ..uav(std::ptr::null()) };
+        assert_eq!(call(&[split_end, uav(a.this())]), [0, 0]);
+        // Nothing to give: nothing given.
+        assert_eq!(call(&[]), Vec::<usize>::new());
+        assert!(log.failures.lock().unwrap().is_empty(), "{:?}", log.failures.lock().unwrap());
+    }
+
+    #[test]
+    fn the_threads_vector_is_kept_empty_and_not_kept_when_large() {
+        let (host, log) = mock_host_list();
+        let mut list = test_list(host);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        let mut bytes = vec![0u8; 64];
+        let a = title_buffer(bytes.as_mut_ptr(), 64);
+        let few = [uav(a.this()), uav(std::ptr::null())];
+        barrier(this, few.len() as u32, few.as_ptr());
+        let kept = HOST_BARRIERS.take();
+        assert!(kept.is_empty() && kept.capacity() > 0, "kept for its room, empty");
+        let room = kept.as_ptr();
+        HOST_BARRIERS.set(kept);
+        // The next call makes its barriers in the same room.
+        barrier(this, few.len() as u32, few.as_ptr());
+        let kept = HOST_BARRIERS.take();
+        assert_eq!(kept.as_ptr(), room);
+        HOST_BARRIERS.set(kept);
+        // A call of many: given whole, its room not kept.
+        let many = vec![uav(std::ptr::null()); 300];
+        let before = log.ops.lock().unwrap().len();
+        barrier(this, many.len() as u32, many.as_ptr());
+        assert_eq!(uavs(&log.ops.lock().unwrap(), before).len(), 300);
+        let kept = HOST_BARRIERS.take();
+        assert!(kept.is_empty() && kept.capacity() <= 256);
+        HOST_BARRIERS.set(kept);
+        // And the next call is whole again.
+        let before = log.ops.lock().unwrap().len();
+        barrier(this, few.len() as u32, few.as_ptr());
+        assert_eq!(uavs(&log.ops.lock().unwrap(), before), [0]);
     }
 }
 
@@ -6923,6 +7094,7 @@ mod spec_guard_tests {
                         .Close()
                         .expect("close copy command list");
                     let cmd: ID3D12CommandList = copy_cmd.cast().expect("cast to ID3D12CommandList");
+                    crate::heapfeed::settle();
                     copy_queue.ExecuteCommandLists(&[Some(cmd)]);
                     copy_queue.Signal(&copy_fence, 1).expect("signal copy fence");
                     copy_fence

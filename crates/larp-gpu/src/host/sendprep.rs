@@ -27,9 +27,12 @@ use std::time::{Duration, Instant};
 
 use crate::object::This;
 
-/// Number of target groups for a large submission (2 groups -> single cut at 50%
-/// weight, balancing CPU/GPU overlap against per-group pre-submission overhead).
-const PARTS: usize = 2;
+/// Number of target groups for a large submission: cuts at a quarter and at
+/// half of its weight. The card starts on the first quarter once that much is
+/// prepared (with one cut at half it stood idle for the whole first half), and
+/// runs it while the second quarter is prepared; the last half goes in one
+/// group, so a submission costs one host call more than with a single cut.
+const PARTS: usize = 3;
 /// Minimum total submission weight before splitting is worthwhile on `> 16T` CPUs.
 const MIN_WEIGHT: u64 = 96;
 /// Minimum total submission weight on `<= 16T` CPUs to avoid over-splitting
@@ -325,7 +328,7 @@ fn plan_bounds(sums: &[Summary], min_weight: u64) -> Vec<usize> {
     if total < min_weight {
         return vec![0, n];
     }
-    let targets: [u64; PARTS - 1] = [total >> 1];
+    let targets: [u64; PARTS - 1] = [total >> 2, total >> 1];
     let mut bounds = vec![0];
     let mut t = 0;
     let mut weight = 0u64;
@@ -607,17 +610,18 @@ mod tests {
         }
     }
 
-    /// A cut is the first safe place with half of the weight before it,
-    /// whatever follows it; a cut refused there is tried again behind the
-    /// next list.
+    /// Each cut is the first safe place with a quarter, then half, of the
+    /// weight before it, whatever follows it; a cut refused there is tried
+    /// again behind the next list, and one list past both marks makes one cut.
     #[test]
-    fn the_cut_is_the_first_safe_place_past_half_the_weight() {
+    fn the_cuts_are_the_first_safe_places_past_a_quarter_and_half_the_weight() {
         let of = |weights: &[u64]| -> Vec<Summary> {
             weights.iter().map(|&weight| Summary { weight, ..Default::default() }).collect()
         };
         assert_eq!(plan_bounds(&of(&[100, 1, 1, 1]), MIN_WEIGHT), [0, 1, 4]);
         assert_eq!(plan_bounds(&of(&[1, 1, 1, 100]), MIN_WEIGHT), [0, 4]);
-        assert_eq!(plan_bounds(&of(&[60, 60, 1, 1, 1, 1]), MIN_WEIGHT), [0, 2, 6]);
+        assert_eq!(plan_bounds(&of(&[60, 60, 1, 1, 1, 1]), MIN_WEIGHT), [0, 1, 2, 6]);
+        assert_eq!(plan_bounds(&of(&[30, 30, 30, 30, 30]), MIN_WEIGHT), [0, 2, 3, 5]);
         assert_eq!(plan_bounds(&of(&[40, 40, 10]), MIN_WEIGHT), [0, 3]);
         // The first place with enough before it is refused: the second list
         // may write anywhere. The next one is taken.
@@ -632,7 +636,7 @@ mod tests {
             .map(|_| Summary { weight: 20, ..Default::default() })
             .collect();
         let bounds = plan_bounds(&sums, MIN_WEIGHT);
-        assert_eq!(bounds, vec![0, 4, 8]);
+        assert_eq!(bounds, vec![0, 2, 4, 8]);
     }
 
     #[test]
@@ -728,11 +732,11 @@ mod tests {
             .map(|_| Summary { weight: 20, ..Default::default() })
             .collect();
         assert_eq!(plan_bounds(&medium, min_weight_for_cpus(16)), vec![0, 8]);
-        assert_eq!(plan_bounds(&medium, min_weight_for_cpus(24)), vec![0, 4, 8]);
+        assert_eq!(plan_bounds(&medium, min_weight_for_cpus(24)), vec![0, 2, 4, 8]);
 
         let heavy: Vec<Summary> = (0..8)
             .map(|_| Summary { weight: 64, ..Default::default() })
             .collect();
-        assert_eq!(plan_bounds(&heavy, min_weight_for_cpus(16)), vec![0, 4, 8]);
+        assert_eq!(plan_bounds(&heavy, min_weight_for_cpus(16)), vec![0, 2, 4, 8]);
     }
 }

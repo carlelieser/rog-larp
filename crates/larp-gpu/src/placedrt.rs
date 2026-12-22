@@ -316,6 +316,7 @@ impl Init {
                     return Err(e);
                 }
             };
+            crate::heapfeed::settle();
             self.queue.ExecuteCommandLists(&[Some(list)]);
             self.value += 1;
             // A null event: returns once the fence has the value. (A removed

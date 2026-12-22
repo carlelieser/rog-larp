@@ -1,4 +1,6 @@
-//! Experimental scheduling of the title's parallel recording tasks.
+//! Scheduling of the title's parallel recording tasks: on by default on the
+//! supported retail build, `LARP_REA_SCHED=0` (or `off`, `false`, `no`)
+//! leaves the title's own order.
 //!
 //! Only the worker ring is reordered. The render list establishes command
 //! list submission order, so only adjacent split parts are inserted there.
@@ -19,8 +21,13 @@ const SWITCH: &str = "LARP_REA_SCHED";
 const LIGHT: usize = 0x015B_4AA0;
 const WATER: usize = 0x0125_8AD0;
 
+/// On unless the switch says off; a value that is none of the words warns
+/// and leaves it on.
 fn enabled(value: Option<&OsStr>) -> bool {
-    larp_core::switch::word_in(SWITCH, value, &["1", "0", "off", "false", "no"]) == Some("1")
+    !matches!(
+        larp_core::switch::word_in(SWITCH, value, &["1", "on", "true", "yes", "0", "off", "false", "no"]),
+        Some("0" | "off" | "false" | "no")
+    )
 }
 
 fn supported(hash: &str, run: usize) -> bool {

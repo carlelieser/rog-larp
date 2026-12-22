@@ -4194,6 +4194,48 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     Table(f)
 };
 
+/// Title resources made as the title's calls make them, for tests of what
+/// the layer does with them, with no host side.
+#[cfg(test)]
+pub(crate) mod title_test_support {
+    use super::*;
+
+    /// A title resource, dropped with the test.
+    pub(crate) struct TitleResource(Box<Resource>);
+
+    impl TitleResource {
+        /// The resource as the title names it.
+        pub(crate) fn this(&self) -> This {
+            std::ptr::from_ref::<Resource>(&self.0).cast()
+        }
+    }
+
+    /// A title buffer of `len` bytes in memory the title mapped at `data`.
+    pub(crate) fn title_buffer(data: *mut u8, len: u64) -> TitleResource {
+        let desc = ResourceDesc {
+            dimension: BUFFER,
+            alignment: 0,
+            width: len,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            flags: 0,
+        };
+        let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        TitleResource(new_resource(desc, heap, 0, Backing::Address(data), 0, std::ptr::null(), &[]))
+    }
+    /// A 2D title texture, as the title makes one (no memory behind it).
+    pub(crate) fn title_texture() -> TitleResource {
+        let desc = copyable_footprints_tests::tex2d_desc(28, 16, 16, 1, 1);
+        let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        TitleResource(new_resource(desc, heap, 0, Backing::Address(std::ptr::null_mut()), 0, std::ptr::null(), &[]))
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod copyback_tests {
     use super::*;

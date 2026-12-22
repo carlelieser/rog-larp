@@ -1031,6 +1031,7 @@ mod tests {
             list.CopyTextureRegion(&copy_dst_buf, 0, 0, 0, &copy_src_tex, None);
             list.Close().expect("Close command list");
 
+            crate::heapfeed::settle();
             queue.ExecuteCommandLists(&[Some(list.cast().expect("ID3D12CommandList"))]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
             let event = CreateEventW(None, false, false, None).expect("CreateEventW");

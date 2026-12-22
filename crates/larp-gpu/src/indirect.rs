@@ -1159,6 +1159,7 @@ mod clamp_shader_tests {
             ));
 
             list.Close().expect("Close");
+            crate::heapfeed::settle();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
             let event = CreateEventW(None, false, false, None).expect("CreateEventW");
