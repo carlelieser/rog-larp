@@ -21781,8 +21781,9 @@ impl HostList {
         true
     }
 
-    /// Diagnostics (the repeat check): whether the list holds `shadow`.
-    #[cfg(feature = "diagnostics")]
+    /// Diagnostics (the repeat check), and tests: whether the list holds
+    /// `shadow`.
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let deferred = self.deferred();
         let key = std::sync::Arc::as_ptr(shadow) as usize;

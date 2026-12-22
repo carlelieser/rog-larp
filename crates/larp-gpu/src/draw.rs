@@ -2239,6 +2239,45 @@ struct Picks<T = crate::shadow::Shadow> {
     holds_only: Option<(std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>, std::sync::Arc<[bool]>)>,
 }
 
+/// A heap pass's asks of the copies its spans cover, in `list`, at frame
+/// `frame`: each copy's span refreshed, except an unwatched copy already
+/// refreshed at this frame (by any list: `Shadow::whole_due`, which takes
+/// the frame when it admits it). Of the copies an ask would only hold
+/// (`holds_only`), those admitted are held in one go, the set holding them
+/// alive (`HostList::hold_set`): the same copies held, by the same lists,
+/// as their asks one by one would hold, with no look at each but its
+/// admission. In a replay, and with the diagnostics' notes of each use,
+/// those are asked one by one as the rest.
+fn ask_heap_spans(list: &crate::host::HostList, spans: &HeldSet, holds_only: &[bool], frame: u64) {
+    let admitted = |shadow: &crate::shadow::Shadow| !shadow.unwatched() || shadow.whole_due(frame);
+    let ask = |(shadow, from, to): &(std::sync::Arc<crate::shadow::Shadow>, u64, u64)| {
+        shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+    };
+    if cfg!(feature = "diagnostics") {
+        for span in spans.iter().filter(|s| admitted(&s.0)) {
+            ask(span);
+        }
+        return;
+    }
+    // Admitted once each, in the spans' order (an admission takes the frame).
+    let mut only = Vec::new();
+    for (i, (span, &holds)) in spans.iter().zip(holds_only).enumerate() {
+        if !admitted(&span.0) {
+            continue;
+        }
+        if holds {
+            only.push(i);
+        } else {
+            ask(span);
+        }
+    }
+    if !list.hold_set(spans, only.iter().copied()) {
+        for &i in &only {
+            ask(&spans[i]);
+        }
+    }
+}
+
 /// The spans a heap pass asks of, as [`Picks`] publishes them.
 pub(crate) type HeldSet = std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>;
 
@@ -6081,22 +6120,7 @@ impl State {
         // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
-        // The copies an ask would only hold are held in one go, the set
-        // holding them alive (`HostList::hold_set`): nothing of theirs is
-        // read here. (Their whole-refresh stamps gate nothing else: an ask of
-        // theirs copies nothing.) In a replay, and with the diagnostics'
-        // notes of each use, they are asked one by one as the rest.
-        let held = !cfg!(feature = "diagnostics")
-            && list.hold_set(&spans, holds_only.iter().enumerate().filter(|&(_, &only)| only).map(|(i, _)| i));
-        for ((shadow, from, to), &only) in spans.iter().zip(holds_only.iter()) {
-            if held && only {
-                continue;
-            }
-            if shadow.unwatched() && !shadow.whole_due(frame) {
-                continue;
-            }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
-        }
+        ask_heap_spans(list, &spans, &holds_only, frame);
         drop(refresh_zone);
         pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
@@ -11746,7 +11770,7 @@ mod picks_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{HeapPass, Mutex, Picked, Picks, Reads};
+    use super::{HeapPass, HeldSet, Mutex, Picked, Picks, Reads};
     use larp_shader::ResourceType;
 
     /// The memo hands out the copy it keeps without a hold of the
@@ -11796,6 +11820,25 @@ mod picks_tests {
             assert_eq!(reads.names(k), by_kind, "{k}");
             assert_eq!(reads.has(k), by_kind || picks.contains(&k), "{k}");
         }
+    }
+
+    /// A heap pass holds a copy of the layer's in the lists its ask one by
+    /// one held it in: an unwatched copy in the first list to ask it at a
+    /// frame, not in another at that frame, and again at a later frame.
+    #[test]
+    fn a_heap_pass_holds_an_unwatched_copy_once_a_frame_as_its_asks_did() {
+        let copy = crate::shadow::Shadow::test_owned(0x9000, 64);
+        let set: HeldSet = vec![(copy.clone(), 0x9000, 0x9040)].into();
+        let only: Vec<bool> = vec![true];
+        let (first, _) = crate::host::pix_test_support::mock_host_list();
+        let (second, _) = crate::host::pix_test_support::mock_host_list();
+        let (later, _) = crate::host::pix_test_support::mock_host_list();
+        super::ask_heap_spans(&first, &set, &only, 5);
+        super::ask_heap_spans(&second, &set, &only, 5);
+        assert!(first.holds_copy(&copy), "the first list to ask at the frame holds it");
+        assert!(!second.holds_copy(&copy), "not again at the same frame");
+        super::ask_heap_spans(&later, &set, &only, 6);
+        assert!(later.holds_copy(&copy), "again at a later frame");
     }
 
     /// Which spans' copies a heap pass only holds: found once per
