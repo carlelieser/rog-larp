@@ -52,9 +52,19 @@ pub(crate) enum Call {
     /// A wait for a frame event that blocks (the flip event before each
     /// present).
     EventWait,
+    /// A view, sampler or descriptor copy made into a descriptor heap.
+    Descriptors,
+    /// A resource or heap made (committed, placed, at an address).
+    Creates,
+    /// A resource's `Map` or `Unmap`.
+    Maps,
+    /// A fence's `GetCompletedValue`, `SetEventOnCompletion` or CPU `Signal`.
+    Fences,
+    /// A command list's `Close` or `Reset`, or an allocator's `Reset`.
+    ListOpenClose,
 }
 
-const CALLS: usize = 6;
+const CALLS: usize = 11;
 const NAMES: [&str; CALLS] = [
     "ExecuteCommandLists",
     "a queue's Signal",
@@ -62,6 +72,11 @@ const NAMES: [&str; CALLS] = [
     "the present",
     "polls of a frame event",
     "blocking waits for a frame event",
+    "descriptor writes and copies",
+    "resource and heap creates",
+    "maps and unmaps",
+    "fence reads, event waits set and CPU signals",
+    "list closes and resets, allocator resets",
 ];
 
 /// Something the title's threads do in a frame, placed in the frame by

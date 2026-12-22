@@ -223,6 +223,7 @@ impl Drop for FenceRef {
 }
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Fences);
     let _zone = larp_tracy::zone_fine!("fence: completed value");
     fence(this).value.load(Ordering::Acquire)
 }
@@ -255,6 +256,7 @@ fn wait_null_event_with(this: This, target: u64, settle: impl FnOnce()) -> HRESU
 }
 
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Fences);
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
     if event.is_null() {
         return wait_null_event_with(this, value, || {
@@ -311,6 +313,7 @@ fn publish_locked(this: This, value: u64, waiters: &mut Vec<(u64, Completion)>) 
     });
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Fences);
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     crate::queue::release_held(crate::queue::Releaser::Fence);

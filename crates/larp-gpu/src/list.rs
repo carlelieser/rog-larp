@@ -1518,6 +1518,7 @@ extern "system" fn allocator_release(this: This) -> u32 {
 }
 /// Nothing is recorded, so there is nothing to free.
 extern "system" fn allocator_reset(_: This) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::ListOpenClose);
     S_OK
 }
 
@@ -1541,6 +1542,7 @@ fn close_part(host: &crate::host::HostList, state: &recording::State) {
 }
 
 extern "system" fn close(this: This) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::ListOpenClose);
     let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
@@ -1550,6 +1552,7 @@ extern "system" fn close(this: This) -> HRESULT {
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::ListOpenClose);
     if allocator.is_null() {
         return E_INVALIDARG;
     }

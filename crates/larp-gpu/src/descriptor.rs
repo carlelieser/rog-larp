@@ -897,6 +897,7 @@ pub(crate) extern "system" fn create_rtv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
     if handle == 0 {
         return;
     }
@@ -919,6 +920,7 @@ pub(crate) extern "system" fn create_dsv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
     create_rtv(this, resource, desc, handle);
     if handle != 0 {
         // SAFETY: just written by `create_rtv`.
@@ -2203,6 +2205,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
@@ -2217,6 +2220,7 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     record(handle, View::Shader(resource as usize, words(desc)));
 }
@@ -2229,6 +2233,7 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
@@ -2243,6 +2248,7 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
@@ -2340,6 +2346,7 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
@@ -2378,6 +2385,7 @@ fn placed_record(handle: u64, view: View) {
 
 /// Device method.
 pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
     if let Some(desc) = words(desc) {
         record(handle, View::Sampler(desc));
     }
@@ -2385,6 +2393,7 @@ pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], ha
 
 /// Device method 0x1e8.
 pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
     }
@@ -2392,6 +2401,7 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
@@ -2429,6 +2439,7 @@ pub(crate) extern "system" fn copy(
     src_sizes: *const u32,
     kind: u32,
 ) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let Some(step) = increment(kind) else {
         return;
