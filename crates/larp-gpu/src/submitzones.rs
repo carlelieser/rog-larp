@@ -84,6 +84,28 @@ pub(crate) enum Place {
     MirrorDue,
     /// The lingering slots of released textures made null.
     Lingered,
+    // Inside the per-list stage after the steps (`Preludes`).
+    /// A list's named textures into the execution scopes.
+    Scopes,
+    /// `layouts_submitted`: a list's barrier layouts applied.
+    Layouts,
+    /// `copyback::behind`: the copy-back list behind the runs.
+    CopyBack,
+    // The title's list close and reset, on its recording threads.
+    /// A title list's `Close`, outside its parts below.
+    ListClose,
+    /// `barriers::flush` at a close.
+    CloseBarriers,
+    /// The fills held for the close (`fillclose`).
+    CloseFills,
+    /// The host list's own `Close`.
+    CloseHost,
+    /// A title list's `Reset`, outside its parts below.
+    ListReset,
+    /// `HostList::clear` at a reset.
+    ResetClear,
+    /// The host list opened on an allocator.
+    ResetOpen,
 }
 
 /// A wait or host call inside a place ([`within`]).
@@ -130,10 +152,20 @@ const NAMES: [&str; PLACES] = [
     "texture_send: texture_drain",
     "texture_send: held slots due",
     "texture_send: lingering slots nulled",
+    "preludes: named textures into the scopes",
+    "preludes: layouts_submitted",
+    "preludes: the copy-back behind the runs",
+    "list close: the rest",
+    "list close: barriers flushed",
+    "list close: the fills held for it",
+    "list close: the host Close",
+    "list reset: the rest",
+    "list reset: what it kept cleared",
+    "list reset: the host list opened",
 ];
 
 /// The places and stages there are.
-const PLACES: usize = 30;
+const PLACES: usize = 40;
 
 /// Per place or stage ([`NAMES`]): microseconds of its own, and times entered.
 static OWN: [[std::sync::atomic::AtomicU64; 2]; PLACES] =
@@ -210,6 +242,14 @@ fn time_to_at(place: Place, now: std::time::Instant) {
     });
 }
 
+/// Prelude lists recorded since the last report (`HostList::prelude`).
+static PRELUDES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A list's prelude list was recorded.
+pub(crate) fn prelude_recorded() {
+    PRELUDES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The report's line of the CPU timing (`LARP_CARD_TIMES`), per frame over
 /// `frames` frames: each place's and stage's own ms and how often it began,
 /// heaviest first.
@@ -226,6 +266,7 @@ pub(crate) fn report(frames: f64) {
         })
         .filter(|&(us, n, _)| us > 0 || n > 0)
         .collect();
+    let preludes = PRELUDES_MADE.swap(0, std::sync::atomic::Ordering::Relaxed);
     if rows.is_empty() {
         return;
     }
@@ -237,8 +278,9 @@ pub(crate) fn report(frames: f64) {
         .collect();
     tracing::info!(
         "the layer's submit path on the CPU (LARP_CARD_TIMES), per frame over {frames:.0} frames, each place's own ms \
-         (times begun a frame), {:.3} ms in all: {}",
+         (times begun a frame), {:.3} ms in all, {:.2} prelude lists recorded a frame: {}",
         total as f64 / 1e3 / frames,
+        preludes as f64 / frames,
         parts.join("; ")
     );
 }
@@ -286,6 +328,16 @@ fn of(place: Place) -> Zone {
         Place::TextureDrain => at!("texture_send: texture_drain"),
         Place::MirrorDue => at!("texture_send: held slots due"),
         Place::Lingered => at!("texture_send: lingering slots nulled"),
+        Place::Scopes => at!("preludes: named textures into the scopes"),
+        Place::Layouts => at!("preludes: layouts_submitted"),
+        Place::CopyBack => at!("preludes: the copy-back behind the runs"),
+        Place::ListClose => at!("list close: the rest"),
+        Place::CloseBarriers => at!("list close: barriers flushed"),
+        Place::CloseFills => at!("list close: the fills held for it"),
+        Place::CloseHost => at!("list close: the host Close"),
+        Place::ListReset => at!("list reset: the rest"),
+        Place::ResetClear => at!("list reset: what it kept cleared"),
+        Place::ResetOpen => at!("list reset: the host list opened"),
     })
 }
 

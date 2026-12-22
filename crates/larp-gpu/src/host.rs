@@ -19115,6 +19115,7 @@ impl Host {
                 // Include reads that needed no barrier. A skipped list never
                 // runs, so its names cannot end an execution scope.
                 {
+                    let _place = crate::submitzones::enter(crate::submitzones::Place::Scopes);
                     let named = &list.recording().named;
                     scopes.title_with_rr(
                         list_start,
@@ -19123,7 +19124,10 @@ impl Host {
                         list.rr.has_conversion(),
                     );
                 }
-                list.layouts_submitted();
+                {
+                    let _place = crate::submitzones::enter(crate::submitzones::Place::Layouts);
+                    list.layouts_submitted();
+                }
                 lists.push(Some(ID3D12CommandList::clone(&list.list)));
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -19150,8 +19154,11 @@ impl Host {
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
-        if !own && let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
-            scopes.copyback(&mut lists, Some(behind.list), &behind.sources);
+        {
+            let _place = crate::submitzones::enter(crate::submitzones::Place::CopyBack);
+            if !own && let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
+                scopes.copyback(&mut lists, Some(behind.list), &behind.sources);
+            }
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
@@ -19943,12 +19950,18 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         self.leave_mesh();
-        crate::barriers::flush(self);
+        {
+            let _place = crate::submitzones::enter(crate::submitzones::Place::CloseBarriers);
+            crate::barriers::flush(self);
+        }
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
-        self.deferred().at_close.run(true);
+        {
+            let _place = crate::submitzones::enter(crate::submitzones::Place::CloseFills);
+            self.deferred().at_close.run(true);
+        }
         // After everything else the list records.
         self.own_back();
         crate::cardzones::close(self);
@@ -19967,7 +19980,11 @@ impl HostList {
             }
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        let closed = {
+            let _place = crate::submitzones::enter(crate::submitzones::Place::CloseHost);
+            unsafe { self.list.Close() }
+        };
+        if let Err(e) = closed {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -19992,9 +20009,13 @@ impl HostList {
         let started = std::time::Instant::now();
         self._alive.used();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
+            let _place = crate::submitzones::enter(crate::submitzones::Place::ResetClear);
             self.clear(evicted);
         }
-        self.open();
+        {
+            let _place = crate::submitzones::enter(crate::submitzones::Place::ResetOpen);
+            self.open();
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -20827,6 +20848,7 @@ impl HostList {
             fail(format_args!("a host prelude did not record ({e})"));
         }
         self.closed_side(LEASE_PRELUDE);
+        crate::submitzones::prelude_recorded();
         // The buffers' references are let go; only the capacity is kept.
         bufs.twins.clear();
         bufs.chunks.clear();

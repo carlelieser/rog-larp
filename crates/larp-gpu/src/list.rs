@@ -1544,6 +1544,7 @@ fn close_part(host: &crate::host::HostList, state: &recording::State) {
 extern "system" fn close(this: This) -> HRESULT {
     let _timed = crate::framewaits::call(crate::framewaits::Call::ListOpenClose);
     let _zone = larp_tracy::zone!("list: close");
+    let _place = crate::submitzones::enter(crate::submitzones::Place::ListClose);
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         // SAFETY: host_list found the live title list being closed.
@@ -1556,6 +1557,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    let _place = crate::submitzones::enter(crate::submitzones::Place::ListReset);
     larp_tracy::title_thread_name("title: records lists");
     recording_priority();
     let _zone = larp_tracy::zone!("list: reset");
