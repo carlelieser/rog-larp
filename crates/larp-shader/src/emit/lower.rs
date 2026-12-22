@@ -16092,8 +16092,11 @@ impl<'a> Lower<'a> {
         if self.s.m.known_u32_max(off, 12) <= u32::MAX - shift_max {
             return biased;
         }
-        let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
-        self.s.m.select(c, wrapped, off, biased)
+        // The sum wrapped exactly where it lies below `off` (`shift < 2^32`), so the larger
+        // of the two is `off` there and the sum elsewhere: one instruction, where a compare
+        // of the sum and a select are two (Mesa makes them a carry-out add and a select).
+        let i32t = self.s.t.i32;
+        self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[biased, off]) // UMax
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
