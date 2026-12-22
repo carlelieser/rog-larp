@@ -1,18 +1,12 @@
 use super::*;
 
 #[test]
-fn scheduling_requires_explicit_one() {
-    assert!(enabled(Some(OsStr::new(" 1 "))));
-    for value in [
-        None,
-        Some(""),
-        Some("0 "),
-        Some("off"),
-        Some("yes"),
-        Some("true"),
-        Some("2"),
-    ] {
-        assert!(!enabled(value.map(OsStr::new)), "{value:?}");
+fn scheduling_is_on_unless_switched_off() {
+    for value in [None, Some(""), Some(" 1 "), Some("on"), Some("yes"), Some("true"), Some("2")] {
+        assert!(enabled(value.map(OsStr::new)), "{value:?}");
+    }
+    for value in ["0 ", "off", "OFF", "false", "no"] {
+        assert!(!enabled(Some(OsStr::new(value))), "{value:?}");
     }
 }
 
