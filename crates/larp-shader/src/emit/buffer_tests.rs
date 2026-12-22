@@ -4528,6 +4528,67 @@ pub(super) mod gpu {
         );
     }
 
+    /// A loop that walks the set bits of `word` in a wave of 64 lanes, as the title's loops
+    /// over the lights a group of lanes uses do: each pass reads the word from the first
+    /// lane (`v_readfirstlane_b32`), takes its lowest bit, lets the lanes whose own number
+    /// has that bit count one, and goes on with the bit taken off while more than one was
+    /// set. Each lane stores its count at byte `4 * (lane + 1)`.
+    fn bit_walk(word: u32) -> Vec<u32> {
+        const S_AND_EXEC_VCC: u32 = 0x8000_0000 | 0x0F << 23 | 126 << 16 | 106 << 8 | 126;
+        const SAVE: u32 = 0xBE80_0000 | 20 << 16 | 0x04 << 8 | 126; // s_mov_b64 s[20:21], exec
+        const RESTORE: u32 = 0xBE80_0000 | 126 << 16 | 0x04 << 8 | 20; // s_mov_b64 exec, s[20:21]
+        let sop1 = |op: u32, d: u32, a: u32| 0xBE80_0000 | d << 16 | op << 8 | a;
+        let sop2 = |op: u32, d: u32, a: u32, b: u32| 0x8000_0000 | op << 23 | d << 16 | b << 8 | a;
+        let lp = host_float_tests::vop2;
+        let mut body = vec![
+            0x3400_0000 | 6 << 17 | 0x82,              // v_lshlrev_b32 v6, 2, v0
+            vop1(0x001, 7, 128),                       // v_mov_b32 v7, 0
+            sop1(0x03, 30, 0xFF), word,                // s_mov_b32 s30, word
+            vop1(0x001, 1, 30),                        // v_mov_b32 v1, s30
+        ];
+        let head = body.len();
+        body.extend([
+            vop1(0x002, 31, vgpr(1)),                  // v_readfirstlane_b32 s31, v1
+            sop1(0x13, 32, 31),                        // s_ff1_i32_b32 s32, s31
+            sop2(0x0E, 32, 32, 159),                   // s_and_b32 s32, s32, 31
+            sop2(0x1E, 33, 129, 32),                   // s_lshl_b32 s33, 1, s32
+            lp(0x1B, 2, 0, 33),                        // v_and_b32 v2, s33, v0
+            0x7C00_0000 | 0xC5 << 17 | 2 << 9 | 128,   // v_cmp_ne_u32 vcc, 0, v2
+            SAVE,
+            S_AND_EXEC_VCC,                            // s_and_b64 exec, exec, vcc
+            lp(0x25, 7, 7, 129),                       // v_add_nc_u32 v7, 1, v7
+            RESTORE,
+            sop2(0x12, 34, 31, 33),                    // s_xor_b32 s34, s31, s33
+            0xBF00_0000 | 0x07 << 16 | 33 << 8 | 31,   // s_cmp_lg_u32 s31, s33
+            vop1(0x001, 1, 34),                        // v_mov_b32 v1, s34
+        ]);
+        let back = head as i32 - (body.len() as i32 + 1);
+        body.push(sopp(0x05, back as i16)); // s_cbranch_scc1 the loop's head
+        // buffer_store_dword v7, v6, s[8:11], 0 offen offset:4
+        body.extend([0x38 << 26 | 0x1C << 18 | 1 << 12 | 4, 0x80 << 24 | 2 << 16 | 7 << 8 | 6]);
+        body
+    }
+
+    /// A loop that walks the set bits of a word runs without the iteration limit
+    /// (`counted::Counted::walks_set_bits`) and still makes every pass: each lane counts the
+    /// bits its number shares with the word. With no bit set the loop makes two passes (the
+    /// second for bit 31, which no lane number has) and every lane counts 0.
+    #[test]
+    fn a_loop_walking_the_set_bits_of_a_word_makes_one_pass_a_bit() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for word in [0x8000_0F13u32, 0xFFFF_FFFF, 0x0000_0020, 0] {
+            let body = bit_walk(word);
+            let shader = build_cs_full(&body, false, test_cs_io([64, 1, 1]), true, false, None, 0, (|_| {}, |_| {}));
+            let want: Vec<u32> = (0..64u32).map(|l| (l & word).count_ones()).collect();
+            run_on_capable_backends(device, |label, host| {
+                let got = run_words(host, &shader, [0; 4], 65)?;
+                assert_eq!(&got[1..], &want[..], "{label} word {word:#x}");
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+
     /// Two loops in a row in a wave of 64 lanes, each lane leaving them on its own count:
     /// in the first, lanes `32..64` count from 2^31 - 1 (past the iteration limit) and the
     /// others from 10; in the second, lanes `8..16` from 2^31 - 1 and the others from 5. Each

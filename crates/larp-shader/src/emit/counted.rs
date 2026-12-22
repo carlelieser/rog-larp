@@ -19,6 +19,10 @@
 //! scalar instruction runs in every thread that reaches it
 //! (`structure::Structured::guards`), so every thread makes the same
 //! passes.
+//!
+//! Loops that walk the set bits of a word ([`Counted::walks_set_bits`]) end
+//! too, whatever the word: each pass takes the word's lowest set bit off it,
+//! and the loop leaves when one bit is left.
 
 use super::bitcode::FxHashMap;
 
@@ -250,6 +254,168 @@ impl<'a> Counted<'a> {
             return None;
         }
         self.mask_terminated_passes(header, at, branch, taken == header)
+    }
+
+    /// The most passes the loop at `header` makes each time it is entered, when it walks the
+    /// set bits of a word, as a loop over the lights or the materials a group of lanes uses
+    /// does:
+    ///
+    /// ```text
+    /// header:  s_w = v_readfirstlane_b32 v_w          ; v_w: the header's join
+    ///          s_bit = s_lshl_b32 1, s_ff1_i32_b32 s_w  ; (or of (s_ff1 & 31))
+    ///          ...
+    /// test:    s_cmp_eq_u32 s_w, s_bit / s_cmp_lg_u32   ; stays while s_w != s_bit
+    ///          s_next = s_xor_b32 s_w, s_bit
+    ///          v_w = v_mov_b32 s_next                     ; the join's value from the back edge
+    /// ```
+    ///
+    /// The word goes from `w` to `w ^ (1 << (ff1(w) & 31))`: with two or more bits set, its
+    /// lowest one is taken off; with none (`ff1` gives -1, so the bit is bit 31) it becomes
+    /// that one bit; with one bit set the loop leaves. So it leaves by its 33rd pass at the
+    /// latest. The readfirstlane reads a word written in the pass before because neither
+    /// instruction is guarded (`unguarded`: every thread that runs it is in EXEC,
+    /// `structure::Structured::guards`): the threads at the header are those that took the
+    /// back edge, and each of them wrote its word. That holds even where the threads' words
+    /// differ (a pixel's helper lane reads its own): each word read is one some thread
+    /// took a bit off in the pass before, so the most passes any thread has left goes down
+    /// by one a pass. `s_andn2_b32` in place of the
+    /// `s_xor_b32` is not taken: from 0 it stays 0, and the loop does not end. `back`
+    /// tells the header's predecessors that are back edges.
+    pub(super) fn walks_set_bits(
+        &self,
+        header: usize,
+        back: impl Fn(usize) -> bool,
+        unguarded: impl Fn(usize, usize) -> bool,
+    ) -> Option<u32> {
+        const PASSES: u32 = 33;
+        let h = &self.p.blocks[header];
+        let mut latches = h.preds.iter().enumerate().filter(|&(_, &q)| back(q));
+        let (at, &latch) = latches.next()?;
+        if latches.next().is_some() {
+            return None;
+        }
+        // the block that tests, and the side of its branch that stays in the loop
+        let (test, stay) = match self.p.blocks[latch].exit {
+            Exit::Branch { .. } => (latch, header),
+            Exit::Jump(_) => match self.p.blocks[latch].preds.as_slice() {
+                &[t] => (t, latch),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let Exit::Branch { taken, not_taken } = self.p.blocks[test].exit else { return None };
+        if (taken == stay) == (not_taken == stay) {
+            return None;
+        }
+        let branch = self.p.blocks[test].insts.last()?;
+        let on = match branch.name() {
+            "s_cbranch_scc1" => true,
+            "s_cbranch_scc0" => false,
+            _ => return None,
+        };
+        // SCC while the loop goes on
+        let goes_on = on == (taken == stay);
+        let scc = branch.reads.iter().find(|r| r.0 == Reg::Scc)?.1;
+        let cmp = self.inst(scc)?;
+        let equal = match cmp.name() {
+            "s_cmp_eq_u32" | "s_cmp_eq_i32" => true,
+            "s_cmp_lg_u32" | "s_cmp_lg_i32" => false,
+            _ => return None,
+        };
+        // it goes on while the two differ
+        if goes_on == equal {
+            return None;
+        }
+        let [a, b] = self.scalars(cmp)?;
+        let (word, bit) = if self.lowest_bit_of(b) == Some(a) {
+            (a, b)
+        } else if self.lowest_bit_of(a) == Some(b) {
+            (b, a)
+        } else {
+            return None;
+        };
+        // the word is the first lane's of the header's join
+        let &(rb, ri) = self.made.get(&word)?;
+        let read = &self.p.blocks[rb].insts[ri];
+        if rb != header || read.name() != "v_readfirstlane_b32" || !unguarded(rb, ri) {
+            return None;
+        }
+        let Fields::Valu(v) = &read.fields else { return None };
+        let [Operand::Vector { reg, .. }] = v.src.as_slice() else { return None };
+        let joined = read.read(Reg::V(*reg))?;
+        let join = h.phis.iter().find(|f| f.value == joined)?;
+        if join.args.len() != h.preds.len() {
+            return None;
+        }
+        // which the back edge brings as the word with its bit taken off, in every lane
+        let next = join.args[at];
+        let &(mb, mi) = self.made.get(&next)?;
+        let mov = &self.p.blocks[mb].insts[mi];
+        if mov.name() != "v_mov_b32" || !unguarded(mb, mi) || !Self::plain(mov) {
+            return None;
+        }
+        let Fields::Valu(m) = &mov.fields else { return None };
+        let [Operand::Scalar { code, dwords: 1 }] = m.src.as_slice() else { return None };
+        let taken_off = self.source(mov.read(Reg::S(*code))?);
+        let xor = self.inst(taken_off)?;
+        if xor.name() != "s_xor_b32" {
+            return None;
+        }
+        let [x, y] = self.scalars(xor)?;
+        if !((x == word && y == bit) || (x == bit && y == word)) {
+            return None;
+        }
+        Some(PASSES)
+    }
+
+    /// `v` as `1 << (s_ff1_i32_b32(w) & 31)` (or without the `& 31`: the shift takes the
+    /// count's low five bits): `w`.
+    fn lowest_bit_of(&self, v: Value) -> Option<Value> {
+        let shl = self.inst(self.source(v))?;
+        if shl.name() != "s_lshl_b32" {
+            return None;
+        }
+        let Fields::Sop { src, .. } = &shl.fields else { return None };
+        let [one, Operand::Scalar { code, dwords: 1 }] = src.as_slice() else { return None };
+        if immediate(*one) != Some(1) {
+            return None;
+        }
+        let mut count = self.source(shl.read(Reg::S(*code))?);
+        let mut inst = self.inst(count)?;
+        if inst.name() == "s_and_b32" {
+            let Fields::Sop { src, .. } = &inst.fields else { return None };
+            let reg = match src.as_slice() {
+                [Operand::Scalar { code, dwords: 1 }, k] | [k, Operand::Scalar { code, dwords: 1 }]
+                    if immediate(*k) == Some(31) =>
+                {
+                    *code
+                }
+                _ => return None,
+            };
+            count = self.source(inst.read(Reg::S(reg))?);
+            inst = self.inst(count)?;
+        }
+        if inst.name() != "s_ff1_i32_b32" {
+            return None;
+        }
+        let Fields::Sop { src, .. } = &inst.fields else { return None };
+        let [Operand::Scalar { code, dwords: 1 }] = src.as_slice() else { return None };
+        Some(self.source(inst.read(Reg::S(*code))?))
+    }
+
+    /// The values of a scalar instruction's two 32-bit register operands, under plain copies.
+    fn scalars(&self, inst: &Inst) -> Option<[Value; 2]> {
+        let Fields::Sop { src, .. } = &inst.fields else { return None };
+        let [Operand::Scalar { code: a, dwords: 1 }, Operand::Scalar { code: b, dwords: 1 }] = src.as_slice() else {
+            return None;
+        };
+        Some([self.source(inst.read(Reg::S(*a))?), self.source(inst.read(Reg::S(*b))?)])
+    }
+
+    /// A vector instruction without modifiers: it moves the bits as they are.
+    fn plain(inst: &Inst) -> bool {
+        let Fields::Valu(v) = &inst.fields else { return false };
+        v.neg == 0 && v.abs == 0 && !v.clamp && v.omod == 0 && v.sdwa.is_none() && v.dpp.is_none()
     }
 
     fn mask_terminated_passes(
@@ -627,6 +793,124 @@ mod tests {
             }
         }
         None
+    }
+
+    /// The passes `walks_set_bits` gives the first loop of `words`, every instruction
+    /// unguarded or none.
+    fn walk_passes_for(words: &[u32], unguarded: bool) -> Option<u32> {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&bytes, true, 8).expect("valid GFX10 test program");
+        let c = Counted::new(&p);
+        // (the test programs' blocks are in order: a back edge goes to an earlier block)
+        for b in 0..p.blocks.len() {
+            let back = |q: usize| q >= b;
+            if p.blocks[b].preds.iter().any(|&q| back(q)) {
+                return c.walks_set_bits(b, back, |_, _| unguarded);
+            }
+        }
+        None
+    }
+
+    const fn sop1(op: u32, d: u32, a: u32) -> u32 {
+        0xBE80_0000 | d << 16 | op << 8 | a
+    }
+
+    const fn sop2(op: u32, d: u32, a: u32, b: u32) -> u32 {
+        0x8000_0000 | op << 23 | d << 16 | b << 8 | a
+    }
+
+    /// `v_mov_b32 v1, s10`; head: `v_readfirstlane_b32 s11, v1`, `s_ff1_i32_b32 s12, s11`,
+    /// `s_lshl_b32 s13, 1, s12`, `take_off s14, s11, s13`, `cmp s11, s13`, `v_mov_b32 v1,
+    /// s<next>`, `branch` to head; `s_endpgm`.
+    fn walk(take_off: u32, cmp: u32, next: u32, branch: u32) -> Vec<u32> {
+        vec![
+            0x7E00_0000 | 1 << 17 | 1 << 9 | 10,     // v_mov_b32 v1, s10
+            0x7E00_0000 | 11 << 17 | 2 << 9 | 257,   // v_readfirstlane_b32 s11, v1
+            sop1(0x13, 12, 11),                      // s_ff1_i32_b32 s12, s11
+            sop2(0x1E, 13, 129, 12),                 // s_lshl_b32 s13, 1, s12
+            sop2(take_off, 14, 11, 13),              // s_xor_b32 / s_andn2_b32 s14, s11, s13
+            0xBF00_0000 | cmp << 16 | 13 << 8 | 11,  // s_cmp_* s11, s13
+            0x7E00_0000 | 1 << 17 | 1 << 9 | next,   // v_mov_b32 v1, s<next>
+            0xBF80_0000 | branch << 16 | 0xFFF9,     // s_cbranch_scc* the head
+            0xBF81_0000,                             // s_endpgm
+        ]
+    }
+
+    #[test]
+    fn a_loop_walking_set_bits_ends_by_its_33rd_pass() {
+        const XOR: u32 = 0x12;
+        const ANDN2: u32 = 0x14;
+        const LG: u32 = 0x07;
+        const EQ: u32 = 0x06;
+        const SCC1: u32 = 0x05;
+        const SCC0: u32 = 0x04;
+        assert_eq!(walk_passes_for(&walk(XOR, LG, 14, SCC1), true), Some(33));
+        // the same test the other way round: stays while not equal
+        assert_eq!(walk_passes_for(&walk(XOR, EQ, 14, SCC0), true), Some(33));
+        // stays while equal: not a walk
+        assert_eq!(walk_passes_for(&walk(XOR, EQ, 14, SCC1), true), None);
+        // from 0, s_andn2 keeps 0 for ever
+        assert_eq!(walk_passes_for(&walk(ANDN2, LG, 14, SCC1), true), None);
+        // the back edge brings another word than the one with its bit taken off
+        assert_eq!(walk_passes_for(&walk(XOR, LG, 11, SCC1), true), None);
+        assert_eq!(walk_passes_for(&walk(XOR, LG, 13, SCC1), true), None);
+        // lanes outside EXEC may run the read or the write: the first lane's word may be old
+        assert_eq!(walk_passes_for(&walk(XOR, LG, 14, SCC1), false), None);
+    }
+
+    /// The walk with a body that runs in the lanes whose number has the bit (EXEC saved,
+    /// narrowed and given back), as the title's loops over lights do: the structure's guards
+    /// leave the read and the write unguarded, so the loop is taken for a walk.
+    #[test]
+    fn a_walk_whose_body_narrows_exec_is_taken_with_the_structures_guards() {
+        let words = [
+            0x7E00_0000 | 1 << 17 | 1 << 9 | 30,     // v_mov_b32 v1, s30
+            0x7E00_0000 | 31 << 17 | 2 << 9 | 257,   // v_readfirstlane_b32 s31, v1
+            sop1(0x13, 32, 31),                      // s_ff1_i32_b32 s32, s31
+            sop2(0x0E, 32, 32, 159),                 // s_and_b32 s32, s32, 31
+            sop2(0x1E, 33, 129, 32),                 // s_lshl_b32 s33, 1, s32
+            0x3600_0000 | 2 << 17 | 0 << 9 | 33,     // v_and_b32 v2, s33, v0
+            0x7C00_0000 | 0xC5 << 17 | 2 << 9 | 128, // v_cmp_ne_u32 vcc, 0, v2
+            sop1(0x04, 20, 126),                     // s_mov_b64 s[20:21], exec
+            sop2(0x0F, 126, 126, 106),               // s_and_b64 exec, exec, vcc
+            0x4A00_0000 | 7 << 17 | 7 << 9 | 129,    // v_add_nc_u32 v7, 1, v7
+            sop1(0x04, 126, 20),                     // s_mov_b64 exec, s[20:21]
+            sop2(0x12, 34, 31, 33),                  // s_xor_b32 s34, s31, s33
+            0xBF00_0000 | 0x07 << 16 | 33 << 8 | 31, // s_cmp_lg_u32 s31, s33
+            0x7E00_0000 | 1 << 17 | 1 << 9 | 34,     // v_mov_b32 v1, s34
+            0xBF85_FFF2,                             // s_cbranch_scc1 the head (-14)
+            0xBF81_0000,                             // s_endpgm
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&bytes, true, 8).expect("valid GFX10 test program");
+        let st = crate::structure::structure(&p).expect("structure");
+        let c = Counted::new(&p);
+        let header = (0..p.blocks.len()).find(|&b| p.blocks[b].preds.iter().any(|&q| q >= b)).expect("a loop");
+        let back = |q: usize| q >= header;
+        assert_eq!(c.walks_set_bits(header, back, |q, i| st.guards[q][i].is_none()), Some(33));
+    }
+
+    /// The bound `walks_set_bits` gives holds for any word: the passes a walk makes,
+    /// stepped as the console steps it.
+    #[test]
+    fn a_walk_over_any_word_makes_at_most_33_passes() {
+        let walk = |mut w: u32| {
+            for n in 1..=64u32 {
+                // s_ff1_i32_b32 gives -1 for 0, and `& 31` (or the shift's five bits) 31
+                let ff1 = if w == 0 { -1i32 } else { w.trailing_zeros() as i32 };
+                let bit = 1u32 << (ff1 & 31);
+                if w == bit {
+                    return n;
+                }
+                w ^= bit;
+            }
+            u32::MAX
+        };
+        for w in [0, 1, 3, u32::MAX, 0x8000_0000, 0x8000_0001, 0x5555_5555, 0xF0F0_0001, 0x7FFF_FFFF] {
+            assert!(walk(w) <= 33, "{w:#x}: {}", walk(w));
+        }
+        assert_eq!(walk(0), 2);
+        assert_eq!(walk(u32::MAX), 32);
     }
 
     #[test]

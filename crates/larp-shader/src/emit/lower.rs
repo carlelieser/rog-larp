@@ -8251,13 +8251,17 @@ impl<'a> Lower<'a> {
             });
         }
         // Loop headers count iterations (`LOOP_LIMIT`), but those of loops
-        // that count to a literal (`super::counted`): they end by what
-        // the code states.
+        // that count to a literal or walk the set bits of a word
+        // (`super::counted`): they end by what the code states.
         let mut counted = None;
         for &b in &order {
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
-            let header = p.blocks[b].preds.iter().any(|&q| back(q))
-                && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();
+            let header = p.blocks[b].preds.iter().any(|&q| back(q)) && {
+                let c = counted.get_or_insert_with(|| super::counted::Counted::new(p));
+                let guards = &self.x.st.guards;
+                c.passes(b, back).is_none()
+                    && c.walks_set_bits(b, back, |q, i| guards[q][i].is_none()).is_none()
+            };
             if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
