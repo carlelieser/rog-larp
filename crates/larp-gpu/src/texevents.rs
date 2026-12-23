@@ -2621,14 +2621,26 @@ pub(crate) fn slot_written(handle: u64) {
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
 /// texture object lies at its address (counted).
-pub(crate) fn left(view: &View) {
-    if let View::Placed(false, resource, desc) = view
-        && resource[0] != BUFFER
-    {
-        match crate::resource::object_at(address(desc)) {
-            Some(crate::resource::ObjectAt::HostWritten) => add(LEFT_HOST_WRITTEN, 1),
-            Some(crate::resource::ObjectAt::Created) => add(LEFT_CREATED, 1),
-            None => {}
+/// [`takes`]; when it does not, the placed view of an object is counted
+/// (`LEFT_*`). One look at the objects at the view's address (a lookup in
+/// two global tables) for both.
+pub(crate) fn takes_else_left(view: &View) -> bool {
+    let View::Placed(false, resource, desc) = view else { return false };
+    if resource[0] == BUFFER {
+        return false;
+    }
+    if crate::mips::is_handle(address(desc)) {
+        return true;
+    }
+    match crate::resource::object_at(address(desc)) {
+        None => true,
+        Some(crate::resource::ObjectAt::HostWritten) => {
+            add(LEFT_HOST_WRITTEN, 1);
+            false
+        }
+        Some(crate::resource::ObjectAt::Created) => {
+            add(LEFT_CREATED, 1);
+            false
         }
     }
 }
@@ -6696,6 +6708,26 @@ pub(crate) fn test_drain_pending(address: u64) -> usize {
 
 #[cfg(test)]
 mod tests {
+    /// A handle counted into the shown slots' filter is reported as maybe
+    /// shown until counted out as often.
+    #[test]
+    fn the_shown_filter_counts_a_slot_in_and_out() {
+        // (A handle of no title heap: other tests' slots meet its place only
+        // by chance, and then only add to its count.)
+        let handle = 0x7F00_0000_0000_0040u64;
+        let count = || super::SHOWN_FILTER[super::shown_place(handle)].load(Relaxed);
+        let before = count();
+        super::shown_filter(handle, true);
+        super::shown_filter(handle, true);
+        assert!(super::may_be_shown(handle));
+        super::shown_filter(handle, false);
+        assert!(super::may_be_shown(handle), "still in one of the maps");
+        super::shown_filter(handle, false);
+        if before == 0 && count() == 0 {
+            assert!(!super::may_be_shown(handle));
+        }
+    }
+
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::panic::{AssertUnwindSafe, catch_unwind};

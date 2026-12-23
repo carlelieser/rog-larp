@@ -2309,14 +2309,13 @@ pub(crate) extern "system" fn create_placed_srv(
         let view = View::Placed(false, resource, desc);
         // A texture of `crate::texevents`: its levels go up now, and the
         // slot is made after their copy, at the next submission.
-        if crate::texevents::takes(&view) {
+        if crate::texevents::takes_else_left(&view) {
             crate::texevents::placed(&view);
             if handle != 0 {
                 event_record(handle, view);
             }
             return;
         }
-        crate::texevents::left(&view);
         placed_record(handle, view);
     }
 }
