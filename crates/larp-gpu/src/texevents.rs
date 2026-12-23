@@ -4801,8 +4801,7 @@ fn feed_made(
             o.fed.get(&key).and_then(|f| f.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone()))
         });
         let footprints = cached.or_else(|| {
-            // SAFETY: a live resource.
-            let f = Arc::new(footprints(&unsafe { host.texture.GetDesc() }, first, 0)?);
+            let f = Arc::new(footprints(&host.desc(), first, 0)?);
             with_objects(|o| {
                 if let Some(fed) = o.fed.get_mut(&key) {
                     fed.footprints.push((first, f.clone()));

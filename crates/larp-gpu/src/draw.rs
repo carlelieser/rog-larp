@@ -6616,8 +6616,7 @@ impl State {
             let &View::Shader(resource, _) = placed.as_ref().unwrap_or(view) else {
                 return None;
             };
-            // SAFETY: a live resource.
-            Some(unsafe { crate::resource::host_resource(resource as This)?.GetDesc() }.DepthOrArraySize)
+            Some(crate::resource::host_copy_desc(resource as This)?.DepthOrArraySize)
         };
         let map = map.filter(|map| layers(map).is_some_and(|n| n >= 7));
         let found = [map.is_some(), stencil.is_some(), normals.is_some(), constants.is_some(), exposed.is_some(), camera.is_some()];
@@ -9234,8 +9233,7 @@ impl State {
         }
         let &[target] = self.targets.as_slice() else { return None };
         let resource = crate::resource::host_copy_made(target as This)?;
-        // SAFETY: the shared host copy remains live for this query.
-        let desc = unsafe { resource.texture.GetDesc() };
+        let desc = resource.desc();
         let [viewport] = self.viewports.as_slice() else { return None };
         if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28)
             || (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0)
@@ -9268,8 +9266,7 @@ impl State {
             let Root::Table(table) = self.roots_ref(false).first()? else { return None };
             let View::Shader(source, _) = crate::descriptor::view(*table)? else { return None };
             let source = crate::resource::host_copy_made(source as This)?;
-            // SAFETY: the shared host copy remains live for this query.
-            let source = unsafe { source.texture.GetDesc() };
+            let source = source.desc();
             // The isolated radar surface observed in the retail Series X capture.
             Some((source.Width, source.Height, source.Format.0) == (994, 624, 87))
         })().unwrap_or(false);
@@ -10437,8 +10434,7 @@ fn readable(
             }
             #[cfg(feature = "diagnostics")]
             if let Some(copy) = &side.copy {
-                // SAFETY: a live resource.
-                let d = unsafe { copy.texture.GetDesc() };
+                let d = copy.desc();
                 crate::skinstat::read(*resource as usize, &d);
                 if d.Flags.0 & 7 == 0 {
                     tracing::trace!(
@@ -10464,8 +10460,7 @@ fn readable(
             #[cfg(feature = "diagnostics")]
             if let Some(copy) = &side.copy {
                 drawstat::add(drawstat::TEXTURE_RESOLVED, 1);
-                // SAFETY: a live resource.
-                let d = unsafe { copy.texture.GetDesc() };
+                let d = copy.desc();
                 crate::skinstat::written(*resource as usize, &d);
             }
             if let Some(copy) = &side.copy {

@@ -3361,8 +3361,7 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
-        // SAFETY: both host copies own their live textures.
-        let (a, b) = unsafe { (to.texture.GetDesc(), from.texture.GetDesc()) };
+        let (a, b) = (to.desc(), from.desc());
         let dispatch = match resolve_dispatch(&a, to.shape(), dst_sub, &b, from.shape(), src_sub) {
             Ok(dispatch) => dispatch,
             Err(reason) => {
@@ -6492,8 +6491,7 @@ mod spec_guard_tests {
             rows: usize,
         ) {
             assert_eq!(data.len(), row_bytes * rows);
-            // SAFETY: `tex.1.texture` is a live texture resource on `host.device`.
-            let desc = unsafe { tex.1.texture.GetDesc() };
+            let desc = tex.1.desc();
             let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
             let mut fp_rows = 0u32;
             let mut fp_row_bytes = 0u64;

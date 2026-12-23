@@ -29022,8 +29022,7 @@ impl Host {
         let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
             .iter()
             .filter_map(|plane| {
-                // SAFETY: a live resource.
-                let of = unsafe { plane.texture.GetDesc() };
+                let of = plane.desc();
                 let Some(viewed) = swap_format(of.Format) else {
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {

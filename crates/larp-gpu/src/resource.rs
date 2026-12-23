@@ -1426,6 +1426,10 @@ pub(crate) struct HostTexture {
     /// The host texture's DXGI format, as made (a description never changes):
     /// read in place of asking the texture (`GetDesc`) on every texture copy.
     format: u32,
+    /// The host texture's description, as made (it never changes): read in
+    /// place of asking the texture (`GetDesc`, a call into the runtime) at
+    /// each view made of it and each copy or pass that sizes by it.
+    desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
     /// Whether its contents come from title memory ([`fills`]), for the
     /// memory line ([`census`]).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -2343,6 +2347,7 @@ impl HostTexture {
             bytes,
             flags: desc.Flags.0 as u32,
             format: u32::try_from(desc.Format.0).unwrap_or(0),
+            desc,
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -2446,6 +2451,12 @@ impl HostTexture {
     /// The host texture's DXGI format ([`HostTexture::format`]).
     pub(crate) fn format(&self) -> u32 {
         self.format
+    }
+
+    /// The host texture's description ([`HostTexture::desc`]), as
+    /// `GetDesc` gives it.
+    pub(crate) fn desc(&self) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC {
+        self.desc
     }
 
     /// Whether its contents come from title memory: the host GPU neither
@@ -2555,6 +2566,16 @@ pub(crate) fn host_resource<'a>(
     host_resource_and_format(this).map(|(texture, _)| texture)
 }
 
+/// The description of a title resource's host copy, as [`host_resource`]
+/// finds it (asking is a use), as made ([`HostTexture::desc`]): no call
+/// into the runtime.
+pub(crate) fn host_copy_desc(this: This) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, true).map(|(host, _)| host.desc())
+}
+
 /// A title texture's host copy, shared, for a list to hold.
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
@@ -2657,8 +2678,7 @@ pub(crate) fn held_texture(address: usize) -> Option<HeldTexture> {
     // The table's lock is let go: the reference keeps the object, and the
     // object its host copy.
     let (host, _) = hosted(title.0, false)?;
-    // SAFETY: a plain query on a live resource.
-    let desc = unsafe { host.texture.GetDesc() };
+    let desc = host.desc();
     let deny = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
     Some(HeldTexture {
         resource: host.texture.clone(),
@@ -4292,6 +4312,7 @@ pub(crate) mod copyback_tests {
             bytes: 0,
             flags: 0,
             format: 0,
+            desc: Default::default(),
             filled: false,
             fed: false.into(),
             #[cfg(feature = "diagnostics")]

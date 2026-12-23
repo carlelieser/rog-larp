@@ -5057,6 +5057,7 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
+#[cfg(test)]
 fn fits(texture: &ID3D12Resource, format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
     // SAFETY: a live resource.
     fits_desc(&unsafe { texture.GetDesc() }, format, unordered, casts)
@@ -5444,11 +5445,13 @@ fn make_with(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
+                // Its description as made, both checks from it.
+                let made = copy.desc();
+                if !fits_desc(&made, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
                     return None;
                 }
                 if let Some(d) = &desc
-                    && !in_texture(texture, &view_words(d), 4, false)
+                    && !in_texture_desc(&made, &view_words(d), 4, false)
                 {
                     return None;
                 }
@@ -5511,11 +5514,14 @@ fn make_with(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
+            // One description of the texture (or its twin) for both checks.
+            // SAFETY: a live resource.
+            let made = unsafe { texture.GetDesc() };
+            if !fits_desc(&made, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
                 return None;
             }
             if let Some(d) = &desc
-                && !in_texture(texture, &view_words(d), 2, true)
+                && !in_texture_desc(&made, &view_words(d), 2, true)
             {
                 return None;
             }
@@ -5761,8 +5767,7 @@ pub(crate) fn texture_size(view: &View) -> Option<[u32; 2]> {
         // (A resource description's dimension, width and height.)
         View::Placed(false, resource, _) if resource[0] == TEXTURE_2D => Some([resource[4], resource[6]]),
         View::Shader(resource, _) => {
-            // SAFETY: a live resource.
-            let desc = unsafe { crate::resource::host_resource(*resource as crate::object::This)?.GetDesc() };
+            let desc = crate::resource::host_copy_desc(*resource as crate::object::This)?;
             (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D).then_some([desc.Width as u32, desc.Height])
         }
         _ => None,

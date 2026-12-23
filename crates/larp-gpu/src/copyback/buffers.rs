@@ -324,8 +324,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         return Err("no host copy of the texture");
     };
     let host = crate::host::host().ok_or("no host")?;
-    // SAFETY: a live texture.
-    let d = unsafe { copy.texture.GetDesc() };
+    let d = copy.desc();
     let parts = u32::from(d.MipLevels).max(1)
         * if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
     if parts > 1 {
@@ -633,8 +632,7 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     let this = resource as crate::object::This;
     let copy = crate::resource::host_copy(this).ok_or("no host copy of the texture")?;
     let host = crate::host::host().ok_or("no host")?;
-    // SAFETY: a live texture.
-    let d = unsafe { copy.texture.GetDesc() };
+    let d = copy.desc();
     let subresource = item_subresource(&d, level, slice).ok_or("readback item subresource is out of range")?;
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut rows = 0u32;
