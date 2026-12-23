@@ -99,14 +99,56 @@ static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// `register_block`) so neither side allocates to grow on the free path.
 /// Measured with a temporary bench over 200,000 repeated alloc/free
 /// pairs of one block (removed after measuring): about 65 ns/op for the
-/// `XMemAllocDefault`/`XMemFreeDefault` pair in a release build — a
-/// short locked hash operation per pair and no allocation on the free
-/// path, which is the trade for never trusting the title-writable
-/// header to choose a deallocation.
-static REGISTRY: std::sync::OnceLock<Mutex<HashMap<usize, Layout>>> = std::sync::OnceLock::new();
+/// `XMemAllocDefault`/`XMemFreeDefault` pair in a release build, with the
+/// one map and SipHash this was then — a short locked hash operation per
+/// pair and no allocation on the free path, which is the trade for never
+/// trusting the title-writable header to choose a deallocation.
+///
+/// The map is split in [`SHARDS`] by the pointer, each behind a lock of its
+/// own, and hashed with [`BlockHasher`]: the title's threads and its
+/// middleware's allocate through here at once, and with one lock every
+/// pair of them waited for each other's insert or remove. A block's entry
+/// lives in the one shard its pointer names ([`registry`]), so an insert
+/// and the remove of the same pointer meet in one map under one lock, as
+/// before, and nothing else changes: an interior, foreign or second free
+/// finds no entry there and frees nothing.
+static REGISTRY: [Mutex<Blocks>; SHARDS] = [const { Mutex::new(Blocks::with_hasher(BuildBlockHasher::new())) }; SHARDS];
 
-fn registry() -> &'static Mutex<HashMap<usize, Layout>> {
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+/// The registry's shards (a power of two).
+const SHARDS: usize = 16;
+
+/// One shard of the registry: user pointer to layout.
+type Blocks = HashMap<usize, Layout, BuildBlockHasher>;
+type BuildBlockHasher = std::hash::BuildHasherDefault<BlockHasher>;
+
+/// The registry's hasher. Its keys are block addresses, aligned to at
+/// least 16 bytes: one multiply mixes them in place of SipHash, and the
+/// high half folded down gives the table's index bits (the low bits of an
+/// aligned address times an odd number keep the address's zeros).
+#[derive(Default)]
+struct BlockHasher(u64);
+
+impl std::hash::Hasher for BlockHasher {
+    fn finish(&self) -> u64 {
+        let h = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^ (h >> 32)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        // Only `usize` keys reach here (`write_usize`); kept whole for any other.
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 ^= n as u64;
+    }
+}
+
+/// The shard that records the block handed out at `user`.
+fn registry(user: usize) -> &'static Mutex<Blocks> {
+    // The top bits of one multiply depend on every bit of the address, so
+    // blocks of any alignment spread over the shards.
+    &REGISTRY[((user as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SHARDS.trailing_zeros())) as usize]
 }
 
 /// Records `user`'s layout in `registry`, reserving room for the entry
@@ -118,10 +160,10 @@ fn registry() -> &'static Mutex<HashMap<usize, Layout>> {
 /// reserve is injectable so the failure path is testable without forcing
 /// a real allocation failure.
 fn register_block(
-    registry: &Mutex<HashMap<usize, Layout>>,
+    registry: &Mutex<Blocks>,
     user: usize,
     layout: Layout,
-    reserve: impl FnOnce(&mut HashMap<usize, Layout>) -> Result<(), std::collections::TryReserveError>,
+    reserve: impl FnOnce(&mut Blocks) -> Result<(), std::collections::TryReserveError>,
 ) -> bool {
     let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
     if reserve(&mut registry).is_err() {
@@ -912,7 +954,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         );
     }
     alloc_default(size, attributes, |user, layout| {
-        register_block(registry(), user, layout, |registry| registry.try_reserve(1))
+        register_block(registry(user), user, layout, |registry| registry.try_reserve(1))
     })
 }
 
@@ -981,7 +1023,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         // wrong base): only the layout recorded at allocation, keyed by
         // this exact pointer, may free the block. Anything else — an
         // interior or foreign pointer, a double free — frees nothing.
-        let layout = registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&(user as usize));
+        let layout = registry(user as usize).lock().unwrap_or_else(|e| e.into_inner()).remove(&(user as usize));
         let Some(layout) = layout else {
             tracing::warn!(
                 "xmem: free of {:#x}, which is no live block of this allocator; nothing is freed",
@@ -3703,7 +3745,7 @@ mod tests {
     /// records the layout.
     #[test]
     fn a_failed_registry_reserve_records_nothing() {
-        let registry = Mutex::new(HashMap::new());
+        let registry = Mutex::new(Blocks::default());
         let layout = layout(1000, 0).expect("a plain block's layout");
         let failed = register_block(&registry, 42, layout, |map| map.try_reserve(usize::MAX));
         assert!(!failed, "an impossible reserve fails");
@@ -3711,6 +3753,45 @@ mod tests {
         let recorded = register_block(&registry, 42, layout, |map| map.try_reserve(1));
         assert!(recorded);
         assert_eq!(registry.lock().unwrap().get(&42), Some(&layout));
+    }
+
+    /// Blocks of every alignment, allocated and freed on several threads at
+    /// once, each find their own entry in the sharded registry: all are
+    /// freed, a second free of any finds nothing, and the byte count comes
+    /// back to where it was.
+    #[test]
+    fn blocks_freed_on_many_threads_find_their_shard() {
+        let _guard = heap_bytes_guard();
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            for t in 0..8u64 {
+                scope.spawn(move || {
+                    let mut blocks = Vec::new();
+                    for i in 0..500u64 {
+                        // Alignments 16 B to 64 KiB (shift 4..=16).
+                        let attributes = (4 + (i + t) % 13) << ALIGNMENT_SHIFT;
+                        let block = XMemAllocDefault(24 + (i as usize % 7) * 40, attributes);
+                        assert!(!block.is_null());
+                        blocks.push((block as usize, attributes));
+                    }
+                    for &(block, attributes) in &blocks {
+                        let user = block;
+                        assert!(registry(user).lock().unwrap().contains_key(&user));
+                        XMemFreeDefault(block as *mut c_void, attributes);
+                        assert!(!registry(user).lock().unwrap().contains_key(&user));
+                    }
+                });
+            }
+        });
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    /// The shard choice spreads blocks of one large alignment too.
+    #[test]
+    fn aligned_blocks_spread_over_the_shards() {
+        let used: std::collections::BTreeSet<usize> =
+            (0..256usize).map(|i| registry(0x1_4000_0000 + (i << 16)) as *const _ as usize).collect();
+        assert!(used.len() > SHARDS / 2, "{} shards used", used.len());
     }
 
     /// When registration fails, the allocation comes back null and the
