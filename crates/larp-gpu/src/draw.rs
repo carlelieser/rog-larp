@@ -959,9 +959,10 @@ impl State {
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
-        self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
+        let mut room = STATE_KEEP_BYTES;
+        self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse_within(&mut room));
         for (_, mut b) in self.persistent.drain() {
-            b.reuse();
+            b.reuse_within(&mut room);
             if self.built_pool.len() < BUILT_POOL_MOST {
                 self.built_pool.push(b);
             }
@@ -1153,16 +1154,31 @@ const _: () = assert!(RECORDS_AHEAD > STAGE_AHEAD && STAGE_AHEAD > 0);
 /// The table plans per stage brought in at a bind's start ([`State::bind`]).
 const PLAN_TABLES_AHEAD: usize = 16;
 
-/// Max capacity kept per vector inside a [`Built`] across list resets.
+/// Capacity a vector inside a [`Built`] keeps across list resets in any
+/// case.
 const BUILT_KEEP_BYTES: usize = 4 << 10;
+/// Capacity over [`BUILT_KEEP_BYTES`] that the vectors of one [`State`]'s
+/// tables keep across a reset, all together ([`Built::reuse_within`]): a
+/// table of more than 1,024 slots, or of more than 102 entries, made its
+/// vectors go at every reset and grow again at the next recording,
+/// allocations on both the thread that lands lists and the recording
+/// threads. Bounded per state, so an idle list keeps no more than this of
+/// table scratch (the reason for the per-vector bound).
+const STATE_KEEP_BYTES: usize = 128 << 10;
 /// Max recycled [`Built`] boxes kept per idle [`State`].
 const BUILT_POOL_MOST: usize = 8;
 
-fn reuse_built_vec<T>(v: &mut Vec<T>) {
-    if v.capacity().saturating_mul(std::mem::size_of::<T>()) > BUILT_KEEP_BYTES {
-        *v = Vec::new();
-    } else {
+/// Empties `v`, keeping its room if that is under [`BUILT_KEEP_BYTES`] or
+/// fits in `room` (and then taken from it); else lets it go.
+fn reuse_built_vec<T>(v: &mut Vec<T>, room: &mut usize) {
+    let bytes = v.capacity().saturating_mul(std::mem::size_of::<T>());
+    if bytes <= BUILT_KEEP_BYTES {
         v.clear();
+    } else if bytes <= *room {
+        *room -= bytes;
+        v.clear();
+    } else {
+        *v = Vec::new();
     }
 }
 
@@ -1174,28 +1190,34 @@ impl Built {
     /// Empties the built list and drops oversized per-vector capacities so
     /// idle command lists do not retain megabytes of descriptor-table scratch.
     fn reuse(&mut self) {
+        self.reuse_within(&mut 0);
+    }
+
+    /// [`Self::reuse`], keeping vectors over [`BUILT_KEEP_BYTES`] whose room
+    /// fits in `room` (a state's [`STATE_KEEP_BYTES`], shared by its tables).
+    fn reuse_within(&mut self, room: &mut usize) {
         self.made = false;
         self.prior = false;
         self.owed = 0;
         self.has_lasts = 0;
         self.has_dups = false;
-        reuse_built_vec(&mut self.entries);
-        reuse_built_vec(&mut self.owing);
-        reuse_built_vec(&mut self.at);
-        reuse_built_vec(&mut self.words);
-        reuse_built_vec(&mut self.bytes);
-        reuse_built_vec(&mut self.records);
-        reuse_built_vec(&mut self.before);
-        reuse_built_vec(&mut self.before_bytes);
-        reuse_built_vec(&mut self.found);
+        reuse_built_vec(&mut self.entries, room);
+        reuse_built_vec(&mut self.owing, room);
+        reuse_built_vec(&mut self.at, room);
+        reuse_built_vec(&mut self.words, room);
+        reuse_built_vec(&mut self.bytes, room);
+        reuse_built_vec(&mut self.records, room);
+        reuse_built_vec(&mut self.before, room);
+        reuse_built_vec(&mut self.before_bytes, room);
+        reuse_built_vec(&mut self.found, room);
     }
 }
 
 impl SlotTable {
-    fn forget(&mut self) {
+    fn forget(&mut self, room: &mut usize) {
         self.table = 0;
         self.described = Described::None;
-        self.built.reuse();
+        self.built.reuse_within(room);
     }
 }
 
@@ -4290,9 +4312,10 @@ impl State {
         seen.clear();
         root_uav_slots.reuse();
         // (Kept with bounded vectors' room: a list reset forgets them.)
-        table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        let mut room = STATE_KEEP_BYTES;
+        table_slots.iter_mut().flatten().for_each(|t| t.forget(&mut room));
         for (_, mut b) in persistent.drain() {
-            b.reuse();
+            b.reuse_within(&mut room);
             if built_pool.len() < BUILT_POOL_MOST {
                 built_pool.push(b);
             }
@@ -12740,6 +12763,28 @@ mod draw_bind_tests {
 
         b.reuse();
         assert!(!b.counts_stale(true, true));
+    }
+
+    /// A reset keeps a table vector's room under the per-vector bound, and
+    /// over it while the state's room lasts; past that it lets it go.
+    #[test]
+    fn a_reset_keeps_big_table_vectors_within_the_states_room() {
+        use crate::draw::BUILT_KEEP_BYTES;
+        let big = BUILT_KEEP_BYTES / 4 * 3; // u32 words: 3x the bound in bytes
+        let mut a = Built { words: Vec::with_capacity(big), entries: vec![1; 16], ..Default::default() };
+        let mut b = Built { words: Vec::with_capacity(big), ..Default::default() };
+        let (a_words, b_words) = (a.words.capacity() * 4, b.words.capacity() * 4);
+        assert!(a_words > BUILT_KEEP_BYTES);
+        let mut room = a_words + b_words / 2;
+        a.reuse_within(&mut room);
+        b.reuse_within(&mut room);
+        assert!(a.words.is_empty() && a.words.capacity() * 4 == a_words, "kept within the room");
+        assert!(a.entries.is_empty() && a.entries.capacity() >= 16, "small vectors kept regardless");
+        assert_eq!(room, b_words / 2, "the room taken by what was kept");
+        assert_eq!(b.words.capacity(), 0, "no room left: let go");
+        let mut c = Built { words: Vec::with_capacity(big), ..Default::default() };
+        c.reuse();
+        assert_eq!(c.words.capacity(), 0, "a reset without a state's room keeps the old bound");
     }
 
     #[test]
