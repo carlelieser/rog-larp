@@ -24,6 +24,14 @@ pub fn translate_as_host(null_slot: u32) {
     larp_shader::emit::set_view_title_limit(host::title_end(null_slot.saturating_add(1)));
 }
 
+/// Offline translation as the game translates on this machine: the host device is
+/// made as the game makes it (`host::host`, which gives the translator the host's wave
+/// width, 16-bit support, vendor and the rest) and its view heap is probed for the two
+/// clamps (`host::probe_view_limit`). Without a device, the translator's defaults.
+pub fn translate_as_this_host() {
+    host::probe_view_limit();
+}
+
 const HEAP_IIDS: [Iid; 4] = [
     guid(
         0x8efb471d,
