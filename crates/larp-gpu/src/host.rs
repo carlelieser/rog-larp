@@ -2862,9 +2862,15 @@ trait ReleasePayload: Send {
     }
 
     /// What dropping it gives back, asked once its submission has finished
-    /// ([`bury_within`]).
-    fn gives_back(&self) -> GivesBack {
+    /// ([`bury_within`]). A payload of several references may drop those
+    /// that free nothing here ([`References`]).
+    fn gives_back(&mut self) -> GivesBack {
         GivesBack::AsRetired
+    }
+
+    /// How many entries it is now, if [`Self::gives_back`] dropped some.
+    fn entries(&self) -> Option<usize> {
+        None
     }
 }
 
@@ -2884,8 +2890,57 @@ impl<T: Send> ReleasePayload for [T; 1] {}
 struct Reference(ID3D12Resource);
 
 impl ReleasePayload for Reference {
-    fn gives_back(&self) -> GivesBack {
+    fn gives_back(&mut self) -> GivesBack {
         gives_back(&self.0)
+    }
+}
+
+/// A reference to a host object others may hold too, as [`References`]
+/// hold them.
+trait Referenced: Send + 'static {
+    /// What dropping this reference would give back now.
+    fn gives_back(&self) -> GivesBack;
+}
+
+impl Referenced for ID3D12Resource {
+    fn gives_back(&self) -> GivesBack {
+        gives_back(self)
+    }
+}
+
+/// Several references retired at once ([`retire_references`]): what one
+/// list's dynamic view slots kept, given back together. At the landing it
+/// is as if each were retired alone ([`Reference`]): in order, each that
+/// frees nothing is dropped there, and those left (the last references)
+/// go to the reaper charged as each would have been.
+struct References<T: Referenced>(Vec<T>);
+
+impl<T: Referenced> ReleasePayload for References<T> {
+    fn take_prefix(&mut self, count: usize) -> Option<Box<dyn ReleasePayload>> {
+        let count = count.min(self.0.len());
+        Some(Box::new(References(self.0.drain(..count).collect::<Vec<_>>())))
+    }
+
+    fn gives_back(&mut self) -> GivesBack {
+        let mut charge = 0usize;
+        // `retain` drops what it lets go as it meets it: of two references
+        // to one object here the second then sees itself the last.
+        self.0.retain(|r| match r.gives_back() {
+            GivesBack::Nothing => false,
+            GivesBack::AsRetired => {
+                charge = charge.saturating_add(reaper_entry_charge(1, 0).1);
+                true
+            }
+            GivesBack::Bytes(bytes) => {
+                charge = charge.saturating_add(reaper_entry_charge(1, bytes).1);
+                true
+            }
+        });
+        if self.0.is_empty() { GivesBack::Nothing } else { GivesBack::Bytes(charge) }
+    }
+
+    fn entries(&self) -> Option<usize> {
+        Some(self.0.len())
     }
 }
 
@@ -3018,6 +3073,22 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
 /// resource's size, the others are dropped where they are found.
 pub(crate) fn retire_reference(resource: ID3D12Resource) {
     retire_release_payload(1, 0, Reference(resource));
+}
+
+/// [`retire_reference`] for each of `resources`, as one retirement: one
+/// pass through the submission window's locks and one allocation for all
+/// of them, not one each. (Giving back a list's dynamic view slots retired
+/// what each slot kept alone, nearly all references to the one fed heap
+/// buffer: 0.62 ms a frame of the lists' resets, d31-on1.)
+pub(crate) fn retire_references(resources: Vec<ID3D12Resource>) {
+    retire_many_references(resources);
+}
+
+fn retire_many_references<T: Referenced>(references: Vec<T>) {
+    match references.len() {
+        0 => {}
+        n => retire_release_payload(n, 0, References(references)),
+    }
 }
 
 /// Retire a release-only batch after in-flight submissions, charging each item to the reaper.
@@ -3261,6 +3332,9 @@ fn bury_within(finished: u64, byte_limit: usize) {
                 GivesBack::Nothing => false,
                 GivesBack::Bytes(bytes) => {
                     entry.bytes = bytes;
+                    if let Some(entries) = entry.object.entries() {
+                        entry.entries = entries.max(1);
+                    }
                     true
                 }
             });
@@ -27892,7 +27966,7 @@ mod execute_own_retirement_tests {
         const SIZE: usize = 8 * 1024 * 1024;
         struct Shared(Arc<CountDrop>);
         impl ReleasePayload for Shared {
-            fn gives_back(&self) -> GivesBack {
+            fn gives_back(&mut self) -> GivesBack {
                 if Arc::strong_count(&self.0) > 1 { GivesBack::Nothing } else { GivesBack::Bytes(SIZE) }
             }
         }
@@ -27928,6 +28002,75 @@ mod execute_own_retirement_tests {
         assert_eq!(stats.queued_entries, 2);
         assert_eq!(stats.accounted_bytes, MIN_ENTRY_BYTES + SIZE);
         assert_eq!((ended.load(Ordering::SeqCst), held.load(Ordering::SeqCst)), (1, 0));
+    }
+
+    /// References retired together land as if each were retired alone: in
+    /// order, those that free nothing are dropped at the landing, and the
+    /// last reference goes to the reaper charged as it alone would be.
+    #[test]
+    fn references_retired_together_hand_over_only_the_last_one_like_each_alone() {
+        const SIZE: usize = 8 * 1024 * 1024;
+        struct Shared(Arc<CountDrop>);
+        impl Referenced for Shared {
+            fn gives_back(&self) -> GivesBack {
+                if Arc::strong_count(&self.0) > 1 { GivesBack::Nothing } else { GivesBack::Bytes(SIZE) }
+            }
+        }
+
+        let _state = StateGuard::enter(570, 570);
+        wait_for_reaper_drained();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        reap_now(1, vec![GateDrop {
+            entered: entered.clone(),
+            release: release.clone(),
+        }]);
+        entered.wait();
+
+        let (ended, held) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let three = Arc::new(CountDrop(ended.clone()));
+        let kept = Arc::new(CountDrop(held.clone()));
+        STARTED.store(571, Ordering::SeqCst);
+        retire_many_references(vec![Shared(three.clone()), Shared(three.clone()), Shared(kept.clone()), Shared(three)]);
+        retire_many_references(Vec::<Shared>::new());
+        FINISHED.store(571, Ordering::SeqCst);
+        bury_within(571, REAPER_RELAY_BYTE_LIMIT);
+        let landed = (ended.load(Ordering::SeqCst), held.load(Ordering::SeqCst), Arc::strong_count(&kept));
+        let stats = reaper_stats();
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(landed, (0, 0, 1), "the shared references dropped at the landing, none freed");
+        assert_eq!(stats.queued_entries, 2, "the gate and the one last reference");
+        assert_eq!(stats.accounted_bytes, MIN_ENTRY_BYTES + SIZE);
+        assert_eq!((ended.load(Ordering::SeqCst), held.load(Ordering::SeqCst)), (1, 0));
+    }
+
+    /// A batch split by the reaper's room keeps every reference, each once.
+    #[test]
+    fn a_batch_of_references_splits_into_a_prefix_and_the_rest() {
+        struct Id(u32, Arc<std::sync::Mutex<Vec<u32>>>);
+        impl Drop for Id {
+            fn drop(&mut self) {
+                self.1.lock().unwrap().push(self.0);
+            }
+        }
+        impl Referenced for Id {
+            fn gives_back(&self) -> GivesBack {
+                if self.0 % 2 == 0 { GivesBack::Nothing } else { GivesBack::Bytes(0) }
+            }
+        }
+        let dropped = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut batch = References((0..6).map(|i| Id(i, dropped.clone())).collect());
+        assert!(matches!(ReleasePayload::gives_back(&mut batch), GivesBack::Bytes(b) if b == 3 * UNKNOWN_ENTRY_BYTES));
+        assert_eq!(*dropped.lock().unwrap(), [0, 2, 4], "those freeing nothing, in order");
+        assert_eq!(batch.entries(), Some(3));
+        let prefix = batch.take_prefix(2).expect("a prefix");
+        assert_eq!(batch.entries(), Some(1));
+        drop(prefix);
+        assert_eq!(*dropped.lock().unwrap(), [0, 2, 4, 1, 3]);
+        drop(batch);
+        assert_eq!(*dropped.lock().unwrap(), [0, 2, 4, 1, 3, 5]);
     }
 
     #[test]

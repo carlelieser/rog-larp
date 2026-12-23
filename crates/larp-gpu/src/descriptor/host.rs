@@ -7648,14 +7648,13 @@ mod tests {
             },
             |old| {
                 assert!(SHADER_HEAPS.try_write().is_ok(), "retirement still holds the registry");
-                if retired.is_empty() {
-                    // Even the last slot is reusable before the first retirement.
-                    let mut slots = next_a.try_lock().expect("released allocator lock");
-                    assert_eq!(free_run(&slots.1, 2, 1), Some(2));
-                    slots.1[2] = true;
-                    assert_eq!(kept_a[2].try_lock().unwrap().replace(99), None);
-                }
-                retired.push(old);
+                assert!(retired.is_empty(), "all of the batch retired at once");
+                // Even the last slot is reusable before the retirement.
+                let mut slots = next_a.try_lock().expect("released allocator lock");
+                assert_eq!(free_run(&slots.1, 2, 1), Some(2));
+                slots.1[2] = true;
+                assert_eq!(kept_a[2].try_lock().unwrap().replace(99), None);
+                retired.extend(old);
             },
         );
         assert_eq!(lookups, [ka, kb, ka, ka], "only adjacent ranges share a lookup");

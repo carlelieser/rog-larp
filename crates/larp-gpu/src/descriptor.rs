@@ -738,7 +738,7 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 
 /// Gives back a batch of dynamic slot ranges under a single `SHADER_HEAPS` read
 /// lock (when `LARP_OPT_DRAW_BIND` is enabled), retiring displaced host
-/// resources strictly after dropping `SHADER_HEAPS`.
+/// resources strictly after dropping `SHADER_HEAPS`, together.
 pub(crate) fn release_dynamic_batch(slots: &[(usize, u32, u32)]) {
     if slots.is_empty() {
         return;
@@ -748,7 +748,7 @@ pub(crate) fn release_dynamic_batch(slots: &[(usize, u32, u32)]) {
             ranges,
             |heap| heap.host.get()?.as_deref(),
             host::HostHeap::release_collecting,
-            crate::host::retire_reference,
+            crate::host::retire_references,
         );
     };
     if crate::perf_flags::opt_draw_bind() {
@@ -766,7 +766,7 @@ fn release_dynamic_ranges<H, T>(
     slots: &[(usize, u32, u32)],
     mut resolve: impl FnMut(&Heap) -> Option<&H>,
     mut collect: impl FnMut(&H, u32, u32, &mut Vec<T>),
-    mut retire: impl FnMut(T),
+    retire: impl FnOnce(Vec<T>),
 ) {
     let mut retired = Vec::new();
     {
@@ -792,8 +792,8 @@ fn release_dynamic_ranges<H, T>(
             }
         }
     }
-    for old in retired {
-        retire(old);
+    if !retired.is_empty() {
+        retire(retired);
     }
 }
 
