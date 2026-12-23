@@ -1733,11 +1733,15 @@ pub(crate) fn make_waiting() {
         crate::resource::host_copy_stated(resource as This);
     }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in made {
-        let handles = WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&resource);
+    if made.is_empty() {
+        return;
+    }
+    // The slots waiting for each, taken out under one lock for all.
+    let waited: Vec<(usize, Option<_>)> = {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        made.into_iter().map(|resource| (resource, waiting.remove(&resource))).collect()
+    };
+    for (resource, handles) in waited {
         for handle in handles.into_iter().flatten() {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
