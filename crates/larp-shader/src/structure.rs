@@ -562,6 +562,15 @@ impl Bools {
         }
     }
 
+    /// Host scalar instructions of a select of masks on the condition `node`: one where it
+    /// is an SCC value, the same in every lane (`s_cselect`), three where it is a lane's.
+    fn select_ops(&self, node: (u32, Bool, Bool)) -> usize {
+        match node {
+            (v, Bool::FALSE, Bool::TRUE) if matches!(self.atoms[v as usize], Atom::Uniform(_)) => 1,
+            _ => 3,
+        }
+    }
+
     /// How `b` was made ([`Made`]), where it was made by an operation of the table on
     /// older nodes.
     pub(crate) fn made(&self, b: Bool) -> Option<Made> {
@@ -571,8 +580,8 @@ impl Bools {
     /// Code size of `b` lowered node by node ([`Self::node`]), or with `made` by the way
     /// each node was made where one is known ([`Self::made`]), stopping at the nodes for
     /// which `is_cached` holds; capped at `cap`. A scalar instruction a mask operation
-    /// takes on the host (a select of masks takes three, a negation folded into an `and`
-    /// or `or` none).
+    /// takes on the host (a select of masks on a lane's condition takes three, a negation
+    /// folded into an `and` or `or` none).
     pub(crate) fn weighted_ops(
         &self,
         b: Bool,
@@ -588,7 +597,10 @@ impl Bools {
                 continue;
             }
             if made && let Some(Made(op, x, y, z)) = self.made(cur) {
-                count += if op == Made::ITE { 3 } else { 1 };
+                count += match op {
+                    Made::ITE => self.select_ops(self.nodes[x.0 as usize]),
+                    _ => 1,
+                };
                 stack.push(x);
                 if op != Made::NOT {
                     stack.push(y);
@@ -604,7 +616,7 @@ impl Bools {
                 count += match (lo, hi) {
                     (Bool::FALSE, Bool::TRUE) => 0,
                     (Bool::TRUE | Bool::FALSE, _) | (_, Bool::TRUE | Bool::FALSE) => 1,
-                    _ => 3,
+                    _ => self.select_ops((v, Bool::FALSE, Bool::TRUE)),
                 };
                 stack.push(lo);
                 stack.push(hi);
@@ -1225,7 +1237,6 @@ impl Reordered {
     }
 
     /// [`Bools::uncached_ops`] of a node of this table.
-    #[allow(dead_code)]
     pub(crate) fn uncached_ops(
         &self,
         b: Bool,

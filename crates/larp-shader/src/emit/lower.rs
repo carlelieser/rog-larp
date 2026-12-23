@@ -10654,12 +10654,13 @@ impl<'a> Lower<'a> {
 
     // ---- lane booleans ----
 
-    /// The code of lane boolean `b` in DXIL block `at`, the smallest of three forms by
-    /// the host code they take ([`Bools::weighted_ops`], nodes already made in `at` free):
-    /// the structurisation's decision diagram node by node, the same diagram in the
-    /// [`Reordered`] variable order, or by the operations the nodes were made by
-    /// ([`Bools::made`]: the console's own mask code and path conditions, which a diagram
-    /// can need exponentially more selects for). All three are the same function, so
+    /// The code of lane boolean `b` in DXIL block `at`. Of the structurisation's decision
+    /// diagram and the same diagram in the [`Reordered`] variable order, the one with fewer
+    /// uncached nodes (the reordered one on ties), so exponential reversal blowups never
+    /// bloat emitted DXIL; then, where it takes less host code ([`Bools::weighted_ops`],
+    /// nodes already made in `at` free), the operations the nodes were made by instead
+    /// ([`Bools::made`]: the console's own mask code and path conditions, for which a
+    /// diagram can need many more selects). All forms are the same function, so
     /// `self.bools` keeps one code per block and node of either table `(at, reordered, b)`.
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
@@ -10667,27 +10668,32 @@ impl<'a> Lower<'a> {
         }
         let st = self.x.st;
         let made = &self.bools;
-        let orig_ops = st.bools.weighted_ops(b, usize::MAX, false, |n| made.contains_key(&(at, false, n)));
+        let orig_ops = st.bools.uncached_ops(b, usize::MAX, |n| made.contains_key(&(at, false, n)));
         if orig_ops == 0 {
             return self.lowered(b, false, false, at);
         }
-        let made_ops = st.bools.weighted_ops(b, orig_ops, true, |n| made.contains_key(&(at, false, n)));
-        let mut best = (orig_ops, false);
+        let mut reordered = None;
         if let Some(r) = self.reordered.import(&st.bools, b) {
             let made = &self.bools;
             let reordered_ops =
-                self.reordered.weighted_ops(r, orig_ops.saturating_add(1), |n| made.contains_key(&(at, true, n)));
+                self.reordered.uncached_ops(r, orig_ops.saturating_add(1), |n| made.contains_key(&(at, true, n)));
             if reordered_ops <= orig_ops {
-                if made_ops >= reordered_ops {
-                    return self.lowered(r, true, false, at);
-                }
-                best = (reordered_ops, true);
+                reordered = Some(r);
             }
         }
-        if made_ops < best.0 {
+        let made = &self.bools;
+        let chosen = match reordered {
+            Some(r) => self.reordered.weighted_ops(r, usize::MAX, |n| made.contains_key(&(at, true, n))),
+            None => st.bools.weighted_ops(b, usize::MAX, false, |n| made.contains_key(&(at, false, n))),
+        };
+        let made_ops = st.bools.weighted_ops(b, chosen, true, |n| made.contains_key(&(at, false, n)));
+        if made_ops < chosen {
             return self.lowered(b, false, true, at);
         }
-        self.lowered(b, false, false, at)
+        match reordered {
+            Some(r) => self.lowered(r, true, false, at),
+            None => self.lowered(b, false, false, at),
+        }
     }
 
     /// The code of `b`, a node of [`Self::reordered`] (`reordered`) or of the
