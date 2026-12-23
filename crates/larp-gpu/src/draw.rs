@@ -2722,7 +2722,7 @@ mod stale_taken_slot_tests {
         }
         next.close();
         next.release();
-        assert_eq!(crate::shadow::taken_written(adjacent as u64, crate::shadow::Whole::ALL), None);
+        assert_eq!(crate::shadow::taken_written(adjacent as u64), None);
     }
 
     #[test]

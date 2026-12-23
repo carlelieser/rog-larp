@@ -15717,7 +15717,7 @@ impl Host {
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
-                    at: send.at,
+                    at: 0,
                     len: send.len,
                 });
                 // (A copy has a tail to fill only where there are zeros.)
@@ -15797,7 +15797,7 @@ impl Host {
             }]);
             // In the order they were made: a later one holds later bytes.
             for send in &owned {
-                list.CopyBufferRegion(&send.copy.buffer, send.at, &send.upload, send.offset, send.len);
+                list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
             }
         }
         crate::cardzones::layer_close(&list);
@@ -15834,7 +15834,7 @@ impl Host {
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
-                    at: send.at,
+                    at: 0,
                     len: send.len,
                 });
                 // (A copy has a tail to fill only where there are zeros.)
@@ -15873,7 +15873,7 @@ impl Host {
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, send.at, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| self.send_ahead(&list))?;
@@ -19821,7 +19821,7 @@ impl Host {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object, crate::shadow::Whole::ALL), crate::bufobj::Closed::Sent) {
+                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
                 }
             }

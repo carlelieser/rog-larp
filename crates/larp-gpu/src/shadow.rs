@@ -5168,14 +5168,10 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
 }
 
 /// A write lock on the buffer object `object` (`crate::bufobj`) closed:
-/// `part` of the object (the lock's range, [`Whole::locked`], or all of
-/// it) goes up from title memory to the same place in its copy, ordered
-/// before the next submission ([`owned_sends`]); before its first use
-/// nothing does (that use reads title memory). The title writes through a
-/// lock only in its range, as the heap's final ranges take it
-/// (`crate::wcheap::unlocking`); bytes of other locks went up at their
-/// closes.
-pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>, part: Whole) -> crate::bufobj::Closed {
+/// the whole object goes up from title memory to its copy, ordered before
+/// the next submission ([`owned_sends`]); before its first use nothing
+/// does (that use reads title memory).
+pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
     let start = object.start as u64;
     let shadow = {
         let map = buffers();
@@ -5186,20 +5182,19 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>, part: Whole) -
     };
     match shadow {
         Some(shadow) => {
-            owned_upload_range(&shadow, Upload::Written, part.of(&shadow));
+            owned_upload(&shadow, Upload::Written);
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
     }
 }
 
-/// The taken buffer at `start` (`crate::wcheap`) closed a write lock:
-/// `part` of it (the lock's range, [`Whole::locked`], or all of it) goes
-/// up from title memory to the same place in its copy, ordered before the
-/// next submission ([`owned_sends`]), or the whole buffer when the copy is
-/// made if it is not yet. Some(true) if it went up now, Some(false) if it
-/// waits for the copy, None if no taken buffer is registered there.
-pub(crate) fn taken_written(start: u64, part: Whole) -> Option<bool> {
+/// The taken buffer at `start` (`crate::wcheap`) closed a write lock: the
+/// whole buffer goes up from title memory to its copy, ordered before the
+/// next submission ([`owned_sends`]), or when the copy is made if it is not
+/// yet. Some(true) if it went up now, Some(false) if it waits for the copy,
+/// None if no taken buffer is registered there.
+pub(crate) fn taken_written(start: u64) -> Option<bool> {
     // Its copy made, as at most closes: found with the table left as it is.
     let made = buffers()
         .range((start, 0)..=(start, usize::MAX))
@@ -5207,7 +5202,7 @@ pub(crate) fn taken_written(start: u64, part: Whole) -> Option<bool> {
         .find(|e| e.taken)
         .and_then(|e| e.shadow.clone().filter(|s| s.taken));
     if let Some(shadow) = made {
-        owned_upload_range(&shadow, Upload::Written, part.of(&shadow));
+        owned_upload(&shadow, Upload::Written);
         return Some(true);
     }
     let shadow = {
@@ -5221,7 +5216,7 @@ pub(crate) fn taken_written(start: u64, part: Whole) -> Option<bool> {
             }
         }
     };
-    owned_upload_range(&shadow, Upload::Written, part.of(&shadow));
+    owned_upload(&shadow, Upload::Written);
     Some(true)
 }
 
@@ -5292,9 +5287,6 @@ pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
-    /// Where in `copy` the bytes go: 0, or the start of a write lock's range
-    /// ([`object_written`]).
-    pub(crate) at: u64,
     pub(crate) len: u64,
     /// Bytes of `copy` past `len` the caller fills with zeros in the same
     /// submission (`Host::zeros`): the tail of a copy that was not made
@@ -5398,57 +5390,16 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
-    owned_upload_range(shadow, why, Whole::ALL.of(shadow));
-}
-
-/// The part of a copy an upload takes: `at` bytes in, `len` long.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Whole {
-    at: u64,
-    len: u64,
-}
-
-impl Whole {
-    /// All of the copy (resolved by [`Whole::of`]).
-    pub(crate) const ALL: Whole = Whole { at: 0, len: u64::MAX };
-
-    /// The part for `shadow`: clipped to its bytes.
-    fn of(self, shadow: &Shadow) -> Whole {
-        let at = self.at.min(shadow.len);
-        Whole { at, len: self.len.min(shadow.len - at) }
-    }
-
-    /// The part of an object of `len` bytes at `start` that a lock at `ptr`
-    /// of `size` bytes covers; all of it where the lock is not inside it.
-    /// Diagnostics builds' check hashes whole objects: all of it there.
-    pub(crate) fn locked(start: usize, len: usize, ptr: usize, size: usize) -> Whole {
-        if cfg!(feature = "diagnostics") {
-            return Whole::ALL;
-        }
-        let end = start.saturating_add(len);
-        let (lo, hi) = (ptr.max(start), ptr.saturating_add(size).min(end));
-        if lo >= hi || (lo == start && hi == end) {
-            return Whole::ALL;
-        }
-        Whole { at: (lo - start) as u64, len: (hi - lo) as u64 }
-    }
-}
-
-/// [`owned_upload`] of `part` of the copy (resolved for it).
-fn owned_upload_range(shadow: &Arc<Shadow>, why: Upload, part: Whole) {
-    if part.len == 0 {
-        return;
-    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         if shadow.direct().is_some() {
-            owned_upload_held_part(sends, None, shadow, why, part);
+            owned_upload_held(sends, None, shadow, why);
             return;
         }
-        match sends.staging.cut_from(part.len, &mut made) {
+        match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held_part(sends, Some(piece), shadow, why, part);
+                owned_upload_held(sends, Some(piece), shadow, why);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -5541,32 +5492,13 @@ fn uploaded_buffer(
 /// `shadow.len` bytes at least); without one the bytes are written in place
 /// ([`Shadow::direct`]) and nothing is queued.
 fn owned_upload_held(
-    sends: std::sync::MutexGuard<'static, Sends>,
-    piece: Option<crate::staging::Piece>,
-    shadow: &Arc<Shadow>,
-    why: Upload,
-) {
-    owned_upload_held_part(sends, piece, shadow, why, Whole::ALL.of(shadow));
-}
-
-/// [`owned_upload_held`] of `part` of the copy (resolved for it; the piece,
-/// if any, `part.len` bytes at least): the title's bytes there go to the
-/// same place in the copy.
-fn owned_upload_held_part(
     mut sends: std::sync::MutexGuard<'static, Sends>,
     piece: Option<crate::staging::Piece>,
     shadow: &Arc<Shadow>,
     why: Upload,
-    part: Whole,
 ) {
-    let Whole { at, len } = part;
-    let whole = at == 0 && len == shadow.len;
-    // The piece's own memory, or the copy's own mapping at the part.
-    // SAFETY: `at + len` is within the copy (`Whole::of`).
-    let Some(data) = piece.as_ref().map(|p| p.data).or_else(|| shadow.direct().map(|d| unsafe { d.add(at as usize) })) else {
-        return;
-    };
-    let source = (shadow.start + at) as *const u8;
+    let len = shadow.len;
+    let Some(data) = piece.as_ref().map(|p| p.data).or_else(|| shadow.direct()) else { return };
     // Written in place: behind every copy of the fed heap handed off before
     // (`crate::heapfeed::settle`), should this copy's memory be the fed
     // heap's card buffer, so that the later write lands later.
@@ -5587,7 +5519,7 @@ fn owned_upload_held_part(
             #[cfg(feature = "diagnostics")]
             {
                 let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(source, &mut beside) {
+                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
                 }
                 into.copy_from_slice(&beside);
@@ -5595,7 +5527,7 @@ fn owned_upload_held_part(
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                if !crate::host::read_title(source, into) {
+                if !crate::host::read_title(shadow.start as *const u8, into) {
                     into.fill(0);
                 }
                 crate::bufobj::sent(object, why, into);
@@ -5605,12 +5537,10 @@ fn owned_upload_held_part(
             // A readback object: what goes up is what the layer left on the
             // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
-                // (Always whole: its closes go up whole.)
-                debug_assert!(whole);
                 let mut beside = vec![0u8; len as usize];
                 crate::copyback::readbacks::upload_snapshot(rb, &mut beside);
                 into.copy_from_slice(&beside);
-            } else if !crate::host::read_title(source, into) {
+            } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
             }
@@ -5624,10 +5554,9 @@ fn owned_upload_held_part(
     let Some(crate::staging::Piece { buffer: upload, offset, arena, .. }) = piece else { return };
     // Once: under `OWNED_SENDS`, with the upload that is ahead of the
     // copy's first use.
-    // (A part leaves the tail for the next whole upload.)
-    let first = whole && shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
+    let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
     let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at, len, tail, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -8355,16 +8284,6 @@ mod direct_tests {
                 owned_upload(&copy, Upload::Written);
                 assert!(as_the_card_reads(&copy.buffer, len) == bytes, "{len} bytes of {byte}");
             }
-            // A write lock's range goes up alone, to its place.
-            let (at, n) = (len / 4, len / 2);
-            let before = bytes.clone();
-            bytes.fill(3);
-            let part = Whole::locked(bytes.as_ptr() as usize, len, bytes.as_ptr() as usize + at, n);
-            assert_eq!(part, Whole { at: at as u64, len: n as u64 });
-            owned_upload_range(&copy, Upload::Written, part.of(&copy));
-            let mut expected = before;
-            expected[at..at + n].fill(3);
-            assert!(as_the_card_reads(&copy.buffer, len) == expected, "{len} bytes, the range of 3s alone");
         }
         assert!(owned_sends(1).is_empty(), "nothing for the copy queue");
     }
@@ -9878,23 +9797,5 @@ pub(crate) mod cpu_path_tests {
                 assert_eq!(s.buffer_offset(address), at);
             }
         }
-    }
-}
-
-#[cfg(all(test, not(feature = "diagnostics")))]
-mod whole_tests {
-    use super::Whole;
-
-    #[test]
-    fn a_lock_inside_an_object_names_its_part_and_one_over_it_all() {
-        assert_eq!(Whole::locked(0x1000, 0x100, 0x1040, 0x20), Whole { at: 0x40, len: 0x20 });
-        // Past the end: clipped.
-        assert_eq!(Whole::locked(0x1000, 0x100, 0x10F0, 0x40), Whole { at: 0xF0, len: 0x10 });
-        // Before the start: clipped.
-        assert_eq!(Whole::locked(0x1000, 0x100, 0xF00, 0x110), Whole { at: 0, len: 0x10 });
-        // All of it, outside it, or empty: all of it.
-        assert_eq!(Whole::locked(0x1000, 0x100, 0x1000, 0x100), Whole::ALL);
-        assert_eq!(Whole::locked(0x1000, 0x100, 0x2000, 0x10), Whole::ALL);
-        assert_eq!(Whole::locked(0x1000, 0x100, 0x1010, 0), Whole::ALL);
     }
 }
