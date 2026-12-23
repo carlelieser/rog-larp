@@ -1062,7 +1062,9 @@ mod ready {
 
     /// The most lists of each kind (`crate::allocators`' places): a few
     /// submissions' worth, as those sent wait here for the card.
-    const MOST: [usize; 2] = [6, 8];
+    /// Direct lists go to the lists behind and to the preludes, each kept
+    /// by its list until that list's submission has finished.
+    const MOST: [usize; 2] = [24, 8];
     const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
 
     static READY_DIRECT: Mutex<Pool<Slot>> = Mutex::new(Pool::new());
@@ -6786,6 +6788,9 @@ pub(crate) struct HostList {
     /// The list behind's last recording, where that went into a list opened
     /// ahead ([`ready`]) instead of `behind`: held as [`LEASE_BEHIND`] is.
     behind_ready: Mutex<Option<ready::Slot>>,
+    /// The prelude's last recording, where that went into a list opened
+    /// ahead ([`ready`]) instead of `prelude`: held as [`LEASE_PRELUDE`] is.
+    prelude_ready: Mutex<Option<ready::Slot>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -15254,6 +15259,7 @@ impl Host {
                 rr_prelude: OnceLock::new(),
                 leases: Mutex::new([lease, None, None, None]),
                 behind_ready: Mutex::default(),
+                prelude_ready: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 bind_buffers: ListBindBuffers::new(std::sync::Arc::clone(&self.bind_spares)),
@@ -20587,6 +20593,7 @@ impl HostList {
         crate::query::reset(self);
         self.zones.reset();
         self.keep_behind(None);
+        self.keep_prelude(None);
         self.recording().clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
@@ -21298,14 +21305,23 @@ impl HostList {
             PRELUDE_BUFS.with(|b| *b.borrow_mut() = bufs);
             return None;
         }
-        let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref() else {
-            fail(format_args!("no host list for a prelude"));
+        // A list opened ahead on the lander ([`ready`]) where there is one:
+        // no allocator lease and no reset here, on the submitting thread.
+        let ready = ready::take(crate::allocators::DIRECT);
+        let list = match &ready {
+            Some(slot) => &slot.list,
+            None => match self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref() {
+                Some(list) => list,
+                None => fail(format_args!("no host list for a prelude")),
+            },
         };
         // SAFETY: the prelude's last submission has finished (the list's
         // has: a host list is submitted again only after that); the
-        // buffers are live.
+        // buffers are live. A list opened ahead is open, with nothing
+        // recorded, on an allocator of its own.
         let recorded = unsafe {
-            self.open_side(LEASE_PRELUDE, list).and_then(|()| {
+            let opened = if ready.is_some() { Ok(()) } else { self.open_side(LEASE_PRELUDE, list) };
+            opened.and_then(|()| {
                 crate::cardzones::layer(list, false, "layer: preludes");
                 // The scratch in the card's memory: what the CPU wrote, up
                 // from its upload buffer (in the common state, as every
@@ -21374,7 +21390,9 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host prelude did not record ({e})"));
         }
-        self.closed_side(LEASE_PRELUDE);
+        if ready.is_none() {
+            self.closed_side(LEASE_PRELUDE);
+        }
         crate::submitzones::prelude_recorded();
         // The buffers' references are let go; only the capacity is kept.
         bufs.twins.clear();
@@ -21383,7 +21401,22 @@ impl HostList {
         PRELUDE_BUFS.with(|b| *b.borrow_mut() = bufs);
         // The copies are held by the list's steps until it is reset.
         drop(fills);
-        list.cast().ok()
+        let out = list.cast().ok();
+        // Kept, as the prelude's own list is, until the list's submission
+        // has finished.
+        self.keep_prelude(ready);
+        out
+    }
+
+    /// The prelude is `slot` from now on, if one opened ahead was taken for
+    /// it; the one kept until now goes back to be opened again. Only once
+    /// the list's last submission has finished, and with it that one's
+    /// ([`HostList::keep_behind`]).
+    fn keep_prelude(&self, slot: Option<ready::Slot>) {
+        let last = std::mem::replace(&mut *self.prelude_ready.lock().unwrap_or_else(|e| e.into_inner()), slot);
+        if let Some(last) = last {
+            last.rest(SentFor::submission(0), Vec::new());
+        }
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -34258,6 +34291,7 @@ pub(crate) mod pix_test_support {
             rr_prelude: OnceLock::new(),
             leases: Mutex::new([None, None, None, None]),
             behind_ready: Mutex::default(),
+            prelude_ready: Mutex::default(),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             bind_buffers: ListBindBuffers::new(std::sync::Arc::new(BindSpares::new())),
