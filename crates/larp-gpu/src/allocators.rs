@@ -133,19 +133,11 @@ struct Home<T> {
     by_kind: Mutex<[Vec<T>; 2]>,
     /// Let go and waiting for their reset ([`free_later`]).
     pending: Mutex<Vec<T>>,
-    /// By kind, new allocators warmed for this thread's allocators to be
-    /// replaced ([`spares::replace`]), each as many command buffers as the
-    /// one it was made for kept.
-    replacing: Mutex<[Vec<spares::Spare>; 2]>,
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self {
-            by_kind: Mutex::new([Vec::new(), Vec::new()]),
-            pending: Mutex::new(Vec::new()),
-            replacing: Mutex::new([Vec::new(), Vec::new()]),
-        }
+        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]), pending: Mutex::new(Vec::new()) }
     }
 
     /// Keeps `item` for a later [`Home::pop`] if [`home_keeps`] lets it, else
@@ -166,11 +158,6 @@ impl<T> Home<T> {
             free_count.fetch_sub(1, Relaxed);
         }
         item
-    }
-
-    /// A replacement made for one of this thread's allocators of `kind`.
-    fn take_replacement(&self, kind: usize) -> Option<spares::Spare> {
-        self.replacing.lock().unwrap_or_else(|e| e.into_inner())[kind].pop()
     }
 
     fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
@@ -219,6 +206,9 @@ struct Pooled {
     buffers: Buffers,
     /// A replacement was asked for ([`spares::replace`]).
     replacement_asked: AtomicBool,
+    /// The replacement made for it, warmed to its count, once there: only
+    /// it takes it, so each allocator due is replaced by its own.
+    replacement: Mutex<Option<spares::Spare>>,
 }
 
 /// What vkd3d-proton keeps of an allocator's command buffers: each list
@@ -404,11 +394,11 @@ fn free(pooled: Arc<Pooled>) {
     let kind = pooled.kind;
     let resets = pooled.resets.fetch_add(1, Relaxed) + 1;
     let replacing = resets >= REFRESH_AFTER && refresh();
-    let replacement = if replacing { home.take_replacement(kind) } else { None };
+    let replacement = if replacing { pooled.replacement.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
     if replacing && replacement.is_none() && !pooled.replacement_asked.swap(true, Relaxed) {
         // Made and warmed on the spares' thread; until it is there, this one
         // serves on (a replacement waits for a later reset).
-        spares::replace(&home, kind, pooled.buffers.recycled.load(Relaxed));
+        spares::replace(&pooled, kind, pooled.buffers.recycled.load(Relaxed));
     }
     let pooled = if let Some(spare) = replacement {
         // Its memory kept by the resets goes with it, on the spares' thread.
@@ -421,6 +411,7 @@ fn free(pooled: Arc<Pooled>) {
             resets: AtomicU64::new(0),
             buffers: Buffers::warmed(spare.recycled),
             replacement_asked: AtomicBool::new(false),
+            replacement: Mutex::new(None),
         });
         COUNTS[ALIVE].fetch_add(1, Relaxed);
         REFRESHED.fetch_add(1, Relaxed);
@@ -521,10 +512,10 @@ mod spares {
         Ok(n)
     }
 
-    /// A replacement asked for ([`replace`]): for that thread's pool, of a
+    /// A replacement asked for ([`replace`]): for that allocator, of a
     /// kind, warmed to so many command buffers.
     struct Asked {
-        home: std::sync::Weak<super::Home<Arc<Pooled>>>,
+        pooled: std::sync::Weak<Pooled>,
         kind: usize,
         recycled: u32,
     }
@@ -563,18 +554,20 @@ mod spares {
         work().retired.len()
     }
 
-    /// Asks for a replacement of an allocator of `kind` of `home`'s that
-    /// kept `recycled` command buffers: made and warmed to as many on the
-    /// thread ([`warm`]), so the lists opened on it allocate none, and put
-    /// in `home`'s replacements ([`super::Home::take_replacement`]). Warmed
+    /// Asks for a replacement of `pooled`, of `kind`, which kept `recycled`
+    /// command buffers: made and warmed to as many on the thread ([`warm`]),
+    /// so the lists opened on it allocate none, and given to `pooled` alone
+    /// (its own next reset swaps it in; were any allocator due to take it,
+    /// the one that asked could go unreplaced, its kept memory growing:
+    /// draws14-p, 190 MB more of the PC's memory). Warmed
     /// to that allocator's own count, not more: the buffers are in the PC's
     /// memory on a card that shares it, which the refresh is there to keep
     /// down (warming every spare to the most any allocator kept took 680 MB
     /// more of it, draws13-p).
-    pub(super) fn replace(home: &Arc<super::Home<Arc<Pooled>>>, kind: usize, recycled: u32) {
+    pub(super) fn replace(pooled: &Arc<Pooled>, kind: usize, recycled: u32) {
         let mut w = work();
         start(&mut w);
-        w.asked.push(Asked { home: Arc::downgrade(home), kind, recycled });
+        w.asked.push(Asked { pooled: Arc::downgrade(pooled), kind, recycled });
         WAKE.notify_one();
     }
 
@@ -609,9 +602,9 @@ mod spares {
             };
             // Released here, with no lock held.
             drop(retired);
-            for Asked { home, kind, recycled } in asked {
+            for Asked { pooled, kind, recycled } in asked {
                 let Some(host) = crate::host::host() else { continue };
-                if home.strong_count() == 0 {
+                if pooled.strong_count() == 0 {
                     continue;
                 }
                 crate::made::at(if kind == super::COPY { "copy command allocator" } else { "command allocator" }, 0);
@@ -620,11 +613,17 @@ mod spares {
                     .and_then(|a| warm(&host.device, &a, kind, recycled).map(|recycled| Spare { allocator: a, recycled }));
                 match made {
                     Ok(spare) => {
-                        if let Some(home) = home.upgrade() {
-                            home.replacing.lock().unwrap_or_else(|e| e.into_inner())[kind].push(spare);
+                        if let Some(pooled) = pooled.upgrade() {
+                            *pooled.replacement.lock().unwrap_or_else(|e| e.into_inner()) = Some(spare);
                         }
                     }
-                    Err(e) => tracing::warn!(error = %e, "command allocators: a replacement could not be made; the old one stays"),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "command allocators: a replacement could not be made; the old one stays");
+                        // Asked again at its next reset.
+                        if let Some(pooled) = pooled.upgrade() {
+                            pooled.replacement_asked.store(false, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
                 }
             }
             for kind in want {
@@ -753,6 +752,7 @@ mod tests {
                 resets: std::sync::atomic::AtomicU64::new(0),
                 buffers: super::Buffers::default(),
                 replacement_asked: std::sync::atomic::AtomicBool::new(false),
+                replacement: std::sync::Mutex::new(None),
             })
         }
 
@@ -1009,6 +1009,7 @@ mod tests {
                 resets: AtomicU64::new(0),
                 buffers: super::Buffers::default(),
                 replacement_asked: std::sync::atomic::AtomicBool::new(false),
+                replacement: Mutex::new(None),
             })
         };
         let first = pooled(0);
@@ -1028,7 +1029,17 @@ mod tests {
         assert_eq!(p.allocator, first_raw, "kept while no replacement is there");
         assert!(p.replacement_asked.load(Relaxed), "a replacement asked for");
         // The one made for it, warmed: it replaces it at the next reset.
-        home.replacing.lock().unwrap()[DIRECT].push(spares::Spare { allocator: spare, recycled: 3 });
+        *p.replacement.lock().unwrap() = Some(spares::Spare { allocator: spare, recycled: 3 });
+        // Another allocator due is not given it: it stays and asks for its own.
+        let q = pooled(0);
+        q.resets.store(REFRESH_AFTER, Relaxed);
+        let q_raw = q.allocator.clone();
+        free(q);
+        let q = home.pop(DIRECT, &FREE_COUNT).expect("back in its pool");
+        assert_eq!(q.allocator, q_raw, "not replaced by another's replacement");
+        assert!(q.replacement_asked.load(Relaxed));
+        assert!(p.replacement.lock().unwrap().is_some(), "still there for the one it was made for");
+        drop(q);
         free(p);
         let p = home.pop(DIRECT, &FREE_COUNT).expect("back in its pool");
         assert_eq!(p.allocator, spare_raw, "replaced by the one made for it");
@@ -1273,6 +1284,7 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
                 resets: AtomicU64::new(0),
                 buffers: Buffers::warmed(recycled),
                 replacement_asked: AtomicBool::new(false),
+                replacement: Mutex::new(None),
             })
         }
     };
