@@ -19186,6 +19186,23 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let timed = !late && timing_on();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        // The plan's waits by list, gathered once (not the whole plan
+        // looked through for each list).
+        let waits_of: Vec<Vec<(usize, usize)>> = if any_waits {
+            let mut of = vec![Vec::new(); runs.len()];
+            PLANNED.with(|p| {
+                for v in p.borrow().values() {
+                    if let &Planned::Wait(l, a, b) = v
+                        && let Some(w) = of.get_mut(l)
+                    {
+                        w.push((a, b));
+                    }
+                }
+            });
+            of
+        } else {
+            Vec::new()
+        };
         // On one queue the order of the calls is all a value wait needs: a
         // signal behind the write is for the other queue ([`late_met`]).
         let marks = crate::queues::compute_lately();
@@ -19203,12 +19220,7 @@ impl Host {
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
             if any_waits {
-                let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
-                    p.borrow().values().filter_map(|v| match v {
-                        &Planned::Wait(l, a, b) if l == i => Some((a, b)),
-                        _ => None,
-                    }).collect()
-                });
+                let waits = waits_of.get(i).map_or(&[][..], Vec::as_slice);
                 if !waits.is_empty() {
                     let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
                     if met(&line()) {
