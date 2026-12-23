@@ -12,9 +12,22 @@
 //! Each is the GPU's from its creation to its release (taken at
 //! `crate::wcheap::registering`): one card buffer, never refreshed from
 //! title memory, never asked about, snapshotted or compared. The ranges the
-//! lists of a submission declare written in it are copied behind the
-//! submission ([`copies`], in the list `super::behind` records) and land at
-//! the title's address once it has run ([`land`]), as the layer's own write.
+//! lists of a submission declare written in it land at the title's address
+//! once it has run ([`land`]), as the layer's own write.
+//!
+//! On a card that shares the PC's memory the object's buffer is system
+//! memory the CPU maps write-back ([`in_place`]), and the ranges land from
+//! that buffer itself: no read-back buffer, no copy, and no list behind
+//! the submission for it (a list whose first command was a global
+//! unordered-access barrier, which drained the card behind every writer:
+//! four such lists a frame, 16 ranges, 317 KiB, measured on the Ally).
+//! What lands is the buffer as the card left it when the landing reads it,
+//! as the console's CPU reads the GPU's writes in the one memory: a later
+//! writer of the same object that has begun by then shows its bytes, as it
+//! would there, and its own landing follows. Elsewhere (and with
+//! `LARP_READBACK_IN_PLACE=0`) the ranges are copied behind the submission
+//! into a read-back buffer ([`copies`], in the list `super::behind`
+//! records) and land from it.
 //! A read lock waits for nothing: it finds the newest copy landed, and is
 //! counted by what it finds ([`locked`]).
 //!
@@ -348,7 +361,9 @@ const UPLOAD_RETRIED: usize = 41;
 const UPLOAD_EXHAUSTED: usize = 42;
 const UPLOAD_UNSETTLED: usize = 43;
 const UPLOAD_RESENT: usize = 44;
-const N: usize = 45;
+/// Copies sent that land in place, with no copy on the card ([`in_place`]).
+const IN_PLACE: usize = 45;
+const N: usize = 46;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -472,12 +487,16 @@ impl Writes {
     }
 }
 
-/// One object's ranges to copy behind a submission, sharing a read-back buffer.
+/// One object's ranges to land behind a submission: copied into a
+/// read-back buffer, or read from the object's buffer itself where it
+/// lands in place ([`in_place`]).
 pub(super) struct Copy {
     rb: Arc<Readback>,
-    /// Holds the card buffer until the copy has run.
+    /// Holds the card buffer until the landing.
     shadow: Arc<Shadow>,
-    buffer: ID3D12Resource,
+    /// The read-back buffer the ranges are copied into; `None`: they land
+    /// from `shadow`'s buffer, in place.
+    buffer: Option<ID3D12Resource>,
     /// Sorted, joined ranges copied, as offsets in the object.
     ranges: Vec<(usize, usize)>,
     /// A copy that only compares (the check): title memory's hash at a
@@ -490,6 +509,36 @@ impl Copy {
     fn bytes(&self) -> u64 {
         self.ranges.iter().map(|&(from, to)| (to - from) as u64).sum()
     }
+
+    /// Whether it needs a copy on the card (else it lands in place).
+    pub(super) fn copied(&self) -> bool {
+        self.buffer.is_some()
+    }
+}
+
+/// `LARP_READBACK_IN_PLACE`: whether readback objects' copies are made in
+/// system memory the CPU maps write-back, landing from there with no copy
+/// on the card. On by default where the host device shares the PC's memory
+/// (`Host::is_uma`; there the card reads and writes that memory as its
+/// own), never elsewhere (over a bus the shaders' writes would cross it);
+/// `LARP_READBACK_IN_PLACE=0` turns it off. Read once.
+pub(crate) fn in_place(host: &Host) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !host.is_uma() {
+            return false;
+        }
+        const NAME: &str = "LARP_READBACK_IN_PLACE";
+        if std::env::var_os(NAME).is_some() && !larp_core::switch::on(NAME) {
+            tracing::info!("LARP_READBACK_IN_PLACE=0: readback objects are copied back behind their writers");
+            return false;
+        }
+        tracing::info!(
+            "the card shares the PC's memory: readback objects lie in memory the CPU maps and land from there, \
+             with no copy behind their writers (LARP_READBACK_IN_PLACE=0 for the copies)"
+        );
+        true
+    })
 }
 
 /// A copy recorded behind a submission, landed once it has run.
@@ -534,9 +583,14 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
         if !*rb.lock_alive() {
             continue;
         }
-        let Some(buffer) = rb.buffer(host, number) else {
-            add(NO_BUFFER, 1);
-            continue;
+        let buffer = if shadow.lands_in_place() {
+            None
+        } else {
+            let Some(buffer) = rb.buffer(host, number) else {
+                add(NO_BUFFER, 1);
+                continue;
+            };
+            Some(buffer)
         };
         out.push(Copy {
             rb,
@@ -562,15 +616,16 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
                 continue;
             };
             let len = rb.len;
-            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
+            out.push(Copy { rb, shadow, buffer: Some(buffer), ranges: vec![(0, len)], verify: Some(v) });
         }
     }
     out
 }
 
-/// Records `copies` on `list`, behind what the submission's shaders wrote.
+/// Records those of `copies` that copy ([`Copy::copied`]) on `list`,
+/// behind what the submission's shaders wrote.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
-    if copies.is_empty() {
+    if !copies.iter().any(Copy::copied) {
         return;
     }
     // SAFETY: an open list; the card buffers and read-back buffers are live
@@ -579,16 +634,20 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     unsafe {
         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
+            let Some(buffer) = &c.buffer else { continue };
             for &(from, to) in &c.ranges {
-                list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
+                list.CopyBufferRegion(buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
             }
         }
     }
 }
 
-/// The list holding `copies` could not be recorded.
-pub(super) fn not_recorded(copies: &[Copy]) {
-    add(NO_LIST, copies.len() as u64);
+/// The list holding `copies` could not be recorded: those that copy are
+/// not made; those that land in place go on ([`recorded`]).
+pub(super) fn not_recorded(copies: Vec<Copy>) -> Vec<Copy> {
+    let (copied, in_place): (Vec<Copy>, Vec<Copy>) = copies.into_iter().partition(Copy::copied);
+    add(NO_LIST, copied.len() as u64);
+    in_place
 }
 
 /// `copies` are recorded behind the submission `last` ends, sent in
@@ -609,6 +668,9 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
         } else {
             add(COPIES, 1);
             add(COPY_BYTES, c.bytes());
+            if !c.copied() {
+                add(IN_PLACE, 1);
+            }
             c.rb.sent.fetch_add(1, Relaxed);
             c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
         }
@@ -651,11 +713,16 @@ pub(crate) fn land(backs: Vec<Back>) {
             add(GONE, 1);
             continue;
         }
+        // The read-back buffer, or the object's own where it lands in place
+        // (memory the CPU maps: Map with the read range makes the card's
+        // writes visible to the CPU, and returns the buffer's mapping).
+        let from_buffer = c.buffer.as_ref().unwrap_or(&c.shadow.buffer);
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: c.ranges[0].0, End: c.ranges.last().unwrap().1 };
-        // SAFETY: our read-back buffer, written by the submission that has
-        // run; the range lies inside it.
-        if unsafe { c.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
+        // SAFETY: our read-back buffer or the object's buffer in memory the
+        // CPU maps, written by the submission that has run; the range lies
+        // inside it.
+        if unsafe { from_buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
             add(NOT_MAPPED, 1);
             once!("a readback object's read-back buffer could not be mapped: not written");
             continue;
@@ -670,7 +737,7 @@ pub(crate) fn land(backs: Vec<Back>) {
             });
         }
         // SAFETY: mapped above; nothing written.
-        unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
+        unsafe { from_buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
         // The whole object as the layer leaves it: what a lock's close and
         // the check compare title memory with.
         rb.finish_land(title_hash(rb));
@@ -831,16 +898,20 @@ fn verify(copy: &Copy, (hash, seq, sent): ([u8; 32], u64, u64)) {
     }
     let mut data = std::ptr::null_mut();
     let read = D3D12_RANGE { Begin: 0, End: rb.len };
+    let Some(buffer) = &copy.buffer else {
+        add(VERIFY_SKIPPED, 1);
+        return;
+    };
     // SAFETY: our read-back buffer of the object's size, written by the
     // submission that has run.
-    if unsafe { copy.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
+    if unsafe { buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
         add(VERIFY_SKIPPED, 1);
         return;
     }
     // SAFETY: mapped above, `len` bytes.
     let card = *blake3::hash(unsafe { std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len) }).as_bytes();
     // SAFETY: mapped above; nothing written.
-    unsafe { copy.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
+    unsafe { buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
     if card == hash {
         add(VERIFY_EQUAL, 1);
     } else {
@@ -904,7 +975,8 @@ pub(super) fn report(frames: f64) {
         "  copies back of readback objects (the GPU's from their creation, copied back behind the submissions that \
          write them; never refreshed or asked about): now {} in the coherent heap ({:.3} MB), {} in the write-combined \
          heap ({:.3} MB); since the start made {} / {} ({:.2} / {:.2} MB), released {}, let go under a creation over them \
-         {} (expected 0). Per frame: submissions writing one {:.1}; copies {:.1} ({:.3} MB); not made: no read-back \
+         {} (expected 0). Per frame: submissions writing one {:.1}; copies {:.1} ({:.3} MB; of them landing in place, with no copy on \
+         the card, {:.1}); not made: no read-back \
          buffer {:.2}, no list {:.2}; read-back buffers made {:.2} ({:.3} MB); landed {:.1} ({:.3} MB), frames from send \
          to landing mean {:.2} (most since the start {}); not written: released {:.2}, not mapped {:.2}",
         now[1].0,
@@ -920,6 +992,7 @@ pub(super) fn report(frames: f64) {
         per(WRITER_SUBMISSIONS),
         per(COPIES),
         mb(COPY_BYTES),
+        per(IN_PLACE),
         per(NO_BUFFER),
         per(NO_LIST),
         per(BUFFERS),

@@ -180,6 +180,12 @@ pub(crate) struct Shadow {
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
     readback: Option<Arc<crate::copyback::readbacks::Readback>>,
+    /// Of a readback object's copy: `buffer` lies in system memory the CPU
+    /// maps write-back (`crate::host::Host::shared_scratch`, on a card that
+    /// shares the PC's memory), so what the shaders wrote in it lands in
+    /// title memory from `buffer` itself, with no copy on the card
+    /// (`crate::copyback::readbacks::in_place`).
+    lands_in_place: bool,
     /// What the copy holds of final ranges (streamed chunks, the
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
@@ -3232,6 +3238,7 @@ impl Shadow {
             unzeroed: false,
             tail_zeroed: AtomicBool::new(false),
             readback: None,
+            lands_in_place: false,
             held: Default::default(),
             slab: None,
         }
@@ -3298,6 +3305,19 @@ impl Shadow {
                 }
             }
         };
+        // A readback object's copy outside the alias pool, on a card that
+        // shares the PC's memory: in system memory the CPU maps write-back,
+        // so its writes land from the copy itself, with no copy behind each
+        // writer (`crate::copyback::readbacks::in_place`). Zeroed here, as
+        // the other ways make it.
+        let mut lands_in_place = false;
+        let pooled = match pooled {
+            None if readback.is_some() && direct.is_none() && !window => readable_in_place(size).map(|buffer| {
+                lands_in_place = true;
+                buffer
+            }),
+            pooled => pooled,
+        };
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
@@ -3332,8 +3352,9 @@ impl Shadow {
         };
         // Counted once the copy has its buffer, never for one not made, and
         // by the buffer it got: a packed copy is not a committed one.
-        // (Not one the CPU writes in place: none of the counted ways.)
-        if direct.is_null() {
+        // (Not one the CPU writes in place, nor a readback object's that
+        // lands in place: none of the counted ways.)
+        if direct.is_null() && !lands_in_place {
             record_owned_copy_stats(owned_copy_route(fallback_route, placed, slab.is_some(), packed), size);
         }
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
@@ -3353,6 +3374,7 @@ impl Shadow {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
             shadow.readback = readback;
+            shadow.lands_in_place = lands_in_place;
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -3533,6 +3555,13 @@ impl Shadow {
     /// The readback object this is the copy of (`crate::copyback`).
     pub(crate) fn readback(&self) -> Option<&Arc<crate::copyback::readbacks::Readback>> {
         self.readback.as_ref()
+    }
+
+    /// Whether this readback object's copy is in memory the CPU maps
+    /// write-back, so that what shaders wrote lands from it directly
+    /// (`crate::copyback::readbacks::in_place`).
+    pub(crate) fn lands_in_place(&self) -> bool {
+        self.lands_in_place
     }
 
     /// Whether this is the copy of a buffer object of `crate::bufobj`'s
@@ -6532,6 +6561,21 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// (`crate::copyheaps`). `None` where the host has none
 /// (`Host::direct_writes`) or refuses it: the copy is then one the copy queue
 /// writes.
+/// The buffer of a readback object's copy of `size` bytes that lands in
+/// place (`crate::copyback::readbacks::in_place`): system memory the CPU
+/// maps write-back and shaders read and write, zeroed. `None` where that is
+/// off or not to be had: the copy is made in the card's memory, and copied
+/// back behind its writers.
+fn readable_in_place(size: u64) -> Option<ID3D12Resource> {
+    let host = host().filter(|h| crate::copyback::readbacks::in_place(h))?;
+    let (buffer, data) = host.shared_scratch(crate::hostmem::Pool::Copies, size)?;
+    // SAFETY: `data` maps the whole new buffer, `size` bytes, which nothing
+    // else uses yet; write-back memory, so the GPU sees the zeros at its
+    // first use behind a submission.
+    unsafe { data.write_bytes(0, size as usize) };
+    Some(buffer)
+}
+
 fn in_place(size: u64) -> Option<(*mut u8, ID3D12Resource)> {
     let host = host().filter(|h| h.direct_writes())?;
     let buffer = crate::copyheaps::buffer(size, true, |heap, offset| host.owned_title_buffer(size, Some((heap, offset)), true))

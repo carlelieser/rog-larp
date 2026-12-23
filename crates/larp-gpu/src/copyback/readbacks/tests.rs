@@ -172,9 +172,12 @@ fn run_writes(
         })
         .collect();
     let runs: Vec<_> = lists.iter().collect();
-    let behind = copyback::behind(host, &runs, number, &mut Vec::new()).expect("readback commands");
+    let behind = copyback::behind(host, &runs, number, &mut Vec::new());
+    // A copy that lands in place needs no list behind the submission; one
+    // that is copied back does.
+    assert_eq!(behind.is_some(), !shadow.lands_in_place(), "a list behind exactly when copied back");
     let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list().cast().unwrap())).collect();
-    commands.push(Some(behind.list));
+    commands.extend(behind.map(|behind| Some(behind.list)));
     gpu_finished(host, queue, &commands);
     after_gpu();
     lists.last().unwrap().land_readbacks_for_test();
@@ -315,6 +318,9 @@ fn readback_write_ranges_on_hardware() {
         guest.fill(0..SIZE, 0);
         let shadow = guest.create();
         let rb = shadow.readback().unwrap();
+        // Read-back buffers made: none where the object lands in place.
+        let made = u64::from(!shadow.lands_in_place());
+        eprintln!("{name}: lands in place {}", shadow.lands_in_place());
         let seq = rb.seq.load(Relaxed);
         let before = counts();
         let number = 2 * i as u64 + 1;
@@ -327,7 +333,7 @@ fn readback_write_ranges_on_hardware() {
             ptr,
             wanted,
             before,
-            [bytes, bytes, 1, 1, 1, 0],
+            [bytes, bytes, made, 1, 1, 0],
             &mut errors,
         );
         assert!(rb.in_air.lock().unwrap().is_empty());
@@ -355,6 +361,7 @@ fn readback_write_ranges_on_hardware() {
     guest.fill(0..SIZE, 0);
     let old = guest.create();
     let old_rb = old.readback().unwrap();
+    let made = u64::from(!old.lands_in_place());
     let before = counts();
     let seq = old_rb.seq.load(Relaxed);
     let mut new = None;
@@ -379,7 +386,7 @@ fn readback_write_ranges_on_hardware() {
         ptr,
         &[0xa5; SIZE],
         before,
-        [8, 0, 1, 1, 0, 1],
+        [8, 0, made, 1, 0, 1],
         &mut errors,
     );
     assert!(errors.is_empty(), "{}", errors.join("\n"));

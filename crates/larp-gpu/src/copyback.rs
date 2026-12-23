@@ -34,8 +34,11 @@
 //! (`crate::wcheap::registering`): one card buffer, never refreshed, asked
 //! about, snapshotted or compared. The ranges a list declares written in
 //! it (shader writes, copies into it: `crate::shadow::Shadow::gpu_writes`)
-//! are copied behind the submission, in the same list as the textures', and
-//! land at the title's address once it has run. The title's read lock
+//! land at the title's address once the submission has run: from the
+//! object's buffer itself where the card shares the PC's memory (it lies
+//! in memory the CPU maps, `readbacks::in_place`; no list behind the
+//! submission for them), else copied behind the submission first, in the
+//! same list as the textures'. The title's read lock
 //! (`gbuf_readback_try_lock`, 2 to 3 frames after the mark, no fence) waits
 //! for nothing: it finds the newest copy landed. A lock's close compares
 //! title memory with what the layer last left there: a CPU write (the vfx
@@ -229,7 +232,9 @@ pub(crate) struct Behind {
 /// The list behind submission `number` of `runs` that copies each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
-/// readback objects' ranges they wrote (`readbacks`), leaving each texture
+/// readback objects' ranges they wrote that do not land in place
+/// (`readbacks`; those that do are handed to the submission to land, with
+/// no list for them), leaving each texture
 /// in the layouts it has. Called once the runs' layouts are applied
 /// (`crate::host` `HostList::layouts_submitted`), so each host texture's
 /// layouts are those the runs leave it in. The textures it takes to the
@@ -251,6 +256,12 @@ pub(crate) fn behind(
         return None;
     }
     let frame = crate::frame::current();
+    // Readback objects that land in place need no list: they land with the
+    // submission (`readbacks::in_place`).
+    if kept.is_empty() && !buffer_copies.iter().any(readbacks::Copy::copied) {
+        readbacks::recorded(last, buffer_copies, frame);
+        return None;
+    }
     // Every host texture copied, once; deduplicate in-place without a second Vec.
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
@@ -281,7 +292,7 @@ pub(crate) fn behind(
     });
     let Some(list) = list else {
         buffers::not_recorded(&kept);
-        readbacks::not_recorded(&buffer_copies);
+        readbacks::recorded(last, readbacks::not_recorded(buffer_copies), frame);
         return None;
     };
     readbacks::recorded(last, buffer_copies, frame);
