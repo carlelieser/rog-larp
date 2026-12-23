@@ -639,17 +639,16 @@ pub fn translate_native(
         });
         // Host ray queries in place of listed structure walks ([`sites`]); as before if that
         // form does not translate.
-        let size = |s: &HostShader| s.dxil.len();
         let shader = if let Some(q) = sites::substituted_hashed(hash, native, &p) {
-            match lower::smaller_of_mask_forms(|| translate_built_hashed(c, hash, native, &q), size) {
+            match translate_built_hashed(c, hash, native, &q) {
                 Ok(shader) => shader,
                 Err(e) => {
                     sites::note(hash, &format!("translated with its walks: {e}"));
-                    lower::smaller_of_mask_forms(|| translate_built_hashed(c, hash, native, &p), size)?
+                    translate_built_hashed(c, hash, native, &p)?
                 }
             }
         } else {
-            lower::smaller_of_mask_forms(|| translate_built_hashed(c, hash, native, &p), size)?
+            translate_built_hashed(c, hash, native, &p)?
         };
         Ok((shader, diag))
     };
@@ -1054,7 +1053,21 @@ pub fn emit(
     emit_hashed(c, by_hash::hash(c), native, p, st, io, res)
 }
 
+/// [`emit_once`] with the lane-mask form of fewer DXIL bytes
+/// ([`lower::smaller_of_mask_forms`]).
 fn emit_hashed(
+    c: &Container,
+    hash: u64,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    lower::smaller_of_mask_forms(|| emit_once(c, hash, native, p, st, io, res), |s| s.dxil.len())
+}
+
+fn emit_once(
     c: &Container,
     hash: u64,
     native: &NativeProgram,

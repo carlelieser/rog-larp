@@ -6680,7 +6680,7 @@ thread_local! {
     static MASK_WAYS_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// `translate` run with lane booleans lowered by the operations they were made by where
+/// `emit` run with lane booleans lowered by the operations they were made by where
 /// that is smaller for each, and, if it took that form anywhere, again with every lane
 /// boolean in decision-diagram form; the translation of fewer DXIL bytes stands (the
 /// first on a tie). Per boolean the made form is smaller, but the diagram's nodes are
@@ -6697,7 +6697,8 @@ pub(super) fn smaller_of_mask_forms<T>(
     if !took || !MASK_WAYS.get() {
         return Ok(made);
     }
-    match crate::scope::with_cell(&MASK_WAYS, false, &mut translate) {
+    let plain = crate::scope::with_cell(&MASK_WAYS, false, &mut translate);
+    match plain {
         Ok(plain) if size(&plain) < size(&made) => Ok(plain),
         _ => Ok(made),
     }
@@ -26384,6 +26385,8 @@ mod merged_read_survey {
             super::TEST_HOST_BOUNDS_RAW_OFFSETS.set(Some(true));
             let wave = std::env::var("LARP_T2_WAVE32").is_ok();
             super::TEST_HOST_WAVE32.set(Some(wave));
+            // `LARP_T2_FLOAT=<bits>`: the host's float fast-paths (29 for AMD under Wine).
+            super::TEST_HOST_FLOAT_BITS.set(std::env::var("LARP_T2_FLOAT").ok().and_then(|v| v.parse().ok()));
             let r = crate::emit::translate(&bytes).expect("translation");
             let name = std::path::Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
             std::fs::write(format!("{dir}/{name}.dxil"), &r.dxil).expect("dump");
