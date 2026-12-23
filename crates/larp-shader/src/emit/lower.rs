@@ -18,7 +18,7 @@ use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
-use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
+use crate::structure::{Atom, Bool, LaneExit, Made as Way, Reordered, Structured};
 
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
@@ -10654,41 +10654,73 @@ impl<'a> Lower<'a> {
 
     // ---- lane booleans ----
 
-    /// The code of lane boolean `b` in DXIL block `at`: compares the exact number of
-    /// uncached BDD nodes in `st.bools` vs [`Reordered`] for block `at`, choosing the
-    /// smaller DAG (preferring [`Reordered`] on ties) so exponential reversal blowups
-    /// never bloat emitted DXIL. `self.bools` stays strictly per-block `(at, reordered, b)`.
+    /// The code of lane boolean `b` in DXIL block `at`, the smallest of three forms by
+    /// the host code they take ([`Bools::weighted_ops`], nodes already made in `at` free):
+    /// the structurisation's decision diagram node by node, the same diagram in the
+    /// [`Reordered`] variable order, or by the operations the nodes were made by
+    /// ([`Bools::made`]: the console's own mask code and path conditions, which a diagram
+    /// can need exponentially more selects for). All three are the same function, so
+    /// `self.bools` keeps one code per block and node of either table `(at, reordered, b)`.
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
         }
         let st = self.x.st;
-        let orig_ops = st
-            .bools
-            .uncached_ops(b, usize::MAX, |n| self.bools.contains_key(&(at, false, n)));
+        let made = &self.bools;
+        let orig_ops = st.bools.weighted_ops(b, usize::MAX, false, |n| made.contains_key(&(at, false, n)));
         if orig_ops == 0 {
-            return self.lowered(b, false, at);
+            return self.lowered(b, false, false, at);
         }
+        let made_ops = st.bools.weighted_ops(b, orig_ops, true, |n| made.contains_key(&(at, false, n)));
+        let mut best = (orig_ops, false);
         if let Some(r) = self.reordered.import(&st.bools, b) {
-            let reordered_ops = self.reordered.uncached_ops(
-                r,
-                orig_ops.saturating_add(1),
-                |n| self.bools.contains_key(&(at, true, n)),
-            );
+            let made = &self.bools;
+            let reordered_ops =
+                self.reordered.weighted_ops(r, orig_ops.saturating_add(1), |n| made.contains_key(&(at, true, n)));
             if reordered_ops <= orig_ops {
-                return self.lowered(r, true, at);
+                if made_ops >= reordered_ops {
+                    return self.lowered(r, true, false, at);
+                }
+                best = (reordered_ops, true);
             }
         }
-        self.lowered(b, false, at)
+        if made_ops < best.0 {
+            return self.lowered(b, false, true, at);
+        }
+        self.lowered(b, false, false, at)
     }
 
     /// The code of `b`, a node of [`Self::reordered`] (`reordered`) or of the
-    /// structurisation's table, node by node: a node's code is made once per block.
-    fn lowered(&mut self, b: Bool, reordered: bool, at: usize) -> Result<V, Why> {
+    /// structurisation's table, node by node or (`made`, that table only) by the operation
+    /// each node was made by where it is known: a node's code is made once per block.
+    fn lowered(&mut self, b: Bool, reordered: bool, made: bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
         }
         if let Some(&v) = self.bools.get(&(at, reordered, b)) {
+            return Ok(v);
+        }
+        if made && !reordered && let Some(Way(op, x, y, z)) = self.x.st.bools.made(b) {
+            let x = self.lowered(x, false, true, at)?;
+            let t = self.s.m.bool(true);
+            let v = match op {
+                Way::NOT => self.s.m.bin(at, Bin::Xor, x, t),
+                Way::ITE => {
+                    let y = self.lowered(y, false, true, at)?;
+                    let z = self.lowered(z, false, true, at)?;
+                    self.s.m.select(at, x, y, z)
+                }
+                _ => {
+                    let y = self.lowered(y, false, true, at)?;
+                    let bin = match op {
+                        Way::AND => Bin::And,
+                        Way::OR => Bin::Or,
+                        _ => Bin::Xor,
+                    };
+                    self.s.m.bin(at, bin, x, y)
+                }
+            };
+            self.bools.insert((at, false, b), v);
             return Ok(v);
         }
         let node = if reordered {
@@ -10706,28 +10738,28 @@ impl<'a> Lower<'a> {
                 m.bin(at, Bin::Xor, a, t)
             }
             (Bool::FALSE, h) => {
-                let h = self.lowered(h, reordered, at)?;
+                let h = self.lowered(h, reordered, made, at)?;
                 self.s.m.bin(at, Bin::And, a, h)
             }
             (l, Bool::TRUE) => {
-                let l = self.lowered(l, reordered, at)?;
+                let l = self.lowered(l, reordered, made, at)?;
                 self.s.m.bin(at, Bin::Or, a, l)
             }
             (l, Bool::FALSE) => {
-                let l = self.lowered(l, reordered, at)?;
+                let l = self.lowered(l, reordered, made, at)?;
                 let t = self.s.m.bool(true);
                 let na = self.s.m.bin(at, Bin::Xor, a, t);
                 self.s.m.bin(at, Bin::And, na, l)
             }
             (Bool::TRUE, h) => {
-                let h = self.lowered(h, reordered, at)?;
+                let h = self.lowered(h, reordered, made, at)?;
                 let t = self.s.m.bool(true);
                 let na = self.s.m.bin(at, Bin::Xor, a, t);
                 self.s.m.bin(at, Bin::Or, na, h)
             }
             (l, h) => {
-                let l = self.lowered(l, reordered, at)?;
-                let h = self.lowered(h, reordered, at)?;
+                let l = self.lowered(l, reordered, made, at)?;
+                let h = self.lowered(h, reordered, made, at)?;
                 self.s.m.select(at, a, h, l)
             }
         };
@@ -26278,6 +26310,28 @@ mod merged_read_survey {
             let mut notes: Vec<_> = super::MERGE_NOTES.with_borrow(|m| m.iter().map(|(k, v)| (*k, *v)).collect());
             notes.sort();
             eprintln!("{path}: ok={} {notes:?}", r.is_ok());
+        }
+    }
+
+    /// `LARP_T2_CDXIL=<saved .cdxil>[,...]` `LARP_T2_DUMP=<folder>`: each one's native
+    /// programs as instruction text, kept there as `<file name>.<n>.s` (a survey, not a check).
+    #[test]
+    #[ignore]
+    fn dump_native_listings() {
+        let (Ok(list), Ok(dir)) = (std::env::var("LARP_T2_CDXIL"), std::env::var("LARP_T2_DUMP")) else { return };
+        for path in list.split(',') {
+            let bytes = std::fs::read(path).expect("container");
+            let c = crate::Container::parse(&bytes).expect("container");
+            let part = c.part(crate::FourCC::DXIL).expect("a DXIL part");
+            let name = std::path::Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
+            for (n, p) in crate::native::native_programs(part.data).expect("native").iter().enumerate() {
+                let mut text = format!("; {:?} {} B wave64={}\n", p.stage, p.code.len(), p.wave64);
+                for i in crate::gfx10::decode(&p.code).expect("decode") {
+                    let t = if i.name().is_some() { i.text(p.wave64) } else { format!("<{:?} {:#x}>", i.encoding, i.opcode) };
+                    text += &format!("{:06x}: {t}\n", i.offset);
+                }
+                std::fs::write(format!("{dir}/{name}.{n}.s"), text).expect("dump");
+            }
         }
     }
 
