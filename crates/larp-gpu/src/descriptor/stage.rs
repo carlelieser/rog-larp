@@ -3233,7 +3233,7 @@ mod tests {
 
         let token = Box::new(1u8);
         let resource = std::ptr::from_ref(token.as_ref()) as usize;
-        let [idx, generation] = super::super::VIEWS.lock().unwrap().entry(View::Shader(resource, None));
+        let [idx, generation] = super::super::VIEWS.write().unwrap().entry(View::Shader(resource, None));
         let range = (0x2000, 0x2100);
         let mut live = Live::default();
         live.begin();
@@ -3252,7 +3252,7 @@ mod tests {
             // while release retires the staged entry.
             let table_unlocked = loop {
                 if super::super::ended_count() != old_count
-                    && let Ok(views) = super::super::VIEWS.try_lock()
+                    && let Ok(views) = super::super::VIEWS.try_read()
                 {
                     break views.list[idx as usize].1 != generation;
                 }
