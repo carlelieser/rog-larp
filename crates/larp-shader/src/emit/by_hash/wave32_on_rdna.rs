@@ -12,7 +12,8 @@
     0xa53a_7977_fe76_2268,
     // CS_IrradianceCache_ShadeSecondary: Shade's code at other offsets ([`WHOLE`]), the same
     // wave-wide form (exact on 32 lanes, as the form survey of the lighting phase's programs
-    // finds); its counts not taken apart from Shade's.
+    // finds): 28459 -> 27060 instructions, 1182 -> 282 spilled SGPRs, 168 -> 144 VGPRs: 7 waves
+    // of 32 (224 lanes) against 3 of 64 (192 lanes).
     0xbe14_e72d_8636_2031,
     // The plain form (`lower` lowers the cross-lane code for 32 lanes exactly, as on a host
     // limited to 32 lanes) for the two below.
