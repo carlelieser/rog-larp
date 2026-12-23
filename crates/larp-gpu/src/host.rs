@@ -13767,22 +13767,82 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
 /// a flight's writes now.
 fn plan_card_order(runs: &[&HostList]) {
     let _zone = larp_tracy::zone!("plan_card_order");
-    use std::sync::Arc;
     PLANNED.with(|p| p.borrow_mut().clear());
     CARD_COPIES.with(|c| c.borrow_mut().clear());
     if !(copy_late() || refresh_late() || fill_late()) {
         return;
     }
+    PLAN_SCRATCH.with_borrow_mut(|scratch| {
+        plan_card_order_with(runs, scratch);
+        // The flights' copies it named are not held past the planning,
+        // as when its containers were its own.
+        scratch.owners.clear();
+    });
+}
+
+/// A step of a submission as [`plan_card_order`] weighs it: (list, step
+/// index, step address, kind, the title bytes it touches, the copy pointer
+/// it names). Kinds: 0 copy (and its source second), 1 fill, 2 refresh, 3
+/// other reads, 4 shader writes, 5 a step that may write title memory
+/// anywhere.
+struct PlanItem {
+    list: usize,
+    step_idx: usize,
+    at: usize,
+    kind: u8,
+    from: usize,
+    to: usize,
+    src: usize,
+    shadow_ptr: usize,
+}
+
+/// What [`plan_card_order`] builds for each submission, kept with its room
+/// on the submitting thread: it was made anew, and freed, at each of a
+/// frame's submissions. Only `owners` holds references (to host copies),
+/// and it is emptied after each planning.
+#[derive(Default)]
+struct PlanScratch {
+    written: Vec<(usize, usize)>,
+    by_copy: Vec<(usize, usize, usize)>,
+    owners: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)>,
+    seen: FastSet<usize>,
+    items: Vec<PlanItem>,
+    gpu_writes: FastMap<usize, Vec<(usize, usize, usize)>>,
+    reads: Vec<usize>,
+    writes: Vec<usize>,
+}
+
+thread_local! {
+    static PLAN_SCRATCH: std::cell::RefCell<PlanScratch> = std::cell::RefCell::new(PlanScratch::default());
+}
+
+/// The most copies [`PlanScratch::gpu_writes`] keeps a vector for between
+/// submissions; past it the map starts empty again.
+const PLAN_GPU_WRITES_KEPT: usize = 1024;
+
+/// [`plan_card_order`]'s planning, with `scratch` for its containers.
+fn plan_card_order_with(runs: &[&HostList], scratch: &mut PlanScratch) {
+    use std::sync::Arc;
+    let PlanScratch { written, by_copy, owners, seen, items, gpu_writes, reads, writes } = scratch;
+    owners.clear();
+    seen.clear();
+    items.clear();
+    reads.clear();
+    writes.clear();
+    if gpu_writes.len() > PLAN_GPU_WRITES_KEPT {
+        *gpu_writes = FastMap::default();
+    } else {
+        gpu_writes.values_mut().for_each(Vec::clear);
+    }
+    let (written, by_copy, owners) = (&mut *written, &mut *by_copy, &mut *owners);
     // The card copies go in a list of the card's own work.
     let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    let (written, by_copy, owners) = {
+    {
         let line = line();
         if line.written.is_empty() {
             return;
         }
-        let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
         // (Each once, in the order first met.)
-        let mut seen: FastSet<usize> = FastSet::default();
         for item in &line.line {
             if let Late::Run(flight) = item {
                 // (Closed ranges count as the copy's they came from.)
@@ -13794,28 +13854,16 @@ fn plan_card_order(runs: &[&HostList]) {
                 }
             }
         }
-        (line.written.clone(), line.by_copy.clone(), owners)
-    };
-    let any_written = |from: usize, to: usize| touches(&written, from, to);
-    // The steps, one list after another: (list, step index, step address, kind,
-    // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
-    // (and its source second), 1 fill, 2 refresh, 3 other reads, 4 shader
-    // writes, 5 a step that may write title memory anywhere.
-    struct Item {
-        list: usize,
-        step_idx: usize,
-        at: usize,
-        kind: u8,
-        from: usize,
-        to: usize,
-        src: usize,
-        shadow_ptr: usize,
+        written.clone_from(&line.written);
+        by_copy.clone_from(&line.by_copy);
     }
-    let mut items: Vec<Item> = Vec::new();
+    let (written, by_copy, owners): (&[(usize, usize)], &[(usize, usize, usize)], &[_]) = (written, by_copy, owners);
+    let any_written = |from: usize, to: usize| touches(written, from, to);
+    // The steps, one list after another ([`PlanItem`]).
     for (i, list) in runs.iter().enumerate() {
         for (step_idx, step) in list.deferred().copies.iter().enumerate() {
             let at = step as *const Step as usize;
-            let item = |kind, from, len, src, shadow_ptr| Item {
+            let item = |kind, from, len, src, shadow_ptr| PlanItem {
                 list: i,
                 step_idx,
                 at,
@@ -13841,7 +13889,6 @@ fn plan_card_order(runs: &[&HostList]) {
     // steps), by copy, as (list, from, to): asked for each fill and each
     // refresh below, where a search of all the steps cost 1.9% of the
     // submitting thread (a run's profile, `plan_card_order`'s `any`).
-    let mut gpu_writes: FastMap<usize, Vec<(usize, usize, usize)>> = FastMap::default();
     for t in items.iter().filter(|t| t.kind == 4 && t.shadow_ptr != 0) {
         gpu_writes.entry(t.shadow_ptr).or_default().push((t.list, t.from, t.to));
     }
@@ -13871,8 +13918,6 @@ fn plan_card_order(runs: &[&HostList]) {
     let mut plan: FastMap<usize, Planned> = PLANNED.with(|p| std::mem::take(&mut *p.borrow_mut()));
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
-    let mut reads: Vec<usize> = Vec::new();
-    let mut writes: Vec<usize> = Vec::new();
     fn take(reads: &mut Vec<usize>, writes: &mut Vec<usize>, from: &[usize], to: usize) -> bool {
         if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
             return false;
@@ -13979,7 +14024,7 @@ fn plan_card_order(runs: &[&HostList]) {
                         return Err("its copies meet another card copy of the list");
                     }
                     for &to in &tos {
-                        take(&mut reads, &mut writes, &[key(&source)], to);
+                        take(reads, writes, &[key(&source)], to);
                     }
                     Ok(Planned::Copy(source, dest, src, len, extra))
                 })();
@@ -14033,7 +14078,7 @@ fn plan_card_order(runs: &[&HostList]) {
                         sources.push(o);
                         pieces.push((source, a, b));
                     }
-                    if !take(&mut reads, &mut writes, &sources, mine) {
+                    if !take(reads, writes, &sources, mine) {
                         return Err("its copies meet another card copy of the list");
                     }
                     Ok(Planned::Refresh(pieces))
