@@ -388,7 +388,11 @@ impl Port {
     fn take(&self, timeout_ms: u32, ended: impl Fn() -> bool) -> Option<ScheduledTask> {
         let waiting = |t: &mut VecDeque<ScheduledTask>| t.is_empty() && !ended();
         let tasks = lock(&self.tasks);
-        let mut tasks = if timeout_ms == INFINITE {
+        // A dispatch that does not wait (a poll of the port) only looks: no
+        // clock read and no zero-length wait on the condition variable.
+        let mut tasks = if timeout_ms == 0 {
+            tasks
+        } else if timeout_ms == INFINITE {
             self.ready
                 .wait_while(tasks, waiting)
                 .unwrap_or_else(|e| e.into_inner())
