@@ -15347,12 +15347,26 @@ fn record_copy_stats(local: [u64; 2 * COPY_CLASSES], list_count: u64) {
 /// Checks pointer identity before calling `is_released`, so unique submissions
 /// (the common hot path) never lock `HostList::leases`.
 fn first_duplicate_by<T>(runs: &[&T], is_released: impl Fn(&&T) -> bool) -> Option<usize> {
-    for (i, list) in runs.iter().enumerate() {
-        if runs[..i].iter().any(|prev| std::ptr::eq(*prev, *list)) && !is_released(list) {
-            return Some(i);
-        }
+    // One look per list at the addresses met before it, not a walk of them.
+    with_seen(runs.len(), |seen| {
+        runs.iter()
+            .position(|list| !seen.insert(std::ptr::from_ref::<T>(*list) as usize) && !is_released(list))
+    })
+}
+
+/// `f` with an empty set of addresses that holds room for `n`, kept with
+/// its room on this thread between calls (taken out while `f` runs, so a
+/// call within `f` has a set of its own).
+pub(super) fn with_seen<R>(n: usize, f: impl FnOnce(&mut FastSet<usize>) -> R) -> R {
+    thread_local! {
+        static SEEN: std::cell::RefCell<FastSet<usize>> = std::cell::RefCell::new(FastSet::default());
     }
-    None
+    let mut seen = SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    seen.clear();
+    seen.reserve(n);
+    let r = f(&mut seen);
+    SEEN.with(|s| *s.borrow_mut() = seen);
+    r
 }
 
 /// Index of the first non-released host list that already appeared earlier in

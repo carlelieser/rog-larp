@@ -377,6 +377,25 @@ pub(super) fn take_sent_whole() -> u64 {
 
 /// Whether planning a cut is worth it with `in_flight` host lists ahead of
 /// the submission: not asked when the card has plenty to run.
+/// Whether a list other than null is named more than once in `lists`.
+fn named_twice(lists: &[This]) -> bool {
+    super::with_seen(lists.len(), |seen| lists.iter().any(|&l| !l.is_null() && !seen.insert(l as usize)))
+}
+
+#[cfg(test)]
+#[test]
+fn a_list_named_twice_is_found_and_nulls_are_not() {
+    let l = |n: usize| (n * 0x100) as This;
+    let null: This = std::ptr::null();
+    assert!(!named_twice(&[]));
+    assert!(!named_twice(&[l(1), l(2), l(3)]));
+    assert!(!named_twice(&[null, l(1), null, l(2), null]));
+    assert!(named_twice(&[l(1), l(2), l(1)]));
+    assert!(named_twice(&[l(3), null, l(4), l(5), l(4)]));
+    // The kept set starts empty again on the next call.
+    assert!(!named_twice(&[l(4), l(5)]));
+}
+
 fn worth_planning(in_flight: usize) -> bool {
     if in_flight >= SPLIT_IN_FLIGHT_MAX {
         #[cfg(feature = "diagnostics")]
@@ -422,7 +441,7 @@ fn execute_locked(
 ) -> usize {
     let n = lists.len();
     if n < 2
-        || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i]))
+        || named_twice(lists)
         || !worth_planning(super::in_flight_lists())
     {
         let (taken, order) = crate::list::detach(lists);
