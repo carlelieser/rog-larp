@@ -7777,8 +7777,18 @@ mod tests {
     #[test]
     #[ignore = "requires D3D12 with the debug layer (Graphics Tools); run alone"]
     fn sampler_heaps_null_fill_their_title_slots_without_validation_messages() {
-        // SAFETY: set before the host is made, on the one test thread that uses it.
-        unsafe { std::env::set_var("LARP_D3D12_DEBUG", "1") };
+        // In a process of its own with the layer on: setting the switch in
+        // this one would reach the processes other tests start meanwhile
+        // (`crate::host::alone_in_process`), which then ask for the layer.
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "sampler_heaps_null_fill_their_title_slots_without_validation_messages",
+            &[("LARP_D3D12_DEBUG", "1")],
+            sampler_heaps_null_fill_body,
+        );
+    }
+
+    fn sampler_heaps_null_fill_body() {
         let host = host().expect("a D3D12 host");
         let _ = host.log_messages();
         for count in [128, SAMPLERS, 0] {
