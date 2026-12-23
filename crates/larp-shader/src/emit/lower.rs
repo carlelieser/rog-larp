@@ -26237,4 +26237,20 @@ mod merged_read_survey {
             eprintln!("{path}: ok={} {notes:?}", r.is_ok());
         }
     }
+
+    /// `LARP_T2_CDXIL=<saved .cdxil>[,...]`: whether each translates for a host of 32-lane
+    /// waves in its first form (the plain lowering) or needed the later ones (a survey).
+    #[test]
+    #[ignore]
+    fn survey_wave32_forms() {
+        let Ok(list) = std::env::var("LARP_T2_CDXIL") else { return };
+        for path in list.split(',') {
+            let bytes = std::fs::read(path).expect("container");
+            super::TEST_HOST_BOUNDS_RAW_OFFSETS.set(Some(true));
+            super::TEST_HOST_WAVE32.set(Some(true));
+            let r = crate::emit::translate(&bytes);
+            eprintln!("{path}: ok={} plain form={} dxil={}", r.is_ok(), crate::emit::last_form_was_plain(), r.map(|s| s.dxil.len()).unwrap_or(0));
+            super::TEST_HOST_WAVE32.set(None);
+        }
+    }
 }

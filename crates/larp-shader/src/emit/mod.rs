@@ -648,6 +648,25 @@ pub fn translate_native(
         Ok((shader, diag))
     };
     let attempt = || if quad_masked { lower::with_quad_mask(run) } else { run() };
+    // A program named in [`by_hash`]: in waves of 32 where the host runs those too, if its
+    // plain form takes it there (otherwise as any other program).
+    if by_hash::wave32_on_rdna(hash)
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_runs_wave64()
+        && !host_uses_wave32()
+    {
+        let mut plain = false;
+        PLAIN_FORM.set(false);
+        let narrow = lower::with_forced_wave32(|| {
+            let r = attempt();
+            plain = last_form_was_plain();
+            r
+        });
+        if plain && narrow.is_ok() {
+            return narrow;
+        }
+    }
     let first = attempt();
     // RDNA can retry an unsupported wave64 form without unpacking the container again.
     if matches!(first, Err(ShaderError::Unsupported { .. }))
@@ -1241,6 +1260,7 @@ fn forms(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    PLAIN_FORM.set(false);
     if let crate::native::StageIo::Cs(compute) = native.io {
         let mut wide = lower::escaping_execz_branches(p, st);
         wide.extend(st.wide.iter().copied());
@@ -1330,6 +1350,8 @@ fn forms(
     // retries on that refusal alone, so it must reach the program's final result rather than be
     // dropped here when the paired form does not take the program at 32 lanes.
     let mut paired_err: Option<(usize, &'static str)> = None;
+    // (the result is `original` itself unless the program is stuck at 64 lanes)
+    PLAIN_FORM.set(!stuck && original.is_ok());
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
@@ -1604,6 +1626,17 @@ thread_local! {
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many widened `emit_program` iterations the last [`widen`] on this thread ran, for tests.
     pub(super) static WIDEN_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// Whether the last [`forms`] on this thread gave the program's plain form: its first
+    /// lowering, not a wave-wide, local-wave, lane-pair or stripped one.
+    static PLAIN_FORM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`PLAIN_FORM`].
+pub(crate) fn last_form_was_plain() -> bool {
+    PLAIN_FORM.get()
 }
 
 /// The refusal text of [`BARRIER_IN_WIDE`].

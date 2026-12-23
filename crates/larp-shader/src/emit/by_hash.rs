@@ -21,7 +21,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`STRIPPED_GONE`]): a
+//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`STRIPPED_GONE`], [`WAVE32_ON_RDNA`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule_of`], [`idle_lds_reads`],
 //!   [`lowering_of`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -497,6 +497,17 @@ pub(super) fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
 }
 
+/// Console wave64 compute programs translated with the forms for 32-lane waves first on a host
+/// that runs waves of 64 and of 32 (AMD RDNA: `lower::with_forced_wave32`), where that form is
+/// the program's plain one and the host's compiler gives it fewer instructions, spills or more
+/// lanes in flight than the 64-lane form. Elsewhere such a host runs the console's 64 lanes.
+/// The counts that chose each: with the entries.
+pub(super) const WAVE32_ON_RDNA: &[u64] = include!("by_hash/wave32_on_rdna.rs");
+
+pub(super) fn wave32_on_rdna(h: u64) -> bool {
+    WAVE32_ON_RDNA.contains(&h)
+}
+
 /// The hash `c` is known by, as a number (its 16 hex digits).
 pub(super) fn hash(c: &Container) -> u64 {
     let h = blake3::hash(c.raw);
@@ -845,6 +856,10 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
         tag(f, 40);
         any = true;
     }
+    if wave32_on_rdna(h) {
+        tag(f, 41);
+        any = true;
+    }
     // (tag 7)
     let has_site = super::sites::feed(h, f);
     if has_site {
@@ -1067,7 +1082,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1082,6 +1097,7 @@ mod tests {
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("WAVE32_ON_RDNA", WAVE32_ON_RDNA.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
