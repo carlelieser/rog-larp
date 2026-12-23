@@ -161,14 +161,9 @@ impl OpenEvents {
 static KEPT_DROPPED: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::new());
 
 impl List {
-    /// A closed recording moves to its submission as a unit. The title
-    /// cannot reset this list until submission has taken both owners.
-    fn take_recording(&mut self, host: &crate::host::HostList) -> (Vec<Vec<u8>>, Box<crate::draw::State>) {
-        self.take_recording_for(host, spare_state())
-    }
-
-    /// [`List::take_recording`], leaving the list `spare` for its next
-    /// recording.
+    /// A closed recording moves to its submission as a unit, leaving the
+    /// list `spare` for its next recording. The title cannot reset this
+    /// list until submission has taken both owners.
     fn take_recording_for(
         &mut self,
         host: &crate::host::HostList,
@@ -221,7 +216,7 @@ mod recording {
     #[derive(Default)]
     pub(super) struct State {
         /// Boxed: the state moves at every detach and recycle
-        /// ([`super::List::take_recording`], `SPARE_STATES`) and inline each
+        /// ([`super::List::take_recording_for`], `SPARE_STATES`) and inline each
         /// move copied all of it.
         value: UnsafeCell<Box<crate::draw::State>>,
         // Check the external exclusion contract in debug builds. In release
@@ -810,11 +805,6 @@ fn maybe_cut(this: This, units: u32) {
 /// recording. At most [`IDLE_MOST`]'s count of them.
 static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync::Mutex::new(Vec::new());
 
-/// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> Box<crate::draw::State> {
-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
-}
-
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
 fn idle_list() -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -866,7 +856,10 @@ impl Spares {
         Spares { lists, states }
     }
 
-    /// As [`spare_list`]: one of those taken, or a new one.
+    /// A closed host list on no allocator, for a title list whose host
+    /// side a submission takes: the title's next call on its list is a
+    /// reset, which opens it on the thread that records ([`reset`]). One of
+    /// those taken (they have run), or a new one.
     fn list(&mut self) -> Option<crate::host::HostList> {
         match self.lists.pop() {
             Some(Idle(list, _)) => Some(list),
@@ -874,7 +867,7 @@ impl Spares {
         }
     }
 
-    /// As [`spare_state`].
+    /// A cleared draw state, one of those taken, or a new one.
     fn state(&mut self) -> Box<crate::draw::State> {
         self.states.pop().unwrap_or_default()
     }
@@ -910,7 +903,7 @@ impl Drop for Spares {
     }
 }
 
-/// A new closed host list on no allocator, for [`spare_list`].
+/// A new closed host list on no allocator, for [`Spares::list`].
 fn new_spare_list() -> Option<crate::host::HostList> {
     crate::host::host().and_then(|h| {
         let mut list = h.new_closed_list().ok()?;
@@ -919,19 +912,11 @@ fn new_spare_list() -> Option<crate::host::HostList> {
     })
 }
 
-/// A closed host list on no allocator, for a title list whose host side a
-/// submission takes: the title's next call on its list is a reset, which
-/// opens it on the thread that records ([`reset`]). One that has run, or a
-/// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(new_spare_list)
-}
-
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are given back
 /// (their allocators with them) and kept for [`fresh_list`] and
-/// [`spare_list`].
+/// [`Spares::list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     let mut evicted = crate::host::RecycledBindBuffers::default();
     recycle_into(lists, ran, &mut evicted);
@@ -1269,6 +1254,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
     let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
+    // Their replacements, taken from the spare pools at once ([`detach`]).
+    let mut spares = Spares::take(lists.len());
     for &this in lists {
         if this.is_null() {
             continue;
@@ -1288,7 +1275,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spares.list() else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -1301,31 +1288,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         list.cut_units = 0;
-        let (uploads, state) = list.take_recording(&host);
+        let (uploads, state) = list.take_recording_for(&host, spares.state());
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
-            .into_iter()
-            .map(|part| {
-                (
-                    part.waits,
-                    Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: None,
-                    },
-                )
-            })
-            .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: Some(state),
-            },
-        ));
-        let mut places = Vec::new();
-        for (waits, detached) in pieces {
+        // Its parts in the order they run: the earlier ones, then the last,
+        // which takes the list's upload memory and draw state.
+        let mut places = Vec::with_capacity(earlier.len() + 1);
+        let mut put = |waits: Vec<ValueWait>, detached: Detached| {
             if !waits.is_empty() {
                 parts.push((waits, Vec::new(), Vec::new()));
             }
@@ -1335,7 +1303,25 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             order.push(place);
             taken.push(detached);
             places.push(place);
+        };
+        for part in earlier {
+            put(
+                part.waits,
+                Detached {
+                    host: part.host,
+                    _uploads: Vec::new(),
+                    _state: None,
+                },
+            );
         }
+        put(
+            gate,
+            Detached {
+                host,
+                _uploads: uploads,
+                _state: Some(state),
+            },
+        );
         seen.push((this, single.then(|| (parts.len() - 1, places))));
     }
     // (The first entry is empty if the first list begins with a wait.)
@@ -1365,7 +1351,7 @@ fn taking(list: &List, host: &crate::host::HostList) {
 
 /// Takes the host sides of submitted lists without waits for memory values
 /// (each once, however often the submission names it) and leaves each list
-/// a closed host list for its next reset ([`spare_list`]): what was taken,
+/// a closed host list for its next reset ([`Spares::list`]): what was taken,
 /// and which of them run in what order. A list cut at its bottom-of-pipe
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
@@ -4898,7 +4884,7 @@ mod pix_table_tests {
         assert!(*list.has_uploads.get_mut());
         assert_eq!(close(this), S_OK);
         let host = list.host.take().unwrap();
-        let (uploads, _state) = list.take_recording(&host);
+        let (uploads, _state) = list.take_recording_for(&host, Box::default());
         assert_eq!(uploads.len(), 1);
         assert!(uploads[0].as_ptr_range().contains(&address.cast_const()));
         assert!(!*list.has_uploads.get_mut());
