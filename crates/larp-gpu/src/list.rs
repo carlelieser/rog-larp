@@ -1974,7 +1974,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            unsafe { list.list().ResourceBarrier(host) };
         }
         // (A call of many barriers keeps no more room than this.)
         if host.capacity() <= 256 {
@@ -2087,17 +2087,17 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };
-            list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
-            list.list.ResourceBarrier(&[crate::host::transition(
+            list.list().CopyBufferRegion(&through, 0, &from.buffer, at, len);
+            list.list().ResourceBarrier(&[crate::host::transition(
                 &through,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
-            list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
+            list.list().CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
-            list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+            list.list().CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
     crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
@@ -2172,7 +2172,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         // SAFETY: an open list and live textures.
-        unsafe { list.list.CopyResource(to, from) };
+        unsafe { list.list().CopyResource(to, from) };
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -2780,19 +2780,19 @@ fn stage_cross_format_texture_copy(
                     },
                 };
                 let src_box_ptr = plan.src_box.as_ref().map(|b| b as *const D3D12_BOX);
-                list.list.ResourceBarrier(&[crate::host::transition(
+                list.list().ResourceBarrier(&[crate::host::transition(
                     &through,
                     D3D12_RESOURCE_STATE_COMMON,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 )]);
-                list.list
+                list.list()
                     .CopyTextureRegion(&stage_dst, 0, 0, 0, &src_loc, src_box_ptr);
-                list.list.ResourceBarrier(&[crate::host::transition(
+                list.list().ResourceBarrier(&[crate::host::transition(
                     &through,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                list.list.CopyTextureRegion(
+                list.list().CopyTextureRegion(
                     &dst_loc,
                     dst_origin[0],
                     dst_origin[1],
@@ -3001,7 +3001,7 @@ extern "system" fn copy_texture_region(
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
-        list.list.CopyTextureRegion(
+        list.list().CopyTextureRegion(
             (&raw const to_location).cast(),
             x,
             y,
@@ -3045,8 +3045,8 @@ fn owned_footprint_source(
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
     unsafe {
-        list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
-        list.list.ResourceBarrier(&[crate::host::transition(
+        list.list().CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
+        list.list().ResourceBarrier(&[crate::host::transition(
             &through,
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -3127,7 +3127,7 @@ fn read_back(
         // footprint lies in the copy (checked above); the box is the
         // title's.
         unsafe {
-            list.list
+            list.list()
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
@@ -3156,7 +3156,7 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     unsafe {
-        list.list
+        list.list()
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
@@ -3234,7 +3234,7 @@ pub(crate) fn copy_into_block(
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     if let Some([to_barrier, _]) = bracket {
-        crate::barriers::record_textures(&list.list, &[to_barrier]);
+        crate::barriers::record_textures(&list.list(), &[to_barrier]);
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     }
@@ -3251,10 +3251,10 @@ pub(crate) fn copy_into_block(
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
-        list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        list.list().CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
     if let Some([_, from_barrier]) = bracket {
-        crate::barriers::record_textures(&list.list, &[from_barrier]);
+        crate::barriers::record_textures(&list.list(), &[from_barrier]);
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }
@@ -3396,9 +3396,9 @@ extern "system" fn resolve(
         unsafe {
             match dispatch {
                 ResolveDispatch::Full => list
-                    .list
+                    .list()
                     .ResolveSubresource(to, dst_sub, from, src_sub, format),
-                ResolveDispatch::Region(rect) => list.list7.ResolveSubresourceRegion(
+                ResolveDispatch::Region(rect) => list.list7().ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
@@ -3467,7 +3467,7 @@ extern "system" fn clear_rtv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
-        list.list.ClearRenderTargetView(rtv, color, rects);
+        list.list().ClearRenderTargetView(rtv, color, rects);
     }
 }
 
@@ -3532,7 +3532,7 @@ extern "system" fn clear_dsv(
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
-        list.list
+        list.list()
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
     };
 }
@@ -6543,7 +6543,7 @@ mod spec_guard_tests {
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
                 };
                 hlist
-                    .list
+                    .list()
                     .CopyTextureRegion(&upload_dst, 0, 0, 0, &upload_src, None);
             }
         }
@@ -6743,7 +6743,7 @@ mod spec_guard_tests {
                     COPY_SOURCE,
                 );
                 let (readback, placed, rb_row_bytes, rb_rows) =
-                    read_back_subresource(&host.device, &hlist.list, &dst.1.texture, 0);
+                    read_back_subresource(&host.device, &hlist.list(), &dst.1.texture, 0);
                 assert_eq!(placed.Footprint.Width, width);
                 assert_eq!(placed.Footprint.Height, height);
                 assert_eq!((rb_row_bytes, rb_rows), (row_bytes, rows));
@@ -6856,7 +6856,7 @@ mod spec_guard_tests {
                     COPY_SOURCE,
                 );
                 let (readback, placed, rb_row_bytes, rb_rows) =
-                    read_back_subresource(&host.device, &hlist.list, &dst.1.texture, 1);
+                    read_back_subresource(&host.device, &hlist.list(), &dst.1.texture, 1);
                 assert_eq!(placed.Footprint.Width, 12);
                 assert_eq!(placed.Footprint.Height, 12);
                 assert_eq!((rb_row_bytes, rb_rows), (row_bytes, rows));
@@ -6965,7 +6965,7 @@ mod spec_guard_tests {
                     COPY_SOURCE,
                 );
                 let (readback, placed, rb_row_bytes, rb_rows) =
-                    read_back_subresource(&host.device, &hlist.list, &dst.1.texture, 0);
+                    read_back_subresource(&host.device, &hlist.list(), &dst.1.texture, 0);
                 assert_eq!(placed.Footprint.Width, width);
                 assert_eq!(placed.Footprint.Height, height);
                 assert_eq!((rb_row_bytes, rb_rows), (row_bytes, rows));
@@ -7074,8 +7074,7 @@ mod spec_guard_tests {
                 assert_eq!(unsafe { copy_cmd.GetType() }, D3D12_COMMAND_LIST_TYPE_COPY);
 
                 let mut host_copy_list = host.new_closed_list().expect("host copy list container");
-                host_copy_list.list = copy_cmd.clone();
-                host_copy_list.list7 = copy_cmd7;
+                host_copy_list.replace_lists_for_test(copy_cmd.clone(), copy_cmd7);
 
                 let copy_kind = D3D12_COMMAND_LIST_TYPE_COPY.0 as u32;
                 let (_copy_alloc_guest, _copy_alloc_raw, _copy_guest_list, copy_list_raw) =
@@ -7083,7 +7082,7 @@ mod spec_guard_tests {
                 // SAFETY: `copy_list_raw` was just created by `new_guest_list` and has no concurrent user.
                 if let Some(old) = unsafe { (*copy_list_raw.cast_mut().cast::<super::List>()).host.replace(host_copy_list) } {
                     // SAFETY: `old.list` was opened on `create_list` with nothing recorded; close before drop.
-                    let _ = unsafe { old.list.Close() };
+                    let _ = unsafe { old.list().Close() };
                 }
 
                 let dst_loc = subresource_loc(&dst, 0);
@@ -7105,7 +7104,7 @@ mod spec_guard_tests {
                 unsafe {
                     host_list(copy_list_raw)
                         .expect("host copy list")
-                        .list
+                        .list()
                         .Close()
                         .expect("close copy command list");
                     let cmd: ID3D12CommandList = copy_cmd.cast().expect("cast to ID3D12CommandList");
@@ -7142,7 +7141,7 @@ mod spec_guard_tests {
                     COPY_SOURCE,
                 );
                 let (readback, placed, rb_row_bytes, rb_rows) =
-                    read_back_subresource(&host.device, &hlist.list, &dst.1.texture, 0);
+                    read_back_subresource(&host.device, &hlist.list(), &dst.1.texture, 0);
                 assert_eq!(placed.Footprint.Width, width);
                 assert_eq!(placed.Footprint.Height, height);
                 assert_eq!((rb_row_bytes, rb_rows), (row_bytes, rows));

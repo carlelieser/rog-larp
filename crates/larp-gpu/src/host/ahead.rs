@@ -188,7 +188,7 @@ mod tests {
                 let copy = |to: &ID3D12Resource, from: &ID3D12Resource| {
                     let list = host.new_list().expect("a list");
                     // SAFETY: an open list; live buffers.
-                    unsafe { list.list.CopyBufferRegion(to, 0, from, 0, 1 << 20) };
+                    unsafe { list.list().CopyBufferRegion(to, 0, from, 0, 1 << 20) };
                     list.close();
                     list
                 };

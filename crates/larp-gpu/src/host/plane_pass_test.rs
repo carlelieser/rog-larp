@@ -93,9 +93,9 @@ fn fill(host: &Host, texture: &ID3D12Resource, bytes: usize, of: impl Fn(usize) 
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
-            list.list.ResourceBarrier(&[transition(texture, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-            list.list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
+            list.list().ResourceBarrier(&[transition(texture, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.list().CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            list.list().ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
         });
     }
 }
@@ -107,10 +107,10 @@ fn planes(host: &Host, depth: &ID3D12Resource) -> [Vec<u8>; 2] {
         run(host, |list| {
             let (common, source) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
             // SAFETY: an open list and a live texture.
-            unsafe { list.list.ResourceBarrier(&[transition(depth, common, source)]) };
-            back = crate::capture::read_back_of(&host.device, &list.list, depth, plane);
+            unsafe { list.list().ResourceBarrier(&[transition(depth, common, source)]) };
+            back = crate::capture::read_back_of(&host.device, &list.list(), depth, plane);
             // SAFETY: as above.
-            unsafe { list.list.ResourceBarrier(&[transition(depth, source, common)]) };
+            unsafe { list.list().ResourceBarrier(&[transition(depth, source, common)]) };
         });
         let (buffer, place) = back.expect("a copy back");
         let row = SIZE[0] as usize * if plane == 0 { 4 } else { 1 };
@@ -152,20 +152,20 @@ fn one_pass_writes_both_planes_as_the_copy_and_the_pass_do_on_hardware() {
             };
             // SAFETY: an open list and a live texture.
             unsafe {
-                list.list.ResourceBarrier(&[transition(&depth.texture, common, write)]);
+                list.list().ResourceBarrier(&[transition(&depth.texture, common, write)]);
                 let target = host.dsv(&depth.texture, Some(&view));
-                list.list.ClearDepthStencilView(target, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.3, 77, None);
-                list.list.ResourceBarrier(&[transition(&depth.texture, write, common)]);
+                list.list().ClearDepthStencilView(target, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.3, 77, None);
+                list.list().ResourceBarrier(&[transition(&depth.texture, write, common)]);
             }
         };
         let apart = |list: &HostList| {
             assert!(list.twin_copy(&depth, &twin, crate::barriers::WHOLE, false));
             let [write, back] = crate::barriers::depth_written(&depth);
-            crate::barriers::record_textures(&list.list, &[write]);
+            crate::barriers::record_textures(&list.list(), &[write]);
             list.own_use(plane, 0x80);
             record_plane_pass(list, &depth.texture, &plane.texture, None);
             list.own_use(plane, 0x8);
-            crate::barriers::record_textures(&list.list, &[back]);
+            crate::barriers::record_textures(&list.list(), &[back]);
         };
         let together = |list: &HostList| list.twin_out(&depth, &twin, crate::barriers::WHOLE);
         run(host, clear);
@@ -219,12 +219,12 @@ fn timed(host: &Host, record: &dyn Fn(&HostList)) -> f64 {
     run(host, |list| {
         (0..TIMES).for_each(|_| record(list));
         // SAFETY: an open list and objects of ours.
-        unsafe { list.list.EndQuery(&stamps, STAMP, 0) };
+        unsafe { list.list().EndQuery(&stamps, STAMP, 0) };
         (0..TIMES).for_each(|_| record(list));
         // SAFETY: as above.
         unsafe {
-            list.list.EndQuery(&stamps, STAMP, 1);
-            list.list.ResolveQueryData(&stamps, STAMP, 0, 2, &out, 0);
+            list.list().EndQuery(&stamps, STAMP, 1);
+            list.list().ResolveQueryData(&stamps, STAMP, 0, 2, &out, 0);
         }
     });
     let mut at = std::ptr::null_mut();

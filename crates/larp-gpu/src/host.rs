@@ -6683,13 +6683,27 @@ impl Recording {
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
-    pub(crate) list: ID3D12GraphicsCommandList,
+    /// The host list. Reached only through [`HostList::list`] and
+    /// [`HostList::list7`], which open it at its first use since a reset
+    /// ([`HostList::reset`] leaves it unopened): a list the title resets and
+    /// closes with nothing recorded in between costs no host reset and no
+    /// host close, and is not run. No code can record into an unopened list.
+    raw: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7` (which inherits
     /// `CommandList1` through `CommandList6`), cast once when the list is
     /// made: used for enhanced `Barrier` (`crate::barriers`), `DispatchMesh`,
     /// `OMSetDepthBounds`, `WriteBufferImmediate`, and
     /// `ResolveSubresourceRegion` without per-call `QueryInterface` casts.
-    pub(crate) list7: ID3D12GraphicsCommandList7,
+    raw7: ID3D12GraphicsCommandList7,
+    /// Whether the list was reset or opened ([`HostList::open`]) and is to be
+    /// opened on its first use ([`HostList::list`]); false once it is open,
+    /// or closed again without a use.
+    open_pending: std::sync::atomic::AtomicBool,
+    /// Taken by the opening at a first use, so two threads that use the
+    /// list at once open it once.
+    open_gate: Mutex<()>,
+    /// Closed with nothing that opened it ([`HostList::closed_unopened`]).
+    closed_unopened: std::sync::atomic::AtomicBool,
     /// Ordering still owed by this recording, drained before Close.
     pub(crate) pending_barriers: crate::barriers::Pending,
     /// Host queue type, independent of the title's emulated list type.
@@ -7650,7 +7664,7 @@ fn record_plane_pass(
             );
         });
     }
-    let list = &host_list.list;
+    let list = &host_list.list();
     plan_plane_pass_draws(
         slices,
         mips,
@@ -15195,8 +15209,11 @@ impl Host {
                 #[cfg(debug_assertions)]
                 closed: (!open).into(),
                 recording: Mutex::default(),
-                list,
-                list7,
+                raw: list,
+                raw7: list7,
+                open_pending: std::sync::atomic::AtomicBool::new(false),
+                open_gate: Mutex::new(()),
+                closed_unopened: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: crate::barriers::Pending::from_switch(),
                 compute_list,
                 deferred: Mutex::default(),
@@ -18883,7 +18900,7 @@ impl Host {
             self.send_lists_before(
                 &mut submitted,
                 crate::queues::GRAPHICS,
-                &[Some(ID3D12CommandList::clone(&list.list))],
+                &[Some(ID3D12CommandList::clone(&list.list()))],
                 &scopes::Scopes::default(),
                 0,
                 || reflex.start(),
@@ -19399,6 +19416,12 @@ impl Host {
             // title list submitted again with no reset) is not run: its
             // allocator may have been reset since.
             if released {
+                // A title list closed with nothing that opened it: left out
+                // as an untouched one is below.
+                if list.closed_unopened() {
+                    crate::cardzones::discard(list);
+                    crate::hudless::submitted(list.take_hudless());
+                }
                 crate::allocators::skipped();
             } else if crate::perf_flags::opt_skip_untouched_lists()
                 && !crate::pix::capturing()
@@ -19432,7 +19455,7 @@ impl Host {
                     let _place = crate::submitzones::enter(crate::submitzones::Place::Layouts);
                     list.layouts_submitted();
                 }
-                lists.push(Some(ID3D12CommandList::clone(&list.list)));
+                lists.push(Some(ID3D12CommandList::clone(&list.list())));
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -19992,7 +20015,7 @@ impl Host {
             while let Some(p) = node.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
-                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
+                let index = runs.iter().position(|r| Some(r.list().as_raw()) == ours);
                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
                 node = p.pNext;
             }
@@ -20008,7 +20031,7 @@ impl Host {
                         p.BreadcrumbCount, history[done as usize].0
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+                    let run = runs.iter().find(|r| Some(r.list().as_raw()) == list);
                     // The k-th marker command is the k-th note.
                     let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
                         let notes = &r.recording().notes;
@@ -20286,7 +20309,7 @@ impl HostList {
         let open = self.pix_depth.swap(0, Ordering::Relaxed);
         for _ in 0..open {
             // SAFETY: an open host list; balances open BeginEvent calls before Close.
-            unsafe { self.list.EndEvent() };
+            unsafe { self.list().EndEvent() };
         }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
@@ -20297,10 +20320,20 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        // Nothing used the list since its reset: it was never opened, and
+        // there is nothing to close. It stays on no allocator, released, and
+        // is not run; a use from here on does not open it (only a reset or
+        // an opening does).
+        if !self.close_unopened() {
+            self.draw_counts.flush();
+            #[cfg(debug_assertions)]
+            self.closed.store(true, Ordering::Relaxed);
+            return;
+        }
         // SAFETY: our list.
         let closed = {
             let _place = crate::submitzones::enter(crate::submitzones::Place::CloseHost);
-            unsafe { self.list.Close() }
+            unsafe { self.raw.Close() }
         };
         if let Err(e) = closed {
             fail(format_args!(
@@ -20341,10 +20374,118 @@ impl HostList {
     /// [`HostList::reset`] for a list given back ([`HostList::release_collecting`]) or
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
+    ///
+    /// The host list itself is opened at its first use ([`HostList::list`]):
+    /// until then it is on no allocator, [`HostList::released`], and a
+    /// submission does not run it. The last recording's allocator is given
+    /// back here, as an opening gives it back first.
     pub(crate) fn open(&self) {
-        if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
+        let lease = self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].take();
+        drop(lease);
+        #[cfg(debug_assertions)]
+        self.closed.store(false, Ordering::Relaxed);
+        // What a reset clears next time: whatever is noted from here on,
+        // whether or not the list is ever opened.
+        self.dirty.store(true, Ordering::Relaxed);
+        self.closed_unopened.store(false, Ordering::Relaxed);
+        self.open_pending.store(true, Ordering::Release);
+    }
+
+    /// Puts another host list (and its `ID3D12GraphicsCommandList7`) in
+    /// this one's place: tests that record into a list of another type.
+    #[cfg(test)]
+    pub(crate) fn replace_lists_for_test(&mut self, list: ID3D12GraphicsCommandList, list7: ID3D12GraphicsCommandList7) {
+        self.raw = list;
+        self.raw7 = list7;
+        *self.open_pending.get_mut() = false;
+    }
+
+    /// The host list, opened first if this is its first use since
+    /// [`HostList::open`]. Every command recorded into the list goes through
+    /// here (or [`HostList::list7`]).
+    #[inline]
+    pub(crate) fn list(&self) -> &ID3D12GraphicsCommandList {
+        self.open_now();
+        &self.raw
+    }
+
+    /// The list as `ID3D12GraphicsCommandList7`, opened as [`HostList::list`].
+    #[inline]
+    pub(crate) fn list7(&self) -> &ID3D12GraphicsCommandList7 {
+        self.open_now();
+        &self.raw7
+    }
+
+    /// The host list without opening it, for what records nothing: its
+    /// identity (a key, a name in a report). Not a way to record a command.
+    pub(crate) fn list_id(&self) -> usize {
+        self.raw.as_raw() as usize
+    }
+
+    /// Whether the host list is open now or was opened since its last
+    /// [`HostList::open`] (it has something recorded, or is to).
+    pub(crate) fn opened(&self) -> bool {
+        !self.open_pending.load(Ordering::Acquire)
+    }
+
+    /// Opens the host list on this thread's allocators if it is to be opened
+    /// ([`HostList::open`]).
+    #[inline]
+    fn open_now(&self) {
+        if self.open_pending.load(Ordering::Acquire) {
+            self.open_slow();
+        }
+    }
+
+    #[cold]
+    fn open_slow(&self) {
+        let _gate = self.open_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.open_pending.load(Ordering::Acquire) {
+            return;
+        }
+        // Tests of lists with no allocator behind them: the opening is
+        // counted instead of made.
+        #[cfg(test)]
+        if lazy_open_tests::opened(self) {
+            self.open_pending.store(false, Ordering::Release);
+            return;
+        }
+        if let Err(e) = self.open_side(LEASE_LIST, &self.raw) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        self.open_pending.store(false, Ordering::Release);
+    }
+
+    /// At the close, after everything the close records: whether the host
+    /// list was opened (and is to be closed). One never opened is left
+    /// unopened for good, so nothing opens it after the close.
+    ///
+    /// A list is left unopened only where its submission would leave it out
+    /// anyway (the skip of `Host::submit` for an untouched title list, under
+    /// the same switch): a title list with nothing that does work, no
+    /// barrier, query or ray-reconstruction work, and no texture named.
+    /// Any other list is opened here and closed empty, as before.
+    fn close_unopened(&self) -> bool {
+        if self.open_pending.load(Ordering::Acquire) {
+            let skippable = crate::perf_flags::opt_skip_untouched_lists()
+                && !crate::pix::capturing()
+                && self.is_title()
+                && self.untouched()
+                && self.skippable_after_steps();
+            if !skippable {
+                self.open_now();
+            }
+        }
+        let _gate = self.open_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let unopened = self.open_pending.swap(false, Ordering::AcqRel);
+        self.closed_unopened.store(unopened, Ordering::Relaxed);
+        !unopened
+    }
+
+    /// Whether the list was closed without being opened since its last
+    /// [`HostList::open`] ([`HostList::close`]): left out of its submission.
+    pub(crate) fn closed_unopened(&self) -> bool {
+        self.closed_unopened.load(Ordering::Relaxed)
     }
 
     /// Once the list's last submission finished, with the list closed: what
@@ -20355,6 +20496,7 @@ impl HostList {
     pub(crate) fn release_collecting(&self, evicted: &mut RecycledBindBuffers) {
         self.clear(evicted);
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None, None];
+        self.closed_unopened.store(false, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -20866,7 +21008,7 @@ impl HostList {
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        unsafe { self.list().ResourceBarrier(&[barrier]) };
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -20885,7 +21027,7 @@ impl HostList {
             .collect();
         if !barriers.is_empty() {
             // SAFETY: an open list and live textures (`away`).
-            unsafe { self.list.ResourceBarrier(&barriers) };
+            unsafe { self.list().ResourceBarrier(&barriers) };
         }
     }
 
@@ -20942,7 +21084,7 @@ impl HostList {
         }
         self.twin_used(depth, twin, colour);
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
-        record_twin_copy(&self.list, depth, twin, sub, colour);
+        record_twin_copy(&self.list(), depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
         true
     }
@@ -20994,7 +21136,7 @@ impl HostList {
         self.leave_mesh();
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
-            crate::barriers::record_textures(&self.list, &[write]);
+            crate::barriers::record_textures(&self.list(), &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
             if with_stencil {
                 self.own_use(&twin.colour, PIXEL_SHADER_RESOURCE);
@@ -21004,7 +21146,7 @@ impl HostList {
             if with_stencil {
                 self.own_use(&twin.colour, UNORDERED_ACCESS);
             }
-            crate::barriers::record_textures(&self.list, &[back]);
+            crate::barriers::record_textures(&self.list(), &[back]);
         });
         self.pass_state.store(true, Ordering::Relaxed);
     }
@@ -21031,10 +21173,10 @@ impl HostList {
         if !self.mesh_bound.load(Ordering::Relaxed) || !self.mesh_bound.swap(false, Ordering::Relaxed) {
             return;
         }
-        if crate::mesh_rest::record(&self.list) {
+        if crate::mesh_rest::record(&self.list()) {
             self.mesh_rests.fetch_add(1, Ordering::Relaxed);
         }
-        crate::mesh_rest::fence(&self.list);
+        crate::mesh_rest::fence(&self.list());
     }
 
     /// How many times `crate::mesh_rest` replaced a mesh pipeline on this list.
@@ -21272,7 +21414,7 @@ impl HostList {
         const UNICODE: u32 = 0;
         // SAFETY: an open list; the marker is copied when recorded.
         unsafe {
-            self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+            self.list().SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
         };
         self.recording().notes.push((what, range));
     }
@@ -21298,7 +21440,7 @@ impl HostList {
         crate::pix::with_utf16_nul(&text, |wide| {
             // SAFETY: an open host list; the runtime copies the UTF-16LE buffer on record.
             unsafe {
-                self.list.SetMarker(
+                self.list().SetMarker(
                     crate::pix::METADATA_UNICODE,
                     Some(wide.as_ptr().cast()),
                     (wide.len() * 2) as u32,
@@ -21315,7 +21457,7 @@ impl HostList {
         crate::pix::with_utf16_nul(name, |wide| {
             // SAFETY: an open host list; the runtime copies the UTF-16LE buffer on record.
             unsafe {
-                self.list.BeginEvent(
+                self.list().BeginEvent(
                     crate::pix::METADATA_UNICODE,
                     Some(wide.as_ptr().cast()),
                     (wide.len() * 2) as u32,
@@ -21333,7 +21475,7 @@ impl HostList {
             .is_ok()
         {
             // SAFETY: an open host list with a matching open BeginEvent on this list.
-            unsafe { self.list.EndEvent() };
+            unsafe { self.list().EndEvent() };
         }
     }
 
@@ -21521,15 +21663,15 @@ impl HostList {
         // them (checked above).
         unsafe {
             if readable {
-                self.list.ResourceBarrier(&[transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                self.list().ResourceBarrier(&[transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
             // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            self.list().ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 ..Default::default()
             }]);
-            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            self.list().CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+            self.list().ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
         }
         self.recording()
             .card_reads
@@ -21997,13 +22139,13 @@ impl HostList {
         // buffer is the list's own and in the common state at the start of
         // every recording.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            self.list().ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-            self.list.ResourceBarrier(&[transition(
+            self.list7().WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list().ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -22028,14 +22170,14 @@ impl HostList {
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            self.list().ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
-            self.list.ResourceBarrier(&[transition(
+            self.list().CopyBufferRegion(mapped, 0, card, 0, 40);
+            self.list().ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
@@ -28831,7 +28973,7 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset(&mut evicted_bind_buffers);
-            let list = &copy.list;
+            let list = &copy.list();
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
@@ -34048,8 +34190,11 @@ pub(crate) mod pix_test_support {
             #[cfg(debug_assertions)]
             closed: false.into(),
             recording: Mutex::default(),
-            list,
-            list7,
+            raw: list,
+            raw7: list7,
+            open_pending: std::sync::atomic::AtomicBool::new(false),
+            open_gate: Mutex::new(()),
+            closed_unopened: std::sync::atomic::AtomicBool::new(false),
             pending_barriers: Default::default(),
             compute_list: false,
             deferred: Mutex::default(),
@@ -35810,5 +35955,146 @@ fn wave_override(
             }
             max
         }
+    }
+}
+
+/// The host list opened at its first use ([`HostList::list`]): what opens
+/// it, and that an empty list is never opened, closed or run.
+#[cfg(test)]
+pub(crate) mod lazy_open_tests {
+    use super::{HostList, pix_test_support::{MockListPixOp, mock_host_list}};
+    use std::sync::Mutex;
+
+    /// Lists under test, by address, and how often each was opened.
+    static OPENS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+
+    /// Counts an opening of `list` if it is under test.
+    pub(super) fn opened(list: &HostList) -> bool {
+        let key = std::ptr::from_ref(list) as usize;
+        let mut opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
+        opens.iter_mut().find(|(k, _)| *k == key).map(|(_, n)| *n += 1).is_some()
+    }
+
+    fn watch(list: &HostList) {
+        OPENS.lock().unwrap().push((std::ptr::from_ref(list) as usize, 0));
+    }
+
+    fn opens(list: &HostList) -> u32 {
+        let key = std::ptr::from_ref(list) as usize;
+        OPENS.lock().unwrap().iter().find(|(k, _)| *k == key).map_or(0, |(_, n)| *n)
+    }
+
+    fn unwatch(list: &HostList) {
+        let key = std::ptr::from_ref(list) as usize;
+        OPENS.lock().unwrap().retain(|(k, _)| *k != key);
+    }
+
+    /// A title list reset as the title resets it, under test.
+    fn title_list() -> (Box<HostList>, super::pix_test_support::MockListLog) {
+        let (mut list, log) = mock_host_list();
+        list.mark_title();
+        let list = Box::new(list);
+        watch(&list);
+        list.open();
+        (list, log)
+    }
+
+    #[test]
+    fn an_empty_title_list_is_neither_opened_nor_closed_nor_run() {
+        let (list, log) = title_list();
+        assert!(!list.opened() && list.released(), "reset: to be opened, on no allocator");
+        list.close();
+        assert_eq!(opens(&list), 0);
+        assert!(log.ops.lock().unwrap().is_empty(), "no host close: {:?}", log.ops.lock().unwrap());
+        assert!(list.closed_unopened() && list.released(), "left out of its submission");
+        // Asked for after the close (a report, the submission's checks): not opened.
+        let _ = list.list();
+        let _ = list.list7();
+        assert_eq!(opens(&list), 0);
+        // Reset again: to be opened again, and no longer closed unopened.
+        list.open();
+        assert!(!list.opened() && !list.closed_unopened());
+        list.close();
+        assert_eq!(opens(&list), 0);
+        unwatch(&list);
+    }
+
+    #[test]
+    fn a_command_recorded_first_opens_the_list_once() {
+        let (list, log) = title_list();
+        list.pix_begin_event("first");
+        assert_eq!(opens(&list), 1);
+        assert!(list.opened());
+        list.pix_set_marker("second");
+        let _ = list.list7();
+        assert_eq!(opens(&list), 1, "opened once");
+        list.close();
+        assert!(!list.closed_unopened());
+        assert_eq!(
+            *log.ops.lock().unwrap(),
+            vec![
+                MockListPixOp::BeginEvent("first".to_owned()),
+                MockListPixOp::SetMarker("second".to_owned()),
+                MockListPixOp::EndEvent,
+                MockListPixOp::Close,
+            ]
+        );
+        unwatch(&list);
+    }
+
+    #[test]
+    fn the_enhanced_list_opens_it_as_well() {
+        let (list, log) = title_list();
+        let _ = list.list7();
+        assert_eq!(opens(&list), 1);
+        list.close();
+        assert_eq!(*log.ops.lock().unwrap(), vec![MockListPixOp::Close]);
+        unwatch(&list);
+    }
+
+    /// What a submission would not leave out (a barrier noted, which the
+    /// submission takes with it; a list of the layer's own) has its list
+    /// opened at the close and closed empty, as before.
+    #[test]
+    fn a_list_with_work_noted_but_nothing_recorded_is_opened_at_the_close() {
+        let (list, log) = title_list();
+        list.noted_barrier();
+        list.close();
+        assert_eq!(opens(&list), 1);
+        assert!(!list.closed_unopened());
+        assert_eq!(*log.ops.lock().unwrap(), vec![MockListPixOp::Close]);
+        unwatch(&list);
+
+        let (own, log) = mock_host_list();
+        let own = Box::new(own);
+        watch(&own);
+        own.open();
+        own.close();
+        assert_eq!(opens(&own), 1, "not a title list: never left out");
+        assert_eq!(*log.ops.lock().unwrap(), vec![MockListPixOp::Close]);
+        unwatch(&own);
+    }
+
+    #[test]
+    fn threads_using_a_list_at_once_open_it_once() {
+        let (list, _log) = title_list();
+        // The layer reaches a title's list from the threads the title records
+        // on through its pointer, as here.
+        #[derive(Clone, Copy)]
+        struct Shared(*const HostList);
+        // SAFETY: the list outlives the scope; only `list()` is called.
+        unsafe impl Send for Shared {}
+        let shared = Shared(&*list);
+        std::thread::scope(|t| {
+            for _ in 0..8 {
+                t.spawn(move || {
+                    let shared = shared;
+                    // SAFETY: see `Shared`.
+                    let _ = unsafe { &*shared.0 }.list();
+                });
+            }
+        });
+        assert_eq!(opens(&list), 1);
+        unwatch(&list);
     }
 }

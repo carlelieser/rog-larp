@@ -1686,7 +1686,7 @@ fn let_go_copies(copies: Arc<InputCopies>, release: u64) {
 /// then its copies are not recorded.
 fn wait_before(key: usize, list: &HostList, value: u64) -> bool {
     let mut waits = held(&COPY_WAITS);
-    if waits.register(list.list.as_raw() as usize, key, value) {
+    if waits.register(list.list().as_raw() as usize, key, value) {
         COPY_WAITS_ANY.store(true, Relaxed);
         return true;
     }
@@ -1711,7 +1711,7 @@ pub(crate) fn copy_waits(runs: &[&HostList]) -> u64 {
         return 0;
     }
     let mut waits = held(&COPY_WAITS);
-    let value = waits.take_max(|host| runs.iter().any(|run| run.list.as_raw() as usize == host));
+    let value = waits.take_max(|host| runs.iter().any(|run| run.list().as_raw() as usize == host));
     COPY_WAITS_ANY.store(!waits.0.is_empty(), Relaxed);
     value
 }
@@ -1776,13 +1776,13 @@ fn copy_inputs(list: &HostList, key: usize, d: &Dispatched) -> Option<Inputs> {
     // may (`crate::barriers`); our two, which every list leaves in their
     // state of rest.
     unsafe {
-        list.list.ResourceBarrier(&[
+        list.list().ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
         ]);
-        list.list.CopyResource(&copies.depth, depth);
-        list.list.CopyResource(&copies.vectors, vectors);
-        list.list.ResourceBarrier(&[
+        list.list().CopyResource(&copies.depth, depth);
+        list.list().CopyResource(&copies.vectors, vectors);
+        list.list().ResourceBarrier(&[
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);

@@ -2182,7 +2182,7 @@ fn ensure_feature(
 ) -> (Option<Arc<Feature>>, bool) {
     let (feature, made_here) = find_or_make(slot, &LOCK, asked, |shape| {
         crate::cardzones::own(list, CARD_UPSCALING);
-        make_feature(ngx, ctx, list.list.as_raw(), shape)
+        make_feature(ngx, ctx, list.list().as_raw(), shape)
     });
     if let Some(feature) = &feature {
         list.hold(Box::new(feature.clone()));
@@ -2404,7 +2404,7 @@ fn evaluate_guided(
     let matrices = view.map(|v| (v.world_to_view, v.view_to_clip));
     crate::cardzones::own(list, CARD_UPSCALING);
     let reset = guided_reset(&feature.rr_history, title_reset);
-    let (result, reset) = evaluate(ngx, feature, list.list.as_raw(), dispatch, reset, inputs, |map| {
+    let (result, reset) = evaluate(ngx, feature, list.list().as_raw(), dispatch, reset, inputs, |map| {
         let guide = |r: &ID3D12Resource| r.as_raw();
         rr_parameters(
             map,
@@ -2500,7 +2500,7 @@ fn super_resolve(pass: &Pass, state: &mut crate::draw::State, reactive: &Reactiv
             read_by_shaders(list, reactive, placed);
             mask_given = host_mask.unwrap_or(std::ptr::null_mut());
         }
-        evaluate(ngx, &feature, list.list.as_raw(), dispatch, title_reset, inputs, |map| {
+        evaluate(ngx, &feature, list.list().as_raw(), dispatch, title_reset, inputs, |map| {
             map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask_given);
             map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
             map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);

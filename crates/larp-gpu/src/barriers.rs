@@ -589,7 +589,7 @@ pub(crate) fn record_global(list: &HostList, global: Option<&Global>, textures: 
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     other_barrier(list);
-    record_global_on(&list.list7, global, textures);
+    record_global_on(&list.list7(), global, textures);
 }
 
 /// [`record_global`] into a list of the layer's own, which no title list
@@ -1407,7 +1407,7 @@ pub(crate) fn rt_before(list: &HostList) {
         ],
     };
     list.noted_barrier();
-    record(&list.list7, &[g], &[]);
+    record(&list.list7(), &[g], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_RT_BEFORE);
 }
@@ -1419,7 +1419,7 @@ pub(crate) fn instance_wait(list: &HostList) {
         access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS],
     };
     list.noted_barrier();
-    record(&list.list7, &[g], &[]);
+    record(&list.list7(), &[g], &[]);
 }
 
 /// Drain any pending RT ordering before graphics, compute, copies, another barrier or Close.
@@ -1449,7 +1449,7 @@ fn record_rt_after(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_RT_AFTER);
-    record(&list.list7, &[rt_post_global(list.compute_list)], &[]);
+    record(&list.list7(), &[rt_post_global(list.compute_list)], &[]);
 }
 
 /// A wait of the layer's own: what follows it, and why.
@@ -1582,7 +1582,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    record(&list.list7(), &[wait.global()], &[]);
 }
 
 /// The title's compute program that sums the auto-exposure histograms: 15 groups adding
@@ -1656,7 +1656,7 @@ fn exposure_flush(list: &HostList, hash: &str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     list.note_program(|| "layer: wait before an exposure dispatch (LARP_EXPOSURE_WAIT)".to_owned());
-    record(&list.list7, &[EXPOSURE_FLUSH], &[]);
+    record(&list.list7(), &[EXPOSURE_FLUSH], &[]);
 }
 
 /// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_FLUSH`] where
@@ -1685,7 +1685,7 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
         list.note_op(|| format!("wait (ours, before the exposure histograms' sums): global {}", EXPOSURE_WAIT.text()));
         other_barrier(list);
     }
-    record(&list.list7, &[EXPOSURE_WAIT], &[]);
+    record(&list.list7(), &[EXPOSURE_WAIT], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1798,7 +1798,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if read.zeroed.is_empty() && read.copied.is_empty() {
-                record(&list.list7, &read.kept, &read.textures);
+                record(&list.list7(), &read.kept, &read.textures);
             } else {
                 zero_textures(list, read);
             }
@@ -2222,12 +2222,12 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         // cleared, nothing restored): `read.textures` is recorded as it is,
         // no clone. A planned one records the scratch's rewritten entries.
         let first: &[Texture] = if planned.is_some() { &scratch.first } else { &read.textures };
-        record(&list.list7, &read.kept, first);
+        record(&list.list7(), &read.kept, first);
         for &i in &scratch.cleared {
             let t = &read.textures[i];
             // SAFETY: the texture is borrowed from `read.copies`, live for the call.
             let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
-            clear_range(&list.list7, texture, t.sub);
+            clear_range(&list.list7(), texture, t.sub);
         }
         // (Behind the title's batch and the clears, whose textures are others.)
         if !read.copied.is_empty()
@@ -2235,17 +2235,17 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         {
             let (there, back) = copied_batch(&read.textures, &read.copied);
             if !there.is_empty() {
-                record(&list.list7, &[], &there);
+                record(&list.list7(), &[], &there);
                 for t in &there {
                     // SAFETY: as above.
                     let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
-                    copy_zeros(&list.list7, texture, t.sub, zeros);
+                    copy_zeros(&list.list7(), texture, t.sub, zeros);
                 }
                 scratch.then.extend(back);
             }
         }
         if !scratch.then.is_empty() {
-            record(&list.list7, &[], &scratch.then);
+            record(&list.list7(), &[], &scratch.then);
         }
         // Said once, and only when a clear was really recorded: a plan
         // with nothing picked (every candidate rejected) clears nothing.
@@ -2582,7 +2582,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    record(&list.list7(), &[FULL], &[]);
     list.after_full_barrier.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
@@ -3562,9 +3562,9 @@ mod tests {
         change.access = [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE];
         let discard = tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET, 1);
         // The mock counts groups without dereferencing their resource pointers.
-        record(&list.list7, &[], &[]);
-        record(&list.list7, &[], &[change]);
-        record(&list.list7, &[FULL], &[discard]);
+        record(&list.list7(), &[], &[]);
+        record(&list.list7(), &[], &[change]);
+        record(&list.list7(), &[FULL], &[discard]);
         log.assert_no_failures();
         assert_eq!(*log.ops.lock().unwrap(), [Barrier(1), MockGlobal(FULL), Barrier(1)]);
     }

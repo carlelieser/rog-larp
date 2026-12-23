@@ -632,11 +632,11 @@ pub(crate) unsafe fn execute_split(
     // count, when present, is the first word of the same dispatch record.
     unsafe {
         for part in split_records(at, plan) {
-            list.list.SetComputeRoot32BitConstant(param, part.base, dword);
+            list.list().SetComputeRoot32BitConstant(param, part.base, dword);
             let count = part.count_at.map(|_| buffer);
-            list.list.ExecuteIndirect(signature, 1, buffer, part.at, count, part.count_at.unwrap_or(0));
+            list.list().ExecuteIndirect(signature, 1, buffer, part.at, count, part.count_at.unwrap_or(0));
         }
-        list.list.SetComputeRoot32BitConstant(param, 0, dword);
+        list.list().SetComputeRoot32BitConstant(param, 0, dword);
     }
 }
 
@@ -801,7 +801,7 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
-    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
+    let recorded = record_clamp_at(c, &list.list(), (dst, at), budget, src, count, spec, how);
     if recorded {
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
     }
@@ -1426,10 +1426,10 @@ void main(uint3 group : SV_GroupID) {
         // SAFETY: the counter uses the clamp's root layout (b0 and u0).
         // The list is open and all resources live through synchronous execution.
         unsafe {
-            clamp.list.SetComputeRootSignature(&counter.root);
-            clamp.list.SetPipelineState(&counter.pso);
-            clamp.list.SetComputeRoot32BitConstant(0, plan.mode.capacity(), 1);
-            clamp.list.SetComputeRootUnorderedAccessView(3, counts.GetGPUVirtualAddress());
+            clamp.list().SetComputeRootSignature(&counter.root);
+            clamp.list().SetPipelineState(&counter.pso);
+            clamp.list().SetComputeRoot32BitConstant(0, plan.mode.capacity(), 1);
+            clamp.list().SetComputeRootUnorderedAccessView(3, counts.GetGPUVirtualAddress());
             execute_split(&clamp, &signature, (&dst, at), (0, 0), plan);
         }
         clamp.close();
@@ -1440,8 +1440,8 @@ void main(uint3 group : SV_GroupID) {
         // SAFETY: both sources are back in COMMON after execution. Each
         // live range fits its half of the readback buffer.
         unsafe {
-            copy.list.CopyBufferRegion(&back, 0, &dst, at, bytes);
-            copy.list.CopyBufferRegion(&back, bytes, &counts, 0, bytes);
+            copy.list().CopyBufferRegion(&back, 0, &dst, at, bytes);
+            copy.list().CopyBufferRegion(&back, bytes, &counts, 0, bytes);
         }
         copy.close();
         host.execute(&[&copy]);

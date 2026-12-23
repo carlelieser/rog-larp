@@ -64,11 +64,11 @@ fn disjoint_writes_in_one_piece_land_without_widening() {
     unsafe {
         std::ptr::write_bytes(mapped, 0, SIZE);
         clear
-            .list
+            .list()
             .CopyBufferRegion(&shadow.buffer, 0, &upload, 0, SIZE as u64);
-        clear.list.Close().unwrap();
+        clear.list().Close().unwrap();
     }
-    execute(&clear.list, 1);
+    execute(&clear.list(), 1);
     let declarations = [(
         shadow.clone(),
         vec![(start + 64, start + 65), (start + 4096, start + 4097)],
@@ -83,11 +83,11 @@ fn disjoint_writes_in_one_piece_land_without_widening() {
         mapped.add(2048).write(0xcc);
         mapped.add(4096).write(0xb2);
         writes
-            .list
+            .list()
             .CopyBufferRegion(&shadow.buffer, 0, &upload, 0, 65536);
-        writes.list.Close().unwrap();
+        writes.list().Close().unwrap();
     }
-    execute(&writes.list, 2);
+    execute(&writes.list(), 2);
     execute(&plan.check.as_ref().unwrap().cast().unwrap(), 3);
     host.relay_card_back(&[&plan], &mut None);
     host.card_done(plan);
@@ -112,11 +112,11 @@ fn profile_disjoint_compare_cost() {
     unsafe {
         std::ptr::write_bytes(mapped, 0, SIZE);
         clear
-            .list
+            .list()
             .CopyBufferRegion(&shadow.buffer, 0, &upload, 0, SIZE as u64);
-        clear.list.Close().unwrap();
+        clear.list().Close().unwrap();
     }
-    execute(&clear.list, 1);
+    execute(&clear.list(), 1);
 
     let mut value = 1;
 
