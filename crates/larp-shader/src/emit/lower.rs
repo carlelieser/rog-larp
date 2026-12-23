@@ -15629,12 +15629,12 @@ impl<'a> Lower<'a> {
     /// Each load on its own reads its dwords at `max(a, a + shift)`, `a` its own byte
     /// offset ([`Self::shifted_bounded`]), and a byte offset near 2^32 wraps onto the
     /// view's first bytes there. With `first` the lowest member's offset (`addr` less
-    /// some dwords, modulo 2^32): where `first + shift + 4 * (last dword)` stays below
-    /// 2^32 (the guard: the 32-bit sum's carry, which also fails where `first` wrapped
-    /// below 0), no member's offset or shifted offset wraps, every member reads at
-    /// `first + shift` plus its distance, and loads at `first + shift` give the same
-    /// dwords (the host bounds each dword of a raw load by the view). Elsewhere each
-    /// member is read as before. A guard the offset's known bound settles is left out.
+    /// some dwords): where the offset's known bounds show `first` does not go below 0 and
+    /// `first + shift + 4 * (last dword)` stays below 2^32, no member's offset or shifted
+    /// offset wraps, every member reads at `first + shift` plus its distance, and loads at
+    /// `first + shift` give the same dwords (the host bounds each dword of a raw load by
+    /// the view). Elsewhere (`None`) each load is read on its own: a guard choosing between
+    /// the two at run time keeps both in the code, more than the merge saves.
     /// Loads are read early only past instructions that write no memory, in straight
     /// code of the block (no open span, guarded code, wave section or mesh allocation),
     /// so the values reach the later loads' places.
@@ -15734,13 +15734,39 @@ impl<'a> Lower<'a> {
             merge_note("span");
             return None;
         }
-        merge_note("merged");
         let dwords = (hi - lo) as u32;
         let last_byte = 4 * (dwords - 1);
         let (s, shift_max) = shift;
-        if shift_max > u32::MAX - last_byte {
+        // Only where no member's offset can wrap: the lowest at or above 0, and the highest
+        // shifted byte below 2^32, by the offset's known bounds. (Elsewhere a guard would keep
+        // each load as before on its other way, which costs more code than the merge saves.)
+        // (`addr` is the load's offset, the view's base offset and the register: constant
+        // where the register is a constant, [`Self::scalar_offset`] with no root)
+        let addr_k = self.s.m.int_k(addr).and_then(|(bits, k)| (bits <= 32).then_some(k as u32)).or_else(|| {
+            // (as [`Self::built_offset`], which a heap view's offset takes no root bias in)
+            let base = match src {
+                Source::Built { address, .. } => address.dynamic.is_none().then_some(address.offset),
+                _ => Some(0),
+            };
+            match (so.0, base) {
+                (None, Some(base)) => Some((*first as u32).wrapping_add(base).wrapping_add(so.1)),
+                _ => None,
+            }
+        });
+        let lowest_fits = lo == 0 || addr_k.is_some_and(|k| k >= (-4 * lo) as u32);
+        let reach = u32::MAX.checked_sub(shift_max).and_then(|r| r.checked_sub(last_byte));
+        let top_fits = reach.is_some_and(|r| {
+            let first_max = match addr_k {
+                Some(k) => k.wrapping_add((4 * lo) as u32),
+                None => self.s.m.known_u32_max(addr, 12),
+            };
+            first_max <= r
+        });
+        if !lowest_fits || !top_fits {
+            merge_note("may wrap");
             return None;
         }
+        merge_note("merged");
         let at_of = |d: i32| (d - lo) as u32;
         let mut needed = vec![false; dwords as usize];
         needed[at_of(0) as usize..(at_of(0) + count) as usize].fill(true);
@@ -15748,29 +15774,16 @@ impl<'a> Lower<'a> {
             needed[at_of(d) as usize..(at_of(d) + n) as usize].fill(true);
         }
         let head = self.cur;
-        // the first dword's offset (where `lo < 0`, below `addr`: a sum that may wrap, which the guard then fails)
+        // the first dword's offset (at or above 0 here)
         let first_at = if lo == 0 {
             addr
         } else {
             let k = self.s.m.i32((4 * lo) as u32);
             self.s.m.bin(head, Bin::Add, addr, k)
         };
-        let guarded = lo != 0 || self.s.m.known_u32_max(addr, 12) > u32::MAX - shift_max - last_byte;
         #[cfg(test)]
-        MERGE_GROUPS.with_borrow_mut(|g| g.push((members.iter().map(|m| (m.1, m.2)).collect(), lo, hi, guarded)));
-        let (fast, slow, join) = if guarded {
-            let reach = self.s.m.i32(last_byte);
-            let t = self.s.m.bin(head, Bin::Add, s, reach);
-            let end = self.s.m.bin(head, Bin::Add, first_at, t);
-            // (where `addr + 4 * lo` wrapped below 0, the sum is at least 2^32 - 4 * lo and
-            // `last_byte >= -4 * lo`: it carries, and the guard fails as it must)
-            let fits = self.s.m.cmp(head, pred::IUGE, end, first_at);
-            let (fast, slow, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
-            self.s.m.terminate(head, Term::CondBr(fits, fast, slow));
-            (fast, Some(slow), Some(join))
-        } else {
-            (head, None, None)
-        };
+        MERGE_GROUPS.with_borrow_mut(|g| g.push((members.iter().map(|m| (m.1, m.2)).collect(), lo, hi)));
+        let fast = head;
         // One load per 16 bytes, up to the last dword read in them.
         let o = self.s.m.bin(fast, Bin::Add, first_at, s);
         let mut words: Vec<Option<V>> = vec![None; dwords as usize];
@@ -15795,37 +15808,11 @@ impl<'a> Lower<'a> {
             }
         }
         let word = |d: u32| words[d as usize].expect("a needed dword");
-        let mut out: Vec<V> = (at_of(0)..at_of(0) + count).map(word).collect();
-        let mut later: Vec<(Site, Vec<V>)> = members
+        let out: Vec<V> = (at_of(0)..at_of(0) + count).map(word).collect();
+        let later: Vec<(Site, Vec<V>)> = members
             .iter()
             .map(|&(at, d, n)| (at, (at_of(d)..at_of(d) + n).map(word).collect()))
             .collect();
-        if let (Some(slow), Some(join)) = (slow, join) {
-            self.s.m.terminate(fast, Term::Br(join));
-            self.guard_depth += 1;
-            self.cur = slow;
-            let alone = self.raw_buffer_load_dwords(h, addr, Some(shift), None, count);
-            let mut alone_later = Vec::with_capacity(members.len());
-            for &(_, d, n) in &members {
-                let k = self.s.m.i32((4 * d) as u32);
-                let a = self.s.m.bin(self.cur, Bin::Add, addr, k);
-                alone_later.push(self.raw_buffer_load_dwords(h, a, Some(shift), None, n));
-            }
-            let slow_end = self.cur;
-            self.s.m.terminate(slow_end, Term::Br(join));
-            self.guard_depth -= 1;
-            self.cur = join;
-        let mut join_of = |m: &mut super::bitcode::Module, merged: V, single: V| {
-                let ty = m.type_of(merged);
-                let phi = m.phi(join, ty);
-                m.set_phi(phi, vec![(merged, fast), (single, slow_end)]);
-                phi
-            };
-            out = out.iter().zip(&alone).map(|(&x, &y)| join_of(&mut self.s.m, x, y)).collect();
-            for ((_, xs), ys) in later.iter_mut().zip(&alone_later) {
-                *xs = xs.iter().zip(ys).map(|(&x, &y)| join_of(&mut self.s.m, x, y)).collect();
-            }
-        }
         for (at, xs) in later {
             self.merged_reads.insert(at, xs);
         }
@@ -26071,10 +26058,9 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// For tests: each merged group's members (distance in dwords, dwords), lowest and end
-    /// dword, and whether it is guarded.
+    /// For tests: each merged group's members (distance in dwords, dwords), lowest and end dword.
     #[allow(clippy::type_complexity)]
-    pub(crate) static MERGE_GROUPS: std::cell::RefCell<Vec<(Vec<(i32, u32)>, i32, i32, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static MERGE_GROUPS: std::cell::RefCell<Vec<(Vec<(i32, u32)>, i32, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn merge_note(_why: &'static str) {
@@ -26194,32 +26180,39 @@ mod merged_read_tests {
         // At fixed offsets no offset can wrap: dwords 0, 1, 3 as one load of four, 4 and 5 as one of two.
         let (fixed, _) = lowered(125, true);
         assert_eq!(raw_loads(&fixed) + 2, raw_loads(&alone), "fixed offsets: {fixed:?} against {alone:?}");
-        // At a register offset the guard keeps each load as it was where the offsets could
-        // wrap: the two merged loads, and the four of before on the other way.
-        let (guarded, _) = lowered(0, true);
-        let (guarded_alone, _) = lowered(0, false);
-        assert_eq!(raw_loads(&guarded), raw_loads(&guarded_alone) + 2, "register offset: {guarded:?} against {guarded_alone:?}");
+        // At a register offset of unknown bound the loads could wrap: each stays its own.
+        let (register, _) = lowered(0, true);
+        let (register_alone, _) = lowered(0, false);
+        assert_eq!(raw_loads(&register), raw_loads(&register_alone), "register offset: {register:?} against {register_alone:?}");
     }
 
     #[test]
-    fn register_offsets_of_one_root_reloaded_descriptors_and_earlier_dwords_merge() {
-        // s29 = s0 + 16; s[24:27] the SRV's descriptor loaded again. Reads in code order:
-        // dword s0+8, dword s0+0 (before the first), a pair at s29+0 (s0+16), dword s0+4
-        // through the reloaded descriptor: bytes 0..24 of s0, two loads behind the guard.
-        let mut prelude = vec![0x8000_0000 | 29 << 16 | 0x90 << 8]; // s_add_u32 s29, s0, 16
-        prelude.extend([0x3D << 26 | 0x02 << 18 | 24 << 6, 125 << 25]); // s_load_dwordx4 s[24:27], s[0:1]
-        let loads = [(0x08, 8, 4, 8, 0), (0x08, 9, 4, 0, 0), (0x09, 10, 4, 0, 29), (0x08, 12, 24, 4, 0)];
+    fn constant_offsets_through_registers_reloaded_descriptors_and_earlier_dwords_merge() {
+        // s29 = 16 + 8 (s_mov, s_add); s28 = 8; s[24:27] the SRV's descriptor loaded again.
+        // Reads in code order: dword at s28 (8), dword at 0 (before the first), a pair at
+        // s29 - 8 = 16 through an offset of 0 plus the register, dword at 4 through the
+        // reloaded descriptor: bytes 0..24, read as two loads with no guard.
+        let prelude = vec![
+            0xBE80_0000 | 28 << 16 | 0x03 << 8 | 0x88, // s_mov_b32 s28, 8
+            0x8000_0000 | 29 << 16 | 0x90 << 8 | 28,   // s_add_u32 s29, s28, 16
+            0x3D << 26 | 0x02 << 18 | 24 << 6,
+            125 << 25, // s_load_dwordx4 s[24:27], s[0:1]
+        ];
+        let loads = [(0x08, 8, 4, 0, 28), (0x08, 9, 4, 0, 125), (0x09, 10, 4, 0, 29), (0x08, 12, 24, 4, 125)];
+        let sum = [8, 9, 10, 11, 12];
+        let (alone, _) = lowered_with(&prelude, &loads, &sum, false);
         super::MERGE_NOTES.with_borrow_mut(|m| m.clear());
         super::MERGE_GROUPS.with_borrow_mut(|g| g.clear());
-        let _ = lowered_with(&prelude, &loads, &[8, 9, 10, 11, 12], true);
+        let (merged, _) = lowered_with(&prelude, &loads, &sum, true);
         let notes = super::MERGE_NOTES.with_borrow(|m| m.clone());
         assert_eq!(notes.get("merged"), Some(&1), "{notes:?}");
-        // From the first read (s0+8): s0+0 two dwords back, the pair two on, s0+4 one
-        // back; guarded, as the lowest offset may wrap below 0.
+        // From the first read (8): 0 two dwords back, the pair at 24 four on, 4 one back.
         let groups = super::MERGE_GROUPS.with_borrow(|g| g.clone());
-        assert_eq!(groups, vec![(vec![(-2, 1), (2, 2), (-1, 1)], -2, 4, true)]);
-        // Another root (s30, not s0 plus a constant) stays apart.
-        let other = [(0x08, 8, 4, 8, 0), (0x08, 9, 4, 0, 30)];
+        assert_eq!(groups, vec![(vec![(-2, 1), (4, 2), (-1, 1)], -2, 6)]);
+        // four loads (the reloaded view's own handle aside) as two
+        assert!(raw_loads(&merged) + 2 <= raw_loads(&alone), "{merged:?} against {alone:?}");
+        // A register of unknown value (s30) as the offset stays apart.
+        let other = [(0x08, 8, 4, 8, 125), (0x08, 9, 4, 0, 30)];
         super::MERGE_GROUPS.with_borrow_mut(|g| g.clear());
         let _ = lowered_with(&[], &other, &[8, 9], true);
         assert!(super::MERGE_GROUPS.with_borrow(|g| g.is_empty()));
