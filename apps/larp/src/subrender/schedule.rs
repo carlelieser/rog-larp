@@ -102,6 +102,50 @@ fn pick(jobs: &mut [Job]) -> bool {
     promote(jobs, min)
 }
 
+/// A queued task's share of the title's recording blocks: its rank (the
+/// tasks ahead of it in the title's queue still unfinished) and its block
+/// pool word (byte 0 the blocks granted, 1 those in use, 2 those borrowed
+/// from the spares, bits 28-31 a sleeping worker).
+///
+/// The title grants blocks by rank as it queues a task (the nearer the
+/// head, the more: 42, 32, 25, 19, 15, 13, 11, 9 blocks on the test scene,
+/// none past the last rank) and, as each task ends, moves every rank one
+/// nearer. That holds while its workers take the queue in order. Once the
+/// scheduler has taken a far task ahead, that task records on the spares
+/// alone while the near ranks hold their blocks for tasks still queued; with
+/// every worker on such a task the spares run out, every worker sleeps for a
+/// block, none finishes to give one back, and the title's watchdog ends the
+/// run (the world-load stalls of 12-23).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Share {
+    rank: u32,
+    word: u32,
+}
+
+impl Share {
+    /// Not yet begun by a worker: nothing in use, borrowed or slept on.
+    fn untouched(self) -> bool {
+        self.word & 0xF0FF_FF00 == 0
+    }
+}
+
+/// Gives the queued tasks, in their queue order now, the ranks and granted
+/// blocks they hold between them in rank order, as if the title had queued
+/// them so. Only shares no worker has touched move; true where any did.
+fn rerank(shares: &mut [Share]) -> bool {
+    debug_assert!(shares.iter().all(|s| s.untouched()));
+    let mut sorted = [Share { rank: 0, word: 0 }; CAP];
+    let sorted = &mut sorted[..shares.len()];
+    sorted.copy_from_slice(shares);
+    // Stable: equal ranks keep their order.
+    sorted.sort_by_key(|s| s.rank);
+    if sorted == shares {
+        return false;
+    }
+    shares.copy_from_slice(sorted);
+    true
+}
+
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct Phase {

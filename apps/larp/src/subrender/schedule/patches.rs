@@ -1,7 +1,7 @@
 //! Retail call sites, split boundaries and the per-worker bindings skipped by a split.
 
 use super::*;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 static FREE: AtomicUsize = AtomicUsize::new(0);
 
@@ -394,7 +394,11 @@ unsafe fn reorder(batch: bool) -> bool {
     // to the title's aligned semaphore, published by its signalling thread.
     unsafe {
         with_ring(base + 0x09C3_BA30, base + 0x09C3_BE48, |ring| {
-            state().reorder(ring, workers, batch, |s, task| {
+            let mut before = [0usize; CAP];
+            for (i, slot) in before.iter_mut().take(ring.count).enumerate() {
+                *slot = ring.entries[ring.slot(i)];
+            }
+            let result = state().reorder(ring, workers, batch, |s, task| {
                 let addr = (task as *const usize).read();
                 if addr == 0 {
                     return Job {
@@ -407,8 +411,65 @@ unsafe fn reorder(batch: bool) -> bool {
                 let ready = phase.dep == 0
                     || (*(phase.dep as *const AtomicI32)).load(Ordering::Acquire) < 0;
                 s.job(task, addr, phase, base, ready)
-            })
+            });
+            if (0..ring.count).any(|i| ring.entries[ring.slot(i)] != before[i]) {
+                rerank_ring(ring, base);
+            }
+            result
         })
+    }
+}
+
+/// The title's lock over its tasks' block shares, and its lock and unlock
+/// (taken by the title as it queues a task at +0x43C3C3E and as one ends at
+/// +0x4DEB5B1, never with the queue's lock held after it).
+const SHARES_LOCK: usize = 0x09C3_D7B0;
+const SHARES_TAKE: usize = 0x0000_4B40;
+const SHARES_GIVE: usize = 0x04D9_DAB0;
+
+/// Moves the queued tasks' ranks and granted blocks ([`Share`]) to follow
+/// the queue's order after the scheduler changed it. A queued task is the
+/// title's record of it: its rank at +0x24, its pool word at +0x28, set
+/// when it ended at +0x20.
+///
+/// # Safety
+/// The title's queue lock is held and `ring` is its worker queue.
+unsafe fn rerank_ring(ring: &Ring<'_>, base: usize) {
+    let mut tasks = [0usize; CAP];
+    let mut shares = [Share { rank: 0, word: 0 }; CAP];
+    let mut n = 0;
+    // SAFETY: by the contract; the title's own lock functions on its lock,
+    // taken after the queue's as no path of the title takes them the other
+    // way round.
+    unsafe {
+        let take: extern "system" fn(usize) = std::mem::transmute(base + SHARES_TAKE);
+        let give: extern "system" fn(usize) = std::mem::transmute(base + SHARES_GIVE);
+        take(base + SHARES_LOCK);
+        for i in 0..ring.count {
+            let task = ring.entries[ring.slot(i)];
+            if task == 0 {
+                break;
+            }
+            let share = Share {
+                rank: ((task + 0x24) as *const u32).read_volatile(),
+                word: ((task + 0x28) as *const AtomicU32).as_ref().unwrap_unchecked().load(Ordering::Acquire),
+            };
+            // A task a worker has begun keeps its share (none should be
+            // in the queue).
+            if *((task + 0x20) as *const u8) != 0 || !share.untouched() {
+                continue;
+            }
+            tasks[n] = task;
+            shares[n] = share;
+            n += 1;
+        }
+        if rerank(&mut shares[..n]) {
+            for (&task, share) in tasks[..n].iter().zip(&shares[..n]) {
+                ((task + 0x24) as *mut u32).write_volatile(share.rank);
+                ((task + 0x28) as *const AtomicU32).as_ref().unwrap_unchecked().store(share.word, Ordering::Release);
+            }
+        }
+        give(base + SHARES_LOCK);
     }
 }
 

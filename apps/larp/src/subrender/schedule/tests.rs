@@ -244,3 +244,113 @@ fn split_only_changes_the_matching_instance_and_fits_the_last_slot() {
     assert_eq!((ring.count, ring.write), (121, 121));
     assert_eq!(ring.entries[5], 51);
 }
+
+fn share(rank: u32, blocks: u32) -> Share {
+    Share { rank, word: blocks }
+}
+
+#[test]
+fn rerank_gives_queue_order_the_ranks_and_blocks_in_rank_order() {
+    // The title queued five tasks with ranks 0..4 and their blocks; the
+    // scheduler took the fourth (rank 3) and the fifth (rank 4) ahead.
+    let mut shares = [share(3, 19), share(4, 15), share(0, 42), share(1, 32), share(2, 25)];
+    assert!(rerank(&mut shares));
+    assert_eq!(shares, [share(0, 42), share(1, 32), share(2, 25), share(3, 19), share(4, 15)]);
+    // In order already: nothing moves.
+    assert!(!rerank(&mut shares));
+    assert!(!rerank(&mut []));
+    // Equal ranks keep their order.
+    let mut tied = [share(5, 0), share(2, 25), share(5, 1)];
+    assert!(rerank(&mut tied));
+    assert_eq!(tied, [share(2, 25), share(5, 0), share(5, 1)]);
+}
+
+#[test]
+fn a_begun_share_is_not_untouched() {
+    assert!(share(0, 42).untouched());
+    assert!(!Share { rank: 0, word: 42 | 1 << 8 }.untouched(), "a block in use");
+    assert!(!Share { rank: 0, word: 42 | 1 << 16 }.untouched(), "a block borrowed");
+    assert!(!Share { rank: 0, word: 42 | 3 << 28 }.untouched(), "a sleeper");
+}
+
+/// The title's block budgeting as the disassembly shows it, small: blocks
+/// are granted by rank (`budget`) as a task is queued; a running task takes
+/// its own first and then the spares, and sleeps when both are gone; as a
+/// task ends it gives back the blocks it was granted and did not use, every
+/// unfinished task moves a rank nearer and is topped up to that rank's
+/// budget from what was given back. Returns whether every task ended.
+fn run_title_model(order: &[usize], shares: &mut [Share], need: &[u32], budget: &[u32], workers: usize, mut spares: u32) -> bool {
+    let own = |s: &Share| s.word & 0xFF;
+    let mut free = 0u32;
+    let mut queue: std::collections::VecDeque<usize> = order.iter().copied().collect();
+    let mut running: Vec<(usize, u32)> = Vec::new();
+    let mut ended = vec![false; need.len()];
+    loop {
+        while running.len() < workers {
+            let Some(t) = queue.pop_front() else { break };
+            running.push((t, 0));
+        }
+        if running.is_empty() {
+            return ended.iter().all(|&e| e);
+        }
+        let mut progressed = false;
+        for (t, got) in &mut running {
+            if *got == need[*t] {
+                continue;
+            }
+            if *got < own(&shares[*t]) {
+                *got += 1;
+                progressed = true;
+            } else if spares > 0 {
+                spares -= 1;
+                *got += 1;
+                progressed = true;
+            }
+        }
+        let finished: Vec<usize> = running.iter().filter(|&&(t, got)| got == need[t]).map(|&(t, _)| t).collect();
+        for &t in &finished {
+            let got = running.iter().find(|r| r.0 == t).unwrap().1;
+            free += own(&shares[t]).saturating_sub(got);
+            ended[t] = true;
+            for (u, s) in shares.iter_mut().enumerate() {
+                if ended[u] {
+                    continue;
+                }
+                s.rank = s.rank.saturating_sub(1);
+                let want = budget.get(s.rank as usize).copied().unwrap_or(0);
+                let top = want.saturating_sub(s.word & 0xFF).min(free);
+                free -= top;
+                s.word += top;
+            }
+        }
+        running.retain(|&(t, _)| !ended[t]);
+        if !progressed && finished.is_empty() {
+            return false; // every worker asleep for a block
+        }
+    }
+}
+
+#[test]
+fn a_far_task_taken_ahead_starves_the_workers_unless_reranked() {
+    // Four tasks queued in this order with ranks 0..3: the two near hold
+    // their ranks' blocks (20 and 15), the two far none; two workers and 10
+    // spares. The near need little, the far much. The scheduler takes the
+    // two far ahead, as it promoted 6 tasks in each stall report.
+    let budget = [20, 15];
+    let need = [5, 5, 15, 15];
+    let queued = || [share(0, 20), share(1, 15), share(2, 0), share(3, 0)];
+    let promoted = [2, 3, 0, 1];
+    let mut shares = queued();
+    assert!(run_title_model(&[0, 1, 2, 3], &mut shares, &need, &budget, 2, 10), "the title's own order ends");
+    let mut shares = queued();
+    assert!(!run_title_model(&promoted, &mut shares, &need, &budget, 2, 10), "taken ahead, both workers sleep");
+    // Reranked in the new queue order, the tasks taken first hold the near
+    // ranks' blocks, and every task ends.
+    let mut shares = queued();
+    let mut in_order: Vec<Share> = promoted.iter().map(|&t| shares[t]).collect();
+    assert!(rerank(&mut in_order));
+    for (&t, s) in promoted.iter().zip(&in_order) {
+        shares[t] = *s;
+    }
+    assert!(run_title_model(&promoted, &mut shares, &need, &budget, 2, 10));
+}
