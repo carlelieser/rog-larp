@@ -9,9 +9,11 @@
 //! work queued behind it. Nearly every submission has such a list ahead of
 //! it, so they are held here until the next call to the queue, whichever it
 //! is ([`super::Host::with_queue`]): another call takes them in front of its
-//! own lists, anything else (a signal, a wait, tile mappings, a present)
-//! comes behind a call for them alone. Their place in the queue's order is
-//! the one they were given.
+//! own lists, anything else (a signal, tile mappings, a present) comes behind
+//! a call for them alone. Their place in the queue's order is the one they
+//! were given, but for waits on the queue: a wait goes ahead of them and
+//! they stay held ([`super::Host::queue_wait`]), as the lists the wait is for
+//! are behind them anyway.
 //!
 //! What vkd3d-proton does between two calls is one barrier, all work and
 //! memory before against all after, at the end of each

@@ -15942,7 +15942,7 @@ impl Host {
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
-        if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(&self.copy_fence, value) }) {
+        if let Err(e) = self.queue_wait(queue, &self.copy_fence, value) {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
@@ -15973,7 +15973,7 @@ impl Host {
         // their signal went to the present queue, behind a present already
         // made (`crate::slfg::signal_present_queue`): never a wait for a
         // value not yet signalled.
-        if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(fence, value) }) {
+        if let Err(e) = self.queue_wait(queue, fence, value) {
             fail(format_args!("{what} ({e})"));
         }
         crate::cardzones::behind(queue, crate::cardzones::WAIT_PRESENT);
@@ -16192,7 +16192,7 @@ impl Host {
         if wait != 0 {
             // SAFETY: our queue and fence, at a value whose signal is on the
             // mip handles' copy queue.
-            if let Err(e) = self.with_queue(crate::queues::GRAPHICS, |q| unsafe { q.Wait(&self.mip_fence, wait) }) {
+            if let Err(e) = self.queue_wait(crate::queues::GRAPHICS, &self.mip_fence, wait) {
                 fail(format_args!("the graphics queue could not be told to wait for the mip handles' copies ({e})"));
             }
         }
@@ -17800,7 +17800,7 @@ impl Host {
         // SAFETY: our queue and the other queue's fence, at a committed value
         // already signalled on that queue or guaranteed to be signalled (else
         // fail-closed) without reacquiring `submitted` or `waited`.
-        if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(&self.fences[crate::queues::other(queue)], value) }) {
+        if let Err(e) = self.queue_wait(queue, &self.fences[crate::queues::other(queue)], value) {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
         waited[queue] = value;
@@ -18527,6 +18527,20 @@ impl Host {
             }
             f(q)
         })
+    }
+
+    /// A wait on host queue `queue` for `fence` to reach `value`, put on the
+    /// queue during its turn. The lists held for the graphics queue
+    /// ([`ahead`]) stay held, for the next call there, behind the wait,
+    /// instead of going ahead of it in a call of their own: they are the
+    /// layer's lists ahead of the submission the wait is for, which waits
+    /// before its lists anyway; they signal nothing, so nothing the wait
+    /// waits for can wait for them; and what they read and write is the
+    /// submission's, done before its lists as before.
+    fn queue_wait(&self, queue: usize, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        // SAFETY: our queue; the caller's fence and a value whose signal is
+        // on (or committed to) another queue.
+        self.in_turn_before(queue, || {}, |q| unsafe { q.Wait(fence, value) })
     }
 
     /// [`Host::with_queue_before`] without sending what is held for the
