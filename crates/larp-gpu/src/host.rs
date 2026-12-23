@@ -6623,8 +6623,6 @@ struct Recording {
     away: Vec<(Uncounted<crate::resource::HostTexture>, u32)>,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
-    /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: PipelineNames,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -6646,6 +6644,16 @@ struct Recording {
 pub(crate) struct PipelineNames(Vec<std::sync::Arc<str>>);
 
 impl PipelineNames {
+    /// Notes the name of a pipeline the list binds for the first time
+    /// ([`HostList::keep_pipeline`], whose set of bound pipelines makes it
+    /// once per pipeline): no walk of the names, which [`sorted`] gives
+    /// each once.
+    ///
+    /// [`sorted`]: PipelineNames::sorted
+    pub(crate) fn push(&mut self, name: &std::sync::Arc<str>) {
+        self.0.push(name.clone());
+    }
+
     /// Notes `name`, unless a pipeline of that name was noted already.
     pub(crate) fn note(&mut self, name: &std::sync::Arc<str>) {
         if !self.0.iter().any(|n| std::sync::Arc::ptr_eq(n, name) || **n == **name) {
@@ -6747,7 +6755,6 @@ impl Recording {
         self.named.clear();
         self.entries.clear();
         self.away.clear();
-        self.pipelines.clear();
         self.card_reads.clear();
         self.notes.clear();
     }
@@ -11926,6 +11933,11 @@ struct Deferred {
     /// kept separate from `kept_ids` so an earlier [`HostList::keep`] on a
     /// pipeline cannot suppress [`HostList::used_pipeline`] in hang reports.
     bound_pipelines: FastSet<usize>,
+    /// The names of the pipelines the list binds, for reports of slow,
+    /// hung or removed submissions: noted under the same taking of this
+    /// lock that finds a pipeline bound for the first time
+    /// ([`HostList::keep_pipeline`]).
+    pipeline_names: PipelineNames,
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]). Each
     /// is kept alive by one of `thread_holds` (or `loose_holds`).
@@ -12027,6 +12039,7 @@ impl Deferred {
             kept,
             kept_ids,
             bound_pipelines,
+            pipeline_names,
             copies_held,
             step_holds,
             thread_holds,
@@ -12077,6 +12090,7 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         bound_pipelines.reuse();
+        pipeline_names.clear();
         copies_held.reuse();
         step_holds.reuse();
         thread_holds.clear();
@@ -14083,7 +14097,7 @@ fn say_blocked_copy(list: &HostList, dst: usize, src: usize, len: usize, by_copy
         .filter(|&&(_, a, b)| a < src + len && src < b || a < dst + len && dst < b)
         .map(|&(o, a, b)| format!("{a:#x}..{b:#x} by {o:#x}"))
         .collect();
-    let pipelines: Vec<String> = list.recording().pipelines.sorted().into_iter().take(4).collect();
+    let pipelines: Vec<String> = list.pipeline_names().into_iter().take(4).collect();
     tracing::debug!(
         dst = format_args!("{dst:#x}"),
         src = format_args!("{src:#x}"),
@@ -20058,8 +20072,9 @@ impl Host {
                                 let held = if timed { &runs[i..=i] } else { runs };
                                 tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                                 for (n, run) in held.iter().enumerate() {
+                                    let pipelines = run.pipeline_names();
                                     let recording = run.recording();
-                                    let (pipelines, notes) = (&recording.pipelines, &recording.notes);
+                                    let notes = &recording.notes;
                                     tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
                                     // The command the card stopped in may be the list's first.
                                     for note in notes.iter().take(400) {
@@ -20130,7 +20145,7 @@ impl Host {
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.recording().pipelines.sorted())
+                .flat_map(|l| l.pipeline_names())
                 .collect();
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
@@ -20139,7 +20154,7 @@ impl Host {
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.recording().pipelines.sorted())
+                .flat_map(|l| l.pipeline_names())
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
@@ -20148,7 +20163,7 @@ impl Host {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.recording().pipelines.sorted();
+                let pipelines = run.pipeline_names();
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
             }
             fail(format_args!(
@@ -20325,7 +20340,7 @@ impl Host {
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
-                        let pipelines = &r.recording().pipelines;
+                        let pipelines = r.pipeline_names();
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
                     }
                 }
@@ -21865,7 +21880,7 @@ impl HostList {
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &std::sync::Arc<str>) {
-        self.recording().pipelines.note(name);
+        self.deferred().pipeline_names.note(name);
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -22661,25 +22676,37 @@ impl HostList {
         }
     }
 
-    /// Keeps `pso` and `root` alive until the list is reset under one lock on
-    /// `deferred`, and reports whether `pso` is being bound on this list for
-    /// the first time since reset.
+    /// Keeps `pso` and `root` alive until the list is reset, and notes
+    /// `name` for reports when `pso` is bound on this list for the first
+    /// time since its reset (which it returns), all under one taking of
+    /// `deferred`.
     ///
     /// First-bind tracking uses `Deferred::bound_pipelines` rather than
-    /// `kept_ids` so an earlier `keep(&pso)` cannot suppress
-    /// [`HostList::used_pipeline`], while keeping `pso` alive guarantees its
-    /// pointer cannot be reused by a different pipeline before reset.
-    pub(crate) fn keep_pipeline(&self, pso: &impl Interface, root: &impl Interface) -> bool {
+    /// `kept_ids` so an earlier `keep(&pso)` cannot keep a pipeline's name
+    /// out of the reports, while keeping `pso` alive guarantees its pointer
+    /// cannot be reused by a different pipeline before reset. A pipeline
+    /// bound before is kept already: only its root signature is looked up
+    /// (a title may bind it again under another).
+    pub(crate) fn keep_pipeline(&self, pso: &impl Interface, root: &impl Interface, name: &std::sync::Arc<str>) -> bool {
         let pso_id = pso.as_raw() as usize;
         let root_id = root.as_raw() as usize;
         let mut deferred = self.deferred();
-        if deferred.kept_ids.insert(pso_id) {
-            ThreadHolds::hold_object(&mut deferred, pso);
+        let first = deferred.bound_pipelines.insert(pso_id);
+        if first {
+            if deferred.kept_ids.insert(pso_id) {
+                ThreadHolds::hold_object(&mut deferred, pso);
+            }
+            deferred.pipeline_names.push(name);
         }
         if deferred.kept_ids.insert(root_id) {
             ThreadHolds::hold_object(&mut deferred, root);
         }
-        deferred.bound_pipelines.insert(pso_id)
+        first
+    }
+
+    /// The names of the pipelines the list binds, sorted, each once.
+    pub(crate) fn pipeline_names(&self) -> std::collections::BTreeSet<String> {
+        self.deferred().pipeline_names.sorted()
     }
 
     #[cfg(test)]
@@ -23693,8 +23720,9 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         let _ = (i, noted);
         for (k, &n) in f.order.iter().enumerate() {
             let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
+            let pipelines = list.pipeline_names();
+            #[cfg(feature = "diagnostics")]
             let recording = list.recording();
-            let pipelines = &recording.pipelines;
             #[cfg(feature = "diagnostics")]
             let notes = &recording.notes;
             #[cfg(feature = "diagnostics")]
@@ -34743,7 +34771,7 @@ pub(crate) mod pix_test_support {
         let (root, root_refs) = mock_unknown();
         let (heap, heap_refs) = mock_unknown();
         let queries = MOCK_QUERIES.with(|q| q.get());
-        assert!(host_list.keep_pipeline(&pso, &root));
+        assert!(host_list.keep_pipeline(&pso, &root, &Arc::from("p")));
         host_list.keep(&heap);
         host_list.keep(&heap);
         assert_eq!(MOCK_QUERIES.with(|q| q.get()), queries, "no QueryInterface");
@@ -34794,6 +34822,9 @@ pub(crate) mod pix_test_support {
         assert!(Arc::ptr_eq(&names.0[0], &b), "the pipeline's own name, not a copy");
         assert_eq!(names.sorted().into_iter().collect::<Vec<_>>(), ["a-pipeline", "b-pipeline"]);
         assert_eq!(format!("{names:?}"), r#"{"a-pipeline", "b-pipeline"}"#);
+        // A first bind's name goes in without a walk; reports give it once.
+        names.push(&a);
+        assert_eq!(names.sorted().into_iter().collect::<Vec<_>>(), ["a-pipeline", "b-pipeline"]);
         names.clear();
         assert!(names.sorted().is_empty());
     }
@@ -34806,16 +34837,17 @@ pub(crate) mod pix_test_support {
         let (pso2, pso2_refs) = mock_unknown();
         let (root2, root2_refs) = mock_unknown();
         let (root3, root3_refs) = mock_unknown();
+        let (n1, n2): (Arc<str>, Arc<str>) = ("one".into(), "two".into());
 
         // First bind holds both PSO and root signature and returns true.
-        assert!(host_list.keep_pipeline(&pso1, &root1));
+        assert!(host_list.keep_pipeline(&pso1, &root1, &n1));
         assert!(host_list.kept_for_test(&pso1));
         assert!(host_list.kept_for_test(&root1));
         assert_eq!(pso1_refs.load(Ordering::Relaxed), 2);
         assert_eq!(root1_refs.load(Ordering::Relaxed), 2);
 
         // Repeat bind returns false and adds no extra COM references.
-        assert!(!host_list.keep_pipeline(&pso1, &root1));
+        assert!(!host_list.keep_pipeline(&pso1, &root1, &n1));
         assert_eq!(pso1_refs.load(Ordering::Relaxed), 2);
         assert_eq!(root1_refs.load(Ordering::Relaxed), 2);
 
@@ -34824,15 +34856,23 @@ pub(crate) mod pix_test_support {
         // retains `root2`.
         host_list.keep(&pso2);
         assert_eq!(pso2_refs.load(Ordering::Relaxed), 2);
-        assert!(host_list.keep_pipeline(&pso2, &root2));
+        assert!(host_list.keep_pipeline(&pso2, &root2, &n2));
         assert_eq!(pso2_refs.load(Ordering::Relaxed), 2);
         assert_eq!(root2_refs.load(Ordering::Relaxed), 2);
-        assert!(!host_list.keep_pipeline(&pso2, &root2));
+        assert!(!host_list.keep_pipeline(&pso2, &root2, &n2));
 
         // Even when `pso1` was already bound, a new `root3` is still held.
-        assert!(!host_list.keep_pipeline(&pso1, &root3));
+        assert!(!host_list.keep_pipeline(&pso1, &root3, &n1));
         assert!(host_list.kept_for_test(&root3));
         assert_eq!(root3_refs.load(Ordering::Relaxed), 2);
+        // Each pipeline's name noted once, at its first bind, by pointer.
+        {
+            let deferred = host_list.deferred();
+            let names = &deferred.pipeline_names.0;
+            assert_eq!(names.len(), 2);
+            assert!(Arc::ptr_eq(&names[0], &n1) && Arc::ptr_eq(&names[1], &n2));
+        }
+        assert_eq!(host_list.pipeline_names().into_iter().collect::<Vec<_>>(), ["one", "two"]);
 
         // Reset releases all held refs and clears first-bind state.
         let mut evicted = RecycledBindBuffers::default();
@@ -34844,8 +34884,9 @@ pub(crate) mod pix_test_support {
         assert_eq!(root2_refs.load(Ordering::Relaxed), 1);
         assert_eq!(root3_refs.load(Ordering::Relaxed), 1);
         assert!(!host_list.kept_for_test(&pso1));
+        assert!(host_list.pipeline_names().is_empty(), "a reset forgets the names");
 
-        assert!(host_list.keep_pipeline(&pso1, &root1));
+        assert!(host_list.keep_pipeline(&pso1, &root1, &n1));
         assert_eq!(pso1_refs.load(Ordering::Relaxed), 2);
         assert_eq!(root1_refs.load(Ordering::Relaxed), 2);
     }

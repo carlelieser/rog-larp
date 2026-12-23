@@ -5390,13 +5390,10 @@ impl State {
                 list.mesh_bound();
             }
             // The title may release the pipeline before it submits the list.
-            // `keep_pipeline` keeps `pso` and `root` under one lock and
-            // reports whether `pso` is bound on this list for the first time
-            // since reset (tracked separately from `kept_ids` so an earlier
-            // `keep` cannot hide a pipeline from hang/TDR reports).
-            if list.keep_pipeline(&p.pso, &p.root) {
-                list.used_pipeline(&p.name);
-            }
+            // `keep_pipeline` keeps `pso` and `root` and, at the pipeline's
+            // first bind on this list since its reset, notes its name for
+            // hang/TDR reports, under one lock.
+            list.keep_pipeline(&p.pso, &p.root, &p.name);
         }
         for stage in &p.stages {
             let t = stage.translated();
