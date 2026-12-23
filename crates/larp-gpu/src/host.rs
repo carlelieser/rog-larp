@@ -14240,14 +14240,15 @@ fn touches_other(
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // In place: each range joins the last one kept when it overlaps or
+    // touches it (`dedup_by` hands the later one first).
+    ranges.dedup_by(|next, last| {
+        let joins = next.0 <= last.1;
+        if joins {
+            last.1 = last.1.max(next.1);
         }
-    }
-    *ranges = out;
+        joins
+    });
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -14257,14 +14258,38 @@ fn join_copy_ranges(
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+    // In place, as [`join_ranges`] joins them, within each owner.
+    ranges.dedup_by(|next, last| {
+        let joins = last.0 == next.0 && next.1 <= last.2;
+        if joins {
+            last.2 = last.2.max(next.2);
         }
+        joins
+    });
+}
+
+#[cfg(test)]
+mod join_ranges_tests {
+    use super::{join_copy_ranges, join_ranges};
+
+    #[test]
+    fn ranges_join_where_they_overlap_touch_or_nest() {
+        let mut ranges = vec![(30, 40), (0, 10)];
+        join_ranges(&mut ranges, [(10, 12), (35, 38), (50, 50), (20, 25), (24, 31), (60, 70)]);
+        assert_eq!(ranges, [(0, 12), (20, 40), (60, 70)]);
+        join_ranges(&mut ranges, []);
+        assert_eq!(ranges, [(0, 12), (20, 40), (60, 70)]);
+        let mut none = Vec::new();
+        join_ranges(&mut none, [(5, 5)]);
+        assert!(none.is_empty());
     }
-    *ranges = out;
+
+    #[test]
+    fn copy_ranges_join_within_their_owner_only() {
+        let mut ranges = vec![(2, 0, 10), (1, 5, 15)];
+        join_copy_ranges(&mut ranges, [(1, 0, 6), (2, 10, 20), (1, 20, 30), (2, 30, 30), (3, 0, 100), (2, 5, 8)]);
+        assert_eq!(ranges, [(1, 0, 15), (1, 20, 30), (2, 0, 20), (3, 0, 100)]);
+    }
 }
 
 /// Whether anything is in the air.
