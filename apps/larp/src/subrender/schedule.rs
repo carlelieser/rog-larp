@@ -2,8 +2,10 @@
 //! supported retail build, `LARP_REA_SCHED=0` (or `off`, `false`, `no`)
 //! leaves the title's own order.
 //!
-//! Only the worker ring is reordered. The render list establishes command
-//! list submission order, so only adjacent split parts are inserted there.
+//! The worker ring keeps the title's order of task records; a reorder moves
+//! the tasks between the queued records ([`Identity`]) and puts them back
+//! before submission. The render list establishes command list submission
+//! order, so only adjacent split parts are inserted there.
 
 use std::cell::Cell;
 use std::ffi::OsStr;
@@ -62,30 +64,96 @@ struct Job {
     task: usize,
     us: u32,
     ready: bool,
-    /// At a rank the title budgets recording blocks for: fewer unended
-    /// tasks queued before it than the title has workers ([`budgeted`]).
-    /// Only such a task may be taken ahead of the queue.
-    budgeted: bool,
 }
 
-/// Whether a task queued behind `rank` unended tasks has a block budget of
-/// its own with `workers` workers.
+/// What the title writes into a task's record as it queues it
+/// (title+0x55CC030) and what the task leaves there: its phase (+0x00), the
+/// phase's id (+0x08), its recorded command list (+0x10, written as it
+/// ends, title+0x43C4606) and its place in the frame's order (+0x2C, one
+/// more for each task queued). The rest of a record belongs to its slot:
+/// the slot's event (+0x18), and the ended flag, rank and block word
+/// (+0x20, +0x24, +0x28) by which the title budgets its recording blocks.
 ///
-/// The title grants its recording blocks by rank: a task's record gets the
-/// number of unended tasks queued before it as it is queued (title+0x55CC05C),
-/// one fewer as each of those ends (title+0x4DEB5A0), and the budget of that
-/// rank (42, 32, 25, 19, 15, 13, 11, 9 blocks on the test scene; none past
-/// the one per worker), topped up from what ended tasks left. Beyond its
-/// budget a task borrows from a shared count of spare blocks, and sleeps
-/// once that is out until a task ending later in the queue tops it up. In
-/// the title's own order every running task is among the oldest unended,
-/// so at a budgeted rank. A task taken ahead from further back runs on the
-/// spares alone; enough of them drain the spares, the budgeted tasks that
-/// need a spare sleep with them, nothing ends, and the title's watchdog ends
-/// the run (the world-load stalls of 12-23, every worker asleep at ranks
-/// 8-37 with the spares at 0).
-fn budgeted(rank: u32, workers: usize) -> bool {
-    (rank as usize) < workers
+/// The title gives ranks, and with them blocks, by slot: a slot's rank is
+/// the number of unended slots before it (set as it is queued, one fewer
+/// as each of those ends, title+0x4DEB5A0), its budget that rank's (42, 32,
+/// 25, 19, 15, 13, 11, 9 on the test scene; none past the one per worker),
+/// and past it a task borrows from a shared count of spares and sleeps
+/// once that is out. Its workers take slots in order, so every running task
+/// is at a budgeted rank. Reordering the queue itself ran tasks from far
+/// slots on the spares alone; they drained them, every worker slept at
+/// ranks 8-37, nothing ended and the title's watchdog ended the run (the
+/// world-load stalls of 12-23). So the queue keeps the title's order of
+/// slots and a reorder moves the tasks between the queued slots instead: a
+/// task taken ahead runs in the head slot with its rank and budget. The
+/// render thread then submits each slot's list in slot order (title+0x43C3D41),
+/// so before it submits a slot the task of that place in the frame's order
+/// goes back into it ([`settle`]).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Identity {
+    phase: usize,
+    id: u32,
+    list: usize,
+    seq: u32,
+}
+
+/// After a reorder of the queued slots `before` into `after`, the task
+/// each slot gets: slot `before[i]` takes the task that was in `after[i]`.
+/// The queue then goes back to `before`.
+fn carry(before: &[usize], after: &[usize], get: impl Fn(usize) -> Identity, mut set: impl FnMut(usize, Identity)) -> bool {
+    debug_assert_eq!(before.len(), after.len());
+    let mut taken = [Identity::default(); CAP];
+    for (t, &slot) in taken.iter_mut().zip(after) {
+        *t = get(slot);
+    }
+    let mut moved = false;
+    for ((&slot, &from), &t) in before.iter().zip(after).zip(&taken) {
+        if slot != from {
+            set(slot, t);
+            moved = true;
+        }
+    }
+    moved
+}
+
+/// Before the render thread submits slot `i` of a batch of `count` slots
+/// whose first task is `first` in the frame's order, finds the batch's
+/// `i`-th task and trades it into slot `i`.
+///
+/// `waited` slots from the first have been waited for; `wait` marks and
+/// waits for the next one as the title does, in slot order. A queued
+/// slot's task may still move, an ended one's no longer does, so the task
+/// is looked for among the ended slots from `i`, waiting for one more at a
+/// time until it is there; it and slot `i`'s task (both ended) trade
+/// places. The slots before `i` already hold their own tasks. With no task
+/// moved this waits for slot `i` only, as the title does.
+fn settle(
+    i: usize,
+    count: usize,
+    first: u32,
+    waited: &mut usize,
+    get: impl Fn(usize) -> Identity,
+    mut set: impl FnMut(usize, Identity),
+    mut wait: impl FnMut(usize),
+) {
+    let target = first.wrapping_add(i as u32);
+    loop {
+        if *waited > i
+            && let Some(j) = (i..*waited).find(|&j| get(j).seq == target)
+        {
+            if j != i {
+                let (here, there) = (get(i), get(j));
+                set(i, there);
+                set(j, here);
+            }
+            return;
+        }
+        if *waited >= count {
+            return;
+        }
+        wait(*waited);
+        *waited += 1;
+    }
 }
 
 // Rotating the first maximum preserves ties and the order of every job
@@ -95,7 +163,7 @@ fn promote(jobs: &mut [Job], min_us: u32) -> bool {
         .iter()
         .enumerate()
         .take_while(|(_, j)| j.task != 0)
-        .filter(|(_, j)| j.ready && j.budgeted && j.us >= min_us)
+        .filter(|(_, j)| j.ready && j.us >= min_us)
         .max_by_key(|(i, j)| (j.us, std::cmp::Reverse(*i)))
     else {
         return false;
@@ -406,7 +474,6 @@ impl State {
         phase: Phase,
         base: usize,
         dependency_ready: bool,
-        budgeted: bool,
     ) -> Job {
         let part = self.frame.part(addr);
         let est = estimate(part, phase, base);
@@ -417,7 +484,6 @@ impl State {
             ready: addr != 0
                 && dependency_ready
                 && (part != Part::WaterB || self.frame.water_ready),
-            budgeted,
         }
     }
 

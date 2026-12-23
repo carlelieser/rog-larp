@@ -20,6 +20,15 @@ const RANK_BUDGETS: usize = 0x09C3_D7F0;
 /// The title's block pool records and their count.
 const POOLS: usize = 0x09C3_BE60;
 const POOL_COUNT: usize = 0x09C3_D7E0;
+/// Room for this many records: up to the records' lock at title+0x9C3D7B0.
+const RECORDS: usize = (0x09C3_D7B0 - POOLS) / 0x30;
+/// The render thread's mark of the slot it waits on, after a batch.
+const MARK: usize = 0x055A_CF10;
+/// The title's WaitForSingleObject(handle, INFINITE) wrapper.
+const WAIT: usize = 0x0017_84D0;
+/// The worker queue's lock, and the title's unlock of it.
+const QUEUE: usize = 0x09C3_BE30;
+const UNLOCK: usize = 0x04E9_B630;
 
 unsafe extern "C" {
     fn larp_light_begin();
@@ -39,6 +48,7 @@ fn calls(
         (0x043C_3B41, LOCK, batch_lock as *const ()),
         (0x043C_42AC, LOCK, pop_lock as *const ()),
         (0x043C_430F, EXEC, execute as *const ()),
+        (0x043C_3D4F, MARK, consume as *const ()),
         (0x015B_4B71, MARKER, larp_light_begin as *const ()),
         (0x015B_5120, DEPTH, larp_light_depth as *const ()),
         (0x015B_58AE, MARKER, past_46 as *const ()),
@@ -394,7 +404,17 @@ unsafe fn reorder(batch: bool) -> bool {
     // to the title's aligned semaphore, published by its signalling thread.
     unsafe {
         with_ring(base + 0x09C3_BA30, base + 0x09C3_BE48, |ring| {
-            state().reorder(ring, workers, batch, |s, task| {
+            let mut before = [0usize; CAP];
+            let mut len = 0;
+            while len < ring.count.min(CAP) {
+                let slot = ring.entries[ring.slot(len)];
+                if slot == 0 {
+                    break;
+                }
+                before[len] = slot;
+                len += 1;
+            }
+            let promoted = state().reorder(ring, workers, batch, |s, task| {
                 let addr = (task as *const usize).read();
                 if addr == 0 {
                     return Job {
@@ -406,14 +426,113 @@ unsafe fn reorder(batch: bool) -> bool {
                 // Acquire pairs with the title's semaphore release.
                 let ready = phase.dep == 0
                     || (*(phase.dep as *const AtomicI32)).load(Ordering::Acquire) < 0;
-                // The task is the title's record of it: its rank at +0x24
-                // (read under the queue's lock; the title changes it under
-                // another, so a rank may be one step stale, never far).
-                let rank = ((task + 0x24) as *const u32).read_volatile();
-                s.job(task, addr, phase, base, ready, budgeted(rank, workers))
-            })
+                s.job(task, addr, phase, base, ready)
+            });
+            // The queue keeps the title's slots in its order; the tasks
+            // move between them ([`Identity`]). Queued slots are untouched:
+            // workers read a slot's task only after popping it, under this
+            // lock, and the title's rebalance (title+0x4DEB5A0, under the
+            // records' lock) only its ended flag, rank and block word.
+            let mut after = [0usize; CAP];
+            for (i, a) in after[..len].iter_mut().enumerate() {
+                *a = ring.entries[ring.slot(i)];
+            }
+            carry(&before[..len], &after[..len], |slot| identity(slot), |slot, t| set_identity(slot, t));
+            for (i, &slot) in before[..len].iter().enumerate() {
+                let at = ring.slot(i);
+                ring.entries[at] = slot;
+            }
+            promoted
         })
     }
+}
+
+/// # Safety
+/// `slot` is a live task record of the title's.
+unsafe fn identity(slot: usize) -> Identity {
+    // SAFETY: the caller's record; the offsets of [`Identity`].
+    unsafe {
+        Identity {
+            phase: ((slot) as *const usize).read(),
+            id: ((slot + 0x08) as *const u32).read(),
+            list: ((slot + 0x10) as *const usize).read(),
+            seq: ((slot + 0x2C) as *const u32).read(),
+        }
+    }
+}
+
+/// # Safety
+/// `slot` is a task record of the title's no worker holds.
+unsafe fn set_identity(slot: usize, t: Identity) {
+    // SAFETY: the caller's record; the offsets of [`Identity`].
+    unsafe {
+        ((slot) as *mut usize).write(t.phase);
+        ((slot + 0x08) as *mut u32).write(t.id);
+        ((slot + 0x10) as *mut usize).write(t.list);
+        ((slot + 0x2C) as *mut u32).write(t.seq);
+    }
+}
+
+/// The render thread's progress through a batch's slots in [`consume`]:
+/// the first task's place in the frame's order, and how many slots from
+/// the first it has marked and waited for.
+static BATCH: Mutex<(u32, usize)> = Mutex::new((0, 0));
+
+/// The render thread's call, slot by slot after a batch is queued, that
+/// marks the slot it waits on (title+0x55ACF10, on the block word) before
+/// waiting for the slot's event and submitting the slot's list.
+///
+/// Slot `i` must hold the batch's `i`-th task when its list is submitted.
+/// Tasks moved between queued slots, so it is found among the ended slots:
+/// slots are marked, waited for and their events set again (for the title's
+/// own wait that follows) in slot order, as the title waits, from the first
+/// not yet waited until the task is in one of them; then it and slot `i`'s
+/// task (both ended, so no worker holds either) trade slots. With no task
+/// moved this is the title's own mark and wait.
+extern "system" fn consume(word: usize) -> u64 {
+    let base = image();
+    let head = base + POOLS + 0x28;
+    // SAFETY: the verified callee at this site, on the block word it gets.
+    let mark: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(base + MARK) };
+    // SAFETY: the title's WaitForSingleObject(INFINITE) wrapper.
+    let wait: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(base + WAIT) };
+    let Some(i) = word.checked_sub(head).map(|d| d / 0x30).filter(|&i| i < RECORDS) else {
+        return mark(word);
+    };
+    let record = |k: usize| base + POOLS + k * 0x30;
+    let mut batch = BATCH.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the batch's records, 0x30 bytes from title+0x9C3BE60, their
+    // count at title+0x9C3D7E0, which the render thread set queueing them.
+    // Queued slots' tasks change only under the queue's lock, taken here to
+    // read them; an ended slot's task no longer changes.
+    unsafe {
+        let count = ((base + POOL_COUNT) as *const u32).read().min(RECORDS as u32) as usize;
+        if i == 0 {
+            lock(base + QUEUE);
+            let seq = (0..count).map(|k| identity(record(k)).seq).min().unwrap_or(0);
+            // SAFETY: the title's unlock of the queue it was just locked by.
+            let unlock: extern "system" fn(usize) -> usize = std::mem::transmute(base + UNLOCK);
+            unlock(base + QUEUE);
+            *batch = (seq, 0);
+        }
+        let (first, waited) = &mut *batch;
+        settle(
+            i,
+            count,
+            *first,
+            waited,
+            |k| identity(record(k)),
+            |k, t| set_identity(record(k), t),
+            |k| {
+                mark(record(k) + 0x28);
+                let event = ((record(k) + 0x18) as *const usize).read();
+                wait(event);
+                // Set again for the title's own wait on it.
+                wake(event);
+            },
+        );
+    }
+    0
 }
 
 extern "system" fn batch_lock(mutex: usize) -> usize {
@@ -597,6 +716,7 @@ mod tests {
             (0x043C_3B41, 0x00AD_7AFA),
             (0x043C_42AC, 0x00AD_738F),
             (0x043C_430F, 0x0000_005C),
+            (0x043C_3D4F, 0x011E_91BC),
             (0x015B_4B71, 0xFEDB_4EDA),
             (0x015B_5120, 0x03B1_7A4B),
             (0x015B_58AE, 0xFEDB_419D),

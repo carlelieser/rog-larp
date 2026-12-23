@@ -38,7 +38,6 @@ fn jobs(weights: &[u32]) -> Vec<Job> {
             task: i + 1,
             us,
             ready: true,
-            budgeted: true,
         })
         .collect()
 }
@@ -167,7 +166,7 @@ fn live_estimates_change_the_next_wave_without_promoting_waiting_water() {
         count: 6,
         write: 4,
     };
-    let job = |s: &State, task| s.job(task, task, phase(task), BASE, task != 11, true);
+    let job = |s: &State, task| s.job(task, task, phase(task), BASE, task != 11);
     let wave = |r: &Ring<'_>| {
         (0..r.count)
             .map(|i| r.entries[r.slot(i)])
@@ -204,7 +203,6 @@ fn late_pop_reserves_two_workers_and_never_looks_past_the_wave() {
             task,
             us: if task == 1 { 50 } else { 4000 },
             ready: true,
-            budgeted: true,
         }
     };
     for _ in 0..6 {
@@ -265,8 +263,20 @@ mod blocks {
         pub after: Option<usize>,
     }
 
+    /// How the scheduler's reorder is applied.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Order {
+        /// None: the title's own.
+        Title,
+        /// The queue itself reordered, each task in its own record.
+        Queue,
+        /// The tasks moved between the records, the queue in their order.
+        Slots,
+    }
+
+    /// A record's slot fields, as title+0x55CC030 and +0x4DEB5A0 keep them.
     #[derive(Clone, Copy, Default)]
-    struct Record {
+    struct Slot {
         rank: u32,
         blocks: u32,
         used: u32,
@@ -275,64 +285,87 @@ mod blocks {
         asleep: bool,
     }
 
-    /// Runs the batch; Some(ended in order) if every task ended, None where
-    /// every worker stood (asleep for a block, or on a dependency) with
-    /// nothing left to start.
-    pub fn run(tasks: &[Task], mut spares: u32, schedule: bool) -> Option<Vec<usize>> {
+    pub struct Run {
+        /// Tasks in the order workers began them.
+        pub began: Vec<usize>,
+        /// Tasks in the order the render thread submitted them, after
+        /// [`settle`] on each slot.
+        pub submitted: Vec<usize>,
+    }
+
+    /// Runs the batch; None where every worker stood (asleep for a block,
+    /// or on a dependency) with nothing left to start.
+    pub fn run(tasks: &[Task], mut spares: u32, order: Order) -> Option<Run> {
         let n = tasks.len();
-        let mut records = vec![Record::default(); n];
+        let mut slots = vec![Slot::default(); n];
         // Queueing (title+0x55CC030): the first ranks' budgets go into
         // the pool, each record is granted its rank's budget from it.
         let mut pool = 0u32;
-        for (i, r) in records.iter_mut().enumerate() {
+        for (i, r) in slots.iter_mut().enumerate() {
             pool += BUDGETS.get(i).copied().unwrap_or(0);
             r.rank = i as u32;
             r.blocks = BUDGETS.get(i).copied().unwrap_or(0).min(pool);
             pool -= r.blocks;
         }
+        // Each slot's task, as the record's identity fields hold it.
+        let mut ids: Vec<Identity> =
+            (0..n).map(|t| Identity { phase: t + 1, seq: t as u32, ..Identity::default() }).collect();
+        let mut ended = vec![false; n];
         let mut entries = [0usize; CAP];
         for i in 0..n {
             entries[1 + i] = i + 1;
         }
         let mut ring = Ring { entries: &mut entries, read: 0, count: n, write: n };
         let mut state = State::default();
-        let job = |records: &[Record], tasks: &[Task], task: usize| {
-            let i = task - 1;
-            Job {
-                task,
-                us: tasks[i].us,
-                ready: tasks[i].after.is_none_or(|a| records[a].ended),
-                budgeted: budgeted(records[i].rank, WORKERS),
+        let reorder = |state: &mut State, ring: &mut Ring<'_>, ids: &mut Vec<Identity>, ended: &[bool], batch: bool| {
+            if order == Order::Title {
+                return false;
             }
+            let job = |_: &State, slot: usize| {
+                let t = ids[slot - 1].seq as usize;
+                Job { task: slot, us: tasks[t].us, ready: tasks[t].after.is_none_or(|a| ended[a]) }
+            };
+            let len = ring.count;
+            let before: Vec<usize> = (0..len).map(|i| ring.entries[ring.slot(i)]).collect();
+            let promoted = state.reorder(ring, WORKERS, batch, job);
+            if order == Order::Slots {
+                let after: Vec<usize> = (0..len).map(|i| ring.entries[ring.slot(i)]).collect();
+                let snapshot = ids.clone();
+                carry(&before, &after, |slot| snapshot[slot - 1], |slot, t| ids[slot - 1] = t);
+                for (i, &slot) in before.iter().enumerate() {
+                    let at = ring.slot(i);
+                    ring.entries[at] = slot;
+                }
+            }
+            promoted
         };
-        if schedule {
-            let r = &records;
-            state.reorder(&mut ring, WORKERS, true, |_, t| job(r, tasks, t));
-        }
-        // Each worker: its task and whether the scheduler promoted it.
+        reorder(&mut state, &mut ring, &mut ids, &ended, true);
+        // Each worker: its slot and whether the scheduler promoted it.
         let mut workers: [Option<(usize, bool)>; WORKERS] = [None; WORKERS];
-        let mut ended = Vec::new();
-        while ended.len() < n {
+        let mut began = Vec::new();
+        let mut done = 0;
+        while done < n {
             let mut moved = false;
-            for w in &mut workers {
-                if w.is_some() || ring.count == 0 {
+            for w in 0..WORKERS {
+                if workers[w].is_some() || ring.count == 0 {
                     continue;
                 }
-                let r = &records;
-                let promoted = schedule && state.reorder(&mut ring, WORKERS, false, |_, t| job(r, tasks, t));
-                let task = ring.entries[ring.slot(0)];
+                let promoted = reorder(&mut state, &mut ring, &mut ids, &ended, false);
+                let slot = ring.entries[ring.slot(0)] - 1;
                 ring.read = (ring.read + 1) % CAP;
                 ring.count -= 1;
-                *w = Some((task - 1, promoted));
+                workers[w] = Some((slot, promoted));
+                began.push(ids[slot].seq as usize);
                 moved = true;
             }
-            for slot in 0..WORKERS {
-                let Some((i, promoted)) = workers[slot] else { continue };
-                if tasks[i].after.is_some_and(|a| !records[a].ended) || records[i].asleep {
+            for w in 0..WORKERS {
+                let Some((s, promoted)) = workers[w] else { continue };
+                let t = ids[s].seq as usize;
+                if tasks[t].after.is_some_and(|a| !ended[a]) || slots[s].asleep {
                     continue;
                 }
                 // One block a step: its own, then a spare, else asleep.
-                let r = &mut records[i];
+                let r = &mut slots[s];
                 if r.used < r.blocks {
                     r.used += 1;
                 } else if spares > 0 {
@@ -345,17 +378,16 @@ mod blocks {
                     continue;
                 }
                 moved = true;
-                if r.used < tasks[i].need {
+                if r.used < tasks[t].need {
                     continue;
                 }
                 // The end (title+0x4DEB5A0): what it left tops up every
-                // unended task queued after it, one rank nearer, to that
-                // rank's budget; borrowed blocks so covered go back to
-                // the spares; a sleeper gaining blocks or seeing spares
-                // wakes.
+                // unended slot after it, one rank nearer, to that rank's
+                // budget; borrowed blocks so covered go back to the spares;
+                // a sleeper gaining blocks or seeing spares wakes.
                 r.ended = true;
                 let mut left = r.blocks - r.used;
-                for later in &mut records[i + 1..] {
+                for later in &mut slots[s + 1..] {
                     if later.ended {
                         continue;
                     }
@@ -378,8 +410,9 @@ mod blocks {
                         later.asleep = false;
                     }
                 }
-                ended.push(i);
-                workers[slot] = None;
+                ended[t] = true;
+                done += 1;
+                workers[w] = None;
                 if promoted {
                     state.promoted = state.promoted.saturating_sub(1);
                 }
@@ -388,35 +421,87 @@ mod blocks {
                 return None;
             }
         }
-        Some(ended)
+        // The render thread, slot by slot (every slot has ended here).
+        let mut waited = 0;
+        let mut submitted = Vec::new();
+        for i in 0..n {
+            let snapshot = ids.clone();
+            settle(i, n, 0, &mut waited, |k| snapshot[k], |k, t| ids[k] = t, |_| {});
+            submitted.push(ids[i].seq as usize);
+        }
+        Some(Run { began, submitted })
     }
 }
 
-/// A producer at the head (rank 0, needing a few spares past its budget),
-/// seven tasks that wait for it, and far heavier ready tasks behind them
-/// that need spares only. In the title's order the producer runs first and
-/// all end. The scheduler hoisted the heavy far tasks: they drained the
-/// spares at ranks without a budget, the producer slept for a spare, its
-/// dependants stood on it, and nothing ended: the world-load stall.
-#[test]
-fn far_tasks_taken_ahead_never_starve_the_budgeted_ones() {
-    use blocks::*;
+fn stall_batch() -> Vec<blocks::Task> {
+    use blocks::Task;
+    // A producer at the head (rank 0, needing spares past its budget),
+    // seven tasks that wait for it, and heavier ready tasks behind them
+    // that need spares only from far ranks.
     let mut tasks = vec![Task { us: 2_000, need: 50, after: None }];
     tasks.extend((0..7).map(|_| Task { us: 500, need: 5, after: Some(0) }));
     tasks.extend((0..8).map(|_| Task { us: 3_000, need: 12, after: None }));
-    assert!(run(&tasks, 40, false).is_some(), "the title's own order ends");
-    let ended = run(&tasks, 40, true).expect("every task ends: none runs at an unbudgeted rank ahead of its turn");
-    assert_eq!(ended.len(), tasks.len());
-    assert_eq!(ended[0], 0, "the producer ends first");
+    tasks
+}
+
+/// Reordering the queue itself ran the heavy far tasks at ranks without a
+/// budget: they drained the spares, the producer slept for one, its
+/// dependants stood on it and nothing ended: the world-load stall. Moving
+/// the tasks between the records instead runs them early in the head
+/// slots with those slots' budgets, and every task ends.
+#[test]
+fn far_tasks_taken_ahead_never_starve_the_budgeted_ones() {
+    use blocks::*;
+    let tasks = stall_batch();
+    assert!(run(&tasks, 40, Order::Title).is_some(), "the title's own order ends");
+    assert!(run(&tasks, 40, Order::Queue).is_none(), "the queue reordered stalls");
+    let slots = run(&tasks, 40, Order::Slots).expect("every task ends: each runs in a slot of its turn");
+    let title = run(&tasks, 40, Order::Title).unwrap();
+    assert_eq!(&title.began[..WORKERS], &[0, 1, 2, 3, 4, 5, 6, 7]);
+    // The heavy ready ones begin first, as the scheduler ordered them.
+    assert!(slots.began[..WORKERS - 2].iter().all(|&t| t >= 8), "{:?}", slots.began);
+    // And the render thread still submits in the frame's order.
+    assert_eq!(slots.submitted, (0..tasks.len()).collect::<Vec<_>>());
 }
 
 #[test]
-fn only_budgeted_ranks_may_be_taken_ahead() {
-    assert!(budgeted(0, 8) && budgeted(7, 8));
-    assert!(!budgeted(8, 8) && !budgeted(37, 8));
-    // Among budgeted tasks the heaviest ready one still goes first.
-    let mut jobs = jobs(&[500, 4_000, 9_000]);
-    jobs[2].budgeted = false;
-    assert!(pick(&mut jobs[..]));
-    assert_eq!(order(&jobs), [2, 1, 3]);
+fn carry_moves_tasks_and_keeps_the_slots() {
+    let mut ids: Vec<Identity> = (0..5).map(|t| Identity { phase: 100 + t, id: t as u32, list: 0, seq: t as u32 }).collect();
+    let snapshot = ids.clone();
+    // Slots 1..=4 queued (0 popped); the reorder put slot 4 first.
+    assert!(carry(&[1, 2, 3, 4], &[4, 1, 2, 3], |s| snapshot[s], |s, t| ids[s] = t));
+    assert_eq!(ids.iter().map(|t| t.seq).collect::<Vec<_>>(), [0, 4, 1, 2, 3]);
+    assert_eq!(ids[1].phase, 104);
+    let snapshot = ids.clone();
+    assert!(!carry(&[1, 2], &[1, 2], |s| snapshot[s], |s, t| ids[s] = t));
+}
+
+#[test]
+fn settle_waits_in_slot_order_and_trades_only_ended_slots() {
+    // Tasks 0..6 of a batch starting at 20 in the frame's order; the
+    // scheduler ran task 5 in slot 0 and task 0 in slot 3.
+    let order = [5u32, 1, 2, 0, 4, 3];
+    let mut ids: Vec<Identity> =
+        order.iter().map(|&t| Identity { phase: t as usize + 1, id: t, list: 1000 + t as usize, seq: 20 + t }).collect();
+    let mut waited = 0;
+    let mut waits = Vec::new();
+    for i in 0..ids.len() {
+        let mut live = ids.clone();
+        settle(i, order.len(), 20, &mut waited, |k| ids[k], |k, t| live[k] = t, |k| waits.push(k));
+        ids = live;
+        assert_eq!(ids[i].seq, 20 + i as u32);
+        assert_eq!(ids[i].list, 1000 + i);
+        // Never a slot not yet waited for.
+        assert!(waited > i);
+    }
+    assert_eq!(waits, [0, 1, 2, 3, 4, 5]);
+    // Untouched order: one wait per slot, as the title does.
+    let mut ids: Vec<Identity> = (0..4).map(|t| Identity { seq: t, ..Identity::default() }).collect();
+    let (mut waited, mut waits) = (0, Vec::new());
+    for i in 0..4 {
+        let snapshot = ids.clone();
+        settle(i, 4, 0, &mut waited, |k| snapshot[k], |k, t| ids[k] = t, |k| waits.push(k));
+        assert_eq!(waited, i + 1);
+    }
+    assert_eq!(waits, [0, 1, 2, 3]);
 }
