@@ -1279,7 +1279,11 @@ fn forms(
             let tracked = resource::track(p, &native.layout, native.stage, Some(&exact))?;
             #[cfg(test)]
             WIDENED.set(wide.len());
-            return emit_program(c, hash, native, p, &exact, io, &tracked).map(|(shader, _)| shader);
+            let made = emit_program(c, hash, native, p, &exact, io, &tracked);
+            if matches!(&made, Ok((_, wave)) if *wave != Some(64)) {
+                FORM.set("wide structure");
+            }
+            return made.map(|(shader, _)| shader);
         }
     }
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
@@ -1293,6 +1297,7 @@ fn forms(
     {
         let local = lower::with_local_waves(|| emit_program(c, hash, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
+            FORM.set("local waves of the idiom");
             return local.map(|(shader, _)| shader);
         }
     }
@@ -1328,6 +1333,7 @@ fn forms(
         if !wide.is_empty() && wide.iter().all(|&b| st.wave_any[b].is_some()) {
             let (shader, wave) = widen_with(c, hash, native, p, false, wide, Some((st, io, res)))?;
             if !(native.wave64 && host_uses_wave32() && wave == Some(64)) {
+                FORM.set("mode widened");
                 return Ok(shader);
             }
         }
