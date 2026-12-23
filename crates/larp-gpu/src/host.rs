@@ -11770,8 +11770,15 @@ struct Deferred {
     /// pipeline cannot suppress [`HostList::used_pipeline`] in hang reports.
     bound_pipelines: FastSet<usize>,
     /// Host copies whose card buffer is the layer's that the list's commands
-    /// read or write, each once, by pointer ([`HostList::hold_copy`]).
-    copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// read or write, each once, by pointer ([`HostList::hold_copy`]). Each
+    /// is kept alive by one of `thread_holds` (or `loose_holds`).
+    copies_held: FastSet<usize>,
+    /// The holds of the recording threads' frames the list's holds are in
+    /// ([`ThreadHolds`]), each once.
+    thread_holds: Vec<std::sync::Arc<ThreadHolds>>,
+    /// Copies held by the list itself: by a thread with its thread-locals
+    /// gone (ending).
+    loose_holds: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// GPU-owned copies acquired while appending this execution's heap reads.
     /// A late submission moves the list, including these holds, into Flight.
     refresh_holds: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
@@ -11858,6 +11865,8 @@ impl Deferred {
             kept_ids,
             bound_pipelines,
             copies_held,
+            thread_holds,
+            loose_holds,
             refresh_holds,
             held,
             buffer_reads,
@@ -11889,6 +11898,8 @@ impl Deferred {
         kept_ids.reuse();
         bound_pipelines.reuse();
         copies_held.reuse();
+        thread_holds.clear();
+        loose_holds.reuse();
         refresh_holds.reuse();
         held.reuse();
         buffer_reads.reuse();
@@ -12029,6 +12040,80 @@ impl Drop for SentObjects {
                 }
             });
         }
+    }
+}
+
+/// The copies a recording thread's lists held in one frame
+/// ([`HostList::hold_copy`]), each once, with a reference of its own: a
+/// list holds this (once) instead of a reference to each copy it holds, so
+/// the copies live until every list that held them is reset, as before.
+///
+/// A list held a reference to each copy whose card buffer is the layer's
+/// that it used: the same few copies (the fed heap's, the targets' memory)
+/// had their counts raised by every recording thread for every list, and
+/// lowered again for each at the list's reset, on one line of memory all
+/// threads wrote (0.88 ms a frame of the resets alone, d31-on1). Now a
+/// copy's count is raised once per thread and frame, and a list's first
+/// hold of a copy is an insert in its thread's map, which only that thread
+/// writes.
+///
+/// A list holds every `ThreadHolds` its holds went into. What one keeps
+/// goes when its last list is reset and its thread has gone on to another
+/// frame (the thread keeps only a weak reference to its current one).
+pub(crate) struct ThreadHolds {
+    /// The frame (`crate::queue::presented`) and thread it is for.
+    frame: u64,
+    thread: usize,
+    copies: Mutex<FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>>,
+}
+
+thread_local! {
+    /// This thread's [`ThreadHolds`] of its current frame, while a list
+    /// holds it.
+    static THREAD_HOLDS: std::cell::RefCell<std::sync::Weak<ThreadHolds>> =
+        const { std::cell::RefCell::new(std::sync::Weak::new()) };
+}
+
+impl ThreadHolds {
+    /// The thread's mark: the address of its thread-local.
+    fn this_thread() -> Option<usize> {
+        THREAD_HOLDS.try_with(|t| std::ptr::from_ref(t) as usize).ok()
+    }
+
+    /// Holds `shadow` for the list whose `deferred` this is, by this
+    /// thread's holds of the frame.
+    fn hold(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        let Some(thread) = Self::this_thread() else {
+            deferred.loose_holds.push(shadow.clone());
+            return;
+        };
+        let frame = crate::queue::presented();
+        // The list's last one, nearly always this thread's of this frame.
+        let found = deferred.thread_holds.iter().rposition(|h| h.frame == frame && h.thread == thread);
+        let at = match found {
+            Some(at) => at,
+            None => {
+                let h = THREAD_HOLDS.with(|t| {
+                    let mut t = t.borrow_mut();
+                    match t.upgrade().filter(|h| h.frame == frame) {
+                        Some(h) => h,
+                        None => {
+                            let h = std::sync::Arc::new(ThreadHolds { frame, thread, copies: Mutex::default() });
+                            *t = std::sync::Arc::downgrade(&h);
+                            h
+                        }
+                    }
+                });
+                deferred.thread_holds.push(h);
+                deferred.thread_holds.len() - 1
+            }
+        };
+        deferred.thread_holds[at]
+            .copies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(std::sync::Arc::as_ptr(shadow) as usize)
+            .or_insert_with(|| shadow.clone());
     }
 }
 
@@ -12667,7 +12752,7 @@ impl Touch {
                         _ => {}
                     }
                 }
-                for &key in deferred.copies_held.keys().chain(deferred.refresh_holds.keys()) {
+                for &key in deferred.copies_held.iter().chain(deferred.refresh_holds.keys()) {
                     t.held.insert(key);
                 }
             }
@@ -22062,16 +22147,23 @@ impl HostList {
             // Only recording holds may populate held_lately. A replay pointer
             // there could outlive its Arc and mask a later allocation.
             let replay = deferred.rebound_from.is_some();
-            if replay && deferred.copies_held.contains_key(&copy) {
+            if replay && deferred.copies_held.contains(&copy) {
                 return false;
             }
-            let holds = if replay { &mut deferred.refresh_holds } else { &mut deferred.copies_held };
-            let first = match holds.entry(copy) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(shadow.clone());
-                    true
+            let first = if replay {
+                match deferred.refresh_holds.entry(copy) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(shadow.clone());
+                        true
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => false,
                 }
-                std::collections::hash_map::Entry::Occupied(_) => false,
+            } else {
+                let first = deferred.copies_held.insert(copy);
+                if first {
+                    ThreadHolds::hold(&mut deferred, shadow);
+                }
+                first
             };
             if !replay {
                 lately.store(copy, Ordering::Relaxed);
@@ -22092,7 +22184,7 @@ impl HostList {
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let deferred = self.deferred();
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        deferred.copies_held.contains_key(&key) || deferred.refresh_holds.contains_key(&key)
+        deferred.copies_held.contains(&key) || deferred.refresh_holds.contains_key(&key)
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -33513,6 +33605,36 @@ mod held_lately_tests {
         assert!(later_copies_win(std::iter::empty()).is_empty());
     }
 
+    /// Lists of one thread and frame hold a copy by one reference of their
+    /// thread's: it lives until the last of them is reset, and no longer.
+    #[test]
+    fn lists_of_a_thread_hold_a_copy_once_until_the_last_is_reset() {
+        let copies = copies(3);
+        let c = &copies[0];
+        let alone = std::sync::Arc::strong_count(c);
+        let others = [1, 2].map(|i| std::sync::Arc::strong_count(&copies[i]));
+        let (a, _log) = mock_host_list();
+        let (b, _log2) = mock_host_list();
+        assert!(a.hold_copy(c));
+        assert!(b.hold_copy(c));
+        assert!(a.hold_copy(&copies[1]));
+        assert_eq!(std::sync::Arc::strong_count(c), alone + 1, "one reference for both lists");
+        assert_eq!(a.deferred().thread_holds.len(), 1);
+        let mut evicted = Default::default();
+        a.clear(&mut evicted);
+        assert_eq!(std::sync::Arc::strong_count(c), alone + 1, "the other list still holds it");
+        assert!(a.hold_copy(c), "a first hold again after the reset");
+        a.clear(&mut evicted);
+        b.clear(&mut evicted);
+        drop(evicted);
+        assert_eq!(std::sync::Arc::strong_count(c), alone, "let go with the last list");
+        assert_eq!(std::sync::Arc::strong_count(&copies[1]), others[0]);
+        let (d, _log3) = mock_host_list();
+        assert!(d.hold_copy(&copies[2]));
+        drop(d);
+        assert_eq!(std::sync::Arc::strong_count(&copies[2]), others[1], "let go with a list dropped unreset");
+    }
+
     /// A place names a copy only while the list holds it: the copy cannot
     /// be freed and its address reused by another while named.
     #[test]
@@ -33524,7 +33646,7 @@ mod held_lately_tests {
             let deferred = list.deferred();
             for p in &list.held_lately {
                 let named = p.load(std::sync::atomic::Ordering::Relaxed);
-                assert!(named == 0 || deferred.copies_held.contains_key(&named));
+                assert!(named == 0 || deferred.copies_held.contains(&named));
             }
         }
     }
