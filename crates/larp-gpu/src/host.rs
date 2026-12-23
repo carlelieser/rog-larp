@@ -12138,16 +12138,33 @@ impl Drop for Deferred {
     }
 }
 
-/// Of uploads in order, each into a texture (by key) of whole subresources
-/// (index, footprint): for each copy, whether it is wanted, that is, no
-/// later upload copies into the same subresource of the same texture.
+/// Of uploads in order, each into a texture (by key) of subresources (index,
+/// footprint, each copied from the texture's origin with no box): for each
+/// copy, whether it is wanted, that is, no later copy into the same
+/// subresource of the same texture writes all it writes (a footprint as
+/// wide, high and deep). With nothing reading the texture between them, the
+/// copies wanted give what all of them in order give.
 fn later_copies_win<'a>(
     uploads: impl DoubleEndedIterator<Item = (usize, &'a [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)])>,
 ) -> Vec<Vec<bool>> {
-    let mut seen: FastSet<(usize, u32)> = FastSet::default();
+    let extent = |f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| (f.Footprint.Width, f.Footprint.Height, f.Footprint.Depth);
+    // Of each subresource, the extents of the copies after the one looked at.
+    let mut later: FastMap<(usize, u32), Vec<(u32, u32, u32)>> = FastMap::default();
     let mut wanted: Vec<Vec<bool>> = uploads
         .rev()
-        .map(|(texture, copies)| copies.iter().rev().map(|&(sub, _)| seen.insert((texture, sub))).collect::<Vec<_>>())
+        .map(|(texture, copies)| {
+            copies
+                .iter()
+                .rev()
+                .map(|(sub, f)| {
+                    let (w, h, d) = extent(f);
+                    let after = later.entry((texture, *sub)).or_default();
+                    let covered = after.iter().any(|&(lw, lh, ld)| lw >= w && lh >= h && ld >= d);
+                    after.push((w, h, d));
+                    !covered
+                })
+                .collect::<Vec<_>>()
+        })
         .collect();
     wanted.reverse();
     for w in &mut wanted {
@@ -16245,10 +16262,22 @@ impl Host {
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
-                for upload in &drained.uploads {
-                    let Some((buffer, copies)) = upload.copies() else { continue };
-                    let Some(texture) = upload.hosted.made() else { continue };
-                    for (subresource, footprint) in copies {
+                // A subresource a later upload of the drain copies all of
+                // again is not copied by an earlier one: nothing reads the
+                // texture between the copies, which run back to back here
+                // between the barriers into and out of the copy state.
+                let copies: Vec<_> = drained
+                    .uploads
+                    .iter()
+                    .map(|upload| upload.copies().zip(upload.hosted.made()))
+                    .collect();
+                let wanted = later_copies_win(copies.iter().map(|c| match c {
+                    Some(((_, copies), hosted)) => (hosted.as_raw() as usize, copies.as_slice()),
+                    None => (0, &[][..]),
+                }));
+                for (c, wanted) in copies.into_iter().zip(&wanted) {
+                    let Some(((buffer, copies), texture)) = c else { continue };
+                    for ((subresource, footprint), _) in copies.into_iter().zip(wanted).filter(|(_, w)| **w) {
                         let to = D3D12_TEXTURE_COPY_LOCATION {
                             pResource: std::mem::transmute_copy(texture),
                             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -33750,6 +33779,17 @@ mod held_lately_tests {
         let other = [(0, f)];
         let wanted = later_copies_win([(1, &a[..]), (2, &other[..]), (1, &b[..])].into_iter());
         assert_eq!(wanted, [vec![true, false, false], vec![true], vec![true, true]]);
+        // A later copy that writes less of the subresource leaves the earlier one.
+        let mut small = f;
+        small.Footprint.Width = 4;
+        let mut big = f;
+        big.Footprint.Width = 8;
+        let first = [(0, big)];
+        let second = [(0, small)];
+        let wanted = later_copies_win([(1, &first[..]), (1, &second[..])].into_iter());
+        assert_eq!(wanted, [vec![true], vec![true]]);
+        let wanted = later_copies_win([(1, &second[..]), (1, &first[..])].into_iter());
+        assert_eq!(wanted, [vec![false], vec![true]]);
         assert!(later_copies_win(std::iter::empty()).is_empty());
     }
 
