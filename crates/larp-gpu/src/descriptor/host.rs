@@ -2469,10 +2469,19 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            use windows::core::Interface;
+            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let same = matches!((&*kept, &resource), (Some(k), Some(r)) if k.as_raw() == r.as_raw());
+            let old = std::mem::replace(&mut *kept, resource);
+            drop(kept);
             // A running submission may still read the old resource through
-            // this slot.
-            if let Some(old) = old {
+            // this slot. The same resource made again in it is still held
+            // by the slot: its old reference goes here, with no retirement
+            // (a pass through the submission window's locks and, with a
+            // submission running, an allocation, for nothing let go).
+            if let Some(old) = old
+                && !same
+            {
                 crate::host::retire_reference(old);
             }
         }
