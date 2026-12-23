@@ -50,7 +50,7 @@
 //! a replacement with none ready waits for the next reset.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -178,7 +178,7 @@ impl Home<Arc<Pooled>> {
     fn let_go_idle(&self, kind: usize, frame: u64, free_count: &AtomicUsize) {
         let gone = {
             let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = by_kind[kind].first().is_some_and(|p| lock(p).frame + IDLE_FRAMES < frame);
+            let idle = by_kind[kind].first().is_some_and(|p| p.state.frame.load(Relaxed) + IDLE_FRAMES < frame);
             if !idle {
                 return;
             }
@@ -198,7 +198,7 @@ struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
     home: Weak<Home<Arc<Pooled>>>,
-    state: Mutex<State>,
+    state: State,
     /// Its resets since it was made ([`REFRESH_AFTER`]).
     resets: AtomicU64,
     /// Lists opened on it since its last reset, and the command buffers the
@@ -296,24 +296,81 @@ impl Drop for Buffers {
 }
 
 // SAFETY: D3D12 allocators may be used from any thread; every use of this
-// one (a list opened on it, its reset) is claimed under `state` first, so
-// two threads never use it at once.
+// one (a list opened on it, its reset) is claimed in `state` first (one
+// atomic update, acquiring what the last let go released), so two threads
+// never use it at once.
 unsafe impl Send for Pooled {}
 // SAFETY: as above.
 unsafe impl Sync for Pooled {}
 
+/// Who holds an allocator: its leases, whether one of their lists is
+/// recording, whether a thread has it; one word, each change one atomic
+/// update (the leases of every list reset take and give it back, so a lock
+/// per change was a lock per list), and the last frame a list was opened on
+/// it, for the counts.
 #[derive(Default)]
 struct State {
-    /// Leases out: lists recorded from it since its reset whose recording
-    /// is not done with.
-    leases: u32,
-    /// One of those lists is recording.
-    recording: bool,
-    /// In a thread's allocators for the frame ([`Taken`]): lists may still
-    /// be opened on it.
-    taken: bool,
+    /// [`LEASES`]: leases out: lists recorded from it since its reset whose
+    /// recording is not done with. [`RECORDING`]: one of those lists is
+    /// recording. [`BY_THREAD`]: in a thread's allocators for the frame
+    /// ([`Taken`]): lists may still be opened on it.
+    word: AtomicU64,
     /// The last frame a list was opened on it, for the counts.
-    frame: u64,
+    frame: AtomicU64,
+}
+
+/// [`State::word`]'s lease count.
+const LEASES: u64 = u32::MAX as u64;
+/// [`State::word`]: a list on it is recording.
+const RECORDING: u64 = 1 << 32;
+/// [`State::word`]: a thread holds it.
+const BY_THREAD: u64 = 1 << 33;
+
+impl State {
+    fn new(taken: bool, frame: u64) -> State {
+        State { word: AtomicU64::new(if taken { BY_THREAD } else { 0 }), frame: AtomicU64::new(frame) }
+    }
+
+    /// The word now.
+    fn now(&self) -> u64 {
+        self.word.load(Acquire)
+    }
+
+    fn set_taken(&self, taken: bool) {
+        if taken {
+            self.word.fetch_or(BY_THREAD, AcqRel);
+        } else {
+            self.word.fetch_and(!BY_THREAD, AcqRel);
+        }
+    }
+
+    /// No longer taken: whether no lease is out either (to be let go).
+    fn let_go(&self) -> bool {
+        self.word.fetch_and(!BY_THREAD, AcqRel) & LEASES == 0
+    }
+
+    /// The recording list was closed.
+    fn closed(&self) {
+        self.word.fetch_and(!RECORDING, AcqRel);
+    }
+
+    /// A lease comes back (`recording`: its list had not been closed):
+    /// whether that leaves none out and no thread holding it.
+    fn returned(&self, recording: bool) -> bool {
+        let drop_bits = 1 + if recording { RECORDING } else { 0 };
+        let before = self.word.fetch_sub(drop_bits, AcqRel);
+        debug_assert!(before & LEASES != 0, "a lease came back that was not out");
+        debug_assert!(!recording || before & RECORDING != 0);
+        let after = before - drop_bits;
+        after & LEASES == 0 && after & BY_THREAD == 0
+    }
+
+    /// A list claims it to record on: none other is recording.
+    fn claim(&self) -> bool {
+        self.word
+            .fetch_update(AcqRel, Acquire, |w| (w & RECORDING == 0).then(|| (w | RECORDING) + 1))
+            .is_ok()
+    }
 }
 
 impl Drop for Pooled {
@@ -338,27 +395,17 @@ impl Lease {
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
-            lock(&self.pooled).recording = false;
+            self.pooled.state.closed();
         }
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = lock(&self.pooled);
-        if *self.recording.get_mut() {
-            state.recording = false;
-        }
-        state.leases -= 1;
-        if state.leases == 0 && !state.taken {
-            drop(state);
+        if self.pooled.state.returned(*self.recording.get_mut()) {
             free_later(self.pooled.clone());
         }
     }
-}
-
-fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
-    pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// [`free`] on the jobs thread (`crate::releaser::run_soon`), not this one:
@@ -448,9 +495,7 @@ static HELD_AT_FREE: AtomicU64 = AtomicU64::new(0);
 /// recorded from it, which is what both its reset and its release need.)
 fn free(pooled: Arc<Pooled>) {
     {
-        let state = lock(&pooled);
-        if state.leases != 0 || state.recording || state.taken {
-            drop(state);
+        if pooled.state.now() & (LEASES | RECORDING | BY_THREAD) != 0 {
             HELD_AT_FREE.fetch_add(1, Relaxed);
             tracing::error!("a command allocator was let go while a list or a thread still held it: not reset");
             return;
@@ -484,7 +529,7 @@ fn free(pooled: Arc<Pooled>) {
             kind,
             home: pooled.home.clone(),
             // Unused so far, as of now (not let go idle at once).
-            state: Mutex::new(State { frame: crate::queue::presented(), ..State::default() }),
+            state: State::new(false, crate::queue::presented()),
             resets: AtomicU64::new(0),
             buffers: Buffers::warmed(spare.recycled),
             replacement_asked: AtomicBool::new(false),
@@ -895,7 +940,7 @@ mod tests {
                 allocator,
                 kind: DIRECT,
                 home: Arc::downgrade(home),
-                state: std::sync::Mutex::new(super::State { taken: true, ..super::State::default() }),
+                state: super::State::new(true, 0),
                 resets: std::sync::atomic::AtomicU64::new(0),
                 buffers: super::Buffers::default(),
                 replacement_asked: std::sync::atomic::AtomicBool::new(false),
@@ -961,12 +1006,12 @@ mod tests {
         assert_eq!(first.resets.load(Relaxed), 0, "pending");
         // A ready one in the pool is taken, the pending one left alone.
         let other = d.pooled(&home);
-        lock_state(&other).taken = false;
+        other.state.set_taken(false);
         assert!(home.keep(DIRECT, other.clone(), false, &AtomicUsize::new(0)).is_none());
         let got = super::kept(DIRECT, &home).expect("the ready one");
         assert!(Arc::ptr_eq(&got, &other));
         assert_eq!(first.resets.load(Relaxed), 0, "still pending");
-        lock_state(&got).taken = true;
+        got.state.set_taken(true);
         let lease = open(&got, &list);
         // SAFETY: the list is recording.
         unsafe { list.Close() }.expect("closed");
@@ -976,7 +1021,7 @@ mod tests {
         let back = super::kept(DIRECT, &home).expect("the pending one, reset");
         assert!(Arc::ptr_eq(&back, &first));
         assert_eq!(first.resets.load(Relaxed), 1, "reset once");
-        lock_state(&back).taken = true;
+        back.state.set_taken(true);
         let lease = open(&back, &list);
         // SAFETY: the list is recording.
         unsafe { list.Close() }.expect("closed");
@@ -988,9 +1033,6 @@ mod tests {
         drop(lease);
     }
 
-    fn lock_state(p: &super::Pooled) -> std::sync::MutexGuard<'_, super::State> {
-        super::lock(p)
-    }
 
     /// Lists recorded on a thread's allocators while their leases come back
     /// on other threads and the frame turns: no reset runs while a list is
@@ -1037,13 +1079,13 @@ mod tests {
             }
             let list = &lists[round % lists.len()];
             // As `open_with`: one of the thread's, its pool's, or a new one.
-            let p = if let Some(p) = taken.by_kind[DIRECT].iter().find(|p| !lock_state(p).recording).cloned() {
+            let p = if let Some(p) = taken.by_kind[DIRECT].iter().find(|p| p.state.now() & super::RECORDING == 0).cloned() {
                 p
             } else {
                 let p = match super::kept(DIRECT, &home) {
                     Some(p) => {
                         assert!(p.resets.load(Relaxed) > 0, "pooled only after its reset");
-                        lock_state(&p).taken = true;
+                        p.state.set_taken(true);
                         p
                     }
                     None => {
@@ -1152,7 +1194,7 @@ mod tests {
                 allocator: make(),
                 kind: DIRECT,
                 home: Arc::downgrade(&home),
-                state: Mutex::new(State { frame, ..State::default() }),
+                state: State::new(false, frame),
                 resets: AtomicU64::new(0),
                 buffers: super::Buffers::default(),
                 replacement_asked: std::sync::atomic::AtomicBool::new(false),
@@ -1221,7 +1263,7 @@ mod tests {
     fn lock_frame(home: &Home<Arc<super::Pooled>>, frame: u64) {
         let by_kind = home.by_kind.lock().unwrap();
         for p in &by_kind[DIRECT] {
-            super::lock(p).frame = frame;
+            p.state.frame.store(frame, Relaxed);
         }
     }
 
@@ -1303,10 +1345,7 @@ impl Taken {
     fn let_go(&mut self) {
         for kind in &mut self.by_kind {
             drain_preserving_capacity(kind, |pooled| {
-                let mut state = lock(&pooled);
-                state.taken = false;
-                if state.leases == 0 {
-                    drop(state);
+                if pooled.state.let_go() {
                     free_later(pooled);
                 }
             });
@@ -1384,14 +1423,10 @@ fn open_with<T>(
 
 /// Claims `pooled` for a list to record on, if none is recording on it.
 fn claim(pooled: &Pooled, frame: u64) -> bool {
-    let mut state = lock(pooled);
-    if state.recording {
+    if !pooled.state.claim() {
         return false;
     }
-    state.recording = true;
-    state.leases += 1;
-    if state.frame != frame {
-        state.frame = frame;
+    if pooled.state.frame.swap(frame, Relaxed) != frame {
         COUNTS[USED].fetch_add(1, Relaxed);
     }
     true
@@ -1427,7 +1462,7 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
                 allocator,
                 kind,
                 home: home.map(Arc::downgrade).unwrap_or_default(),
-                state: Mutex::default(),
+                state: State::default(),
                 resets: AtomicU64::new(0),
                 buffers: Buffers::warmed(recycled),
                 replacement_asked: AtomicBool::new(false),
@@ -1435,7 +1470,7 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
             })
         }
     };
-    lock(&pooled).taken = taken;
+    pooled.state.set_taken(taken);
     Ok(pooled)
 }
 
@@ -1538,4 +1573,58 @@ pub(crate) fn line() -> String {
         BUFFERS_HELD.load(Relaxed),
         BUFFERS_WAITING.load(Relaxed)
     )
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::{LEASES, RECORDING, State, BY_THREAD};
+
+    #[test]
+    fn a_claim_takes_a_lease_and_waits_for_the_close() {
+        let s = State::new(true, 0);
+        assert!(s.claim());
+        assert!(!s.claim(), "one list records on it at a time");
+        s.closed();
+        assert!(s.claim(), "closed, it takes another list");
+        assert_eq!(s.now() & LEASES, 2);
+        assert!(!s.returned(true), "a lease is still out");
+        assert!(!s.returned(false), "taken by its thread");
+        assert_eq!(s.now(), BY_THREAD);
+        assert!(s.let_go(), "no lease out: let go");
+        assert_eq!(s.now(), 0);
+    }
+
+    #[test]
+    fn the_last_lease_lets_go_of_one_no_thread_holds() {
+        let s = State::new(true, 0);
+        assert!(s.claim());
+        assert!(!s.let_go(), "a lease is out");
+        assert_eq!(s.now(), RECORDING | 1);
+        assert!(s.returned(true));
+        assert_eq!(s.now(), 0);
+    }
+
+    #[test]
+    fn a_lease_coming_back_while_its_thread_lets_go_frees_once() {
+        for _ in 0..2000 {
+            let s = State::new(true, 0);
+            assert!(s.claim());
+            s.closed();
+            let frees = std::sync::atomic::AtomicU32::new(0);
+            std::thread::scope(|t| {
+                t.spawn(|| {
+                    if s.returned(false) {
+                        frees.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+                t.spawn(|| {
+                    if s.let_go() {
+                        frees.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            });
+            assert_eq!(frees.into_inner(), 1);
+            assert_eq!(s.now(), 0);
+        }
+    }
 }
