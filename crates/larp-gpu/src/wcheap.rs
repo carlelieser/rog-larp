@@ -774,7 +774,8 @@ pub fn unlocking(lock: Lock) {
     if let Some(object) = lock_object_any(&lock) {
         if object.in_class() {
             crate::bufobj::lock_closing(&object);
-            let how = crate::shadow::object_written(&object);
+            let part = crate::shadow::Whole::locked(object.start, object.len, lock.ptr, lock.size);
+            let how = crate::shadow::object_written(&object, part);
             crate::bufobj::closed(&object, how);
             return;
         }
@@ -807,7 +808,8 @@ pub fn unlocking(lock: Lock) {
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
     if seen.is_some() && is_taken(&resource) {
-        let now = crate::shadow::taken_written(resource.memory as u64);
+        let part = crate::shadow::Whole::locked(resource.memory, resource.len, lock.ptr, lock.size);
+        let now = crate::shadow::taken_written(resource.memory as u64, part);
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
         {
