@@ -3389,6 +3389,12 @@ impl Module {
                     {
                         true
                     }
+                    // A read of one of the host's own tables (a descriptor's entry in the
+                    // stage's lists, say): the same wherever it runs, since the program
+                    // writes none of them, and a raw read faults nowhere.
+                    name if name.starts_with("rawBufferLoad") => {
+                        self.fixed_read(i, false, &self.fixed_funcs())
+                    }
                     // `IMax`, `IMin`, `UMax`, `UMin` (37-40): the clamps of
                     // a heap index.
                     "binary.i32" => args
@@ -10956,6 +10962,73 @@ mod tests {
         }
         // The second copy of the row read, sum, clamp, handle, annotation.
         assert_eq!(written(&m), before - 5);
+        m.write();
+    }
+
+    /// The same descriptor's entry read from the stage's lists in two branches (the
+    /// console loads the descriptor once above them): one read, clamp and handle, above.
+    /// A read of a title's buffer stays where it is.
+    #[test]
+    fn hoist_lifts_list_reads_of_sibling_handles() {
+        let Diamond {
+            k: Kit {
+                mut m,
+                b: entry,
+                writes,
+                ..
+            },
+            x,
+            then,
+            other,
+            ..
+        } = diamond();
+        let h = heap_fns(&mut m);
+        let (i8t, i32t, i1t) = (m.int(8), m.int(32), m.int(1));
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let fb = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+        m.ptr(fb);
+        let binding = m.function("dx.op.createHandleFromBinding", fb, Some(Attr::ReadNone), false);
+        let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let fl = m.func_ty(res_ret, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(fl);
+        let load = m.function("dx.op.rawBufferLoad.i32", fl, Some(Attr::ReadOnly), false);
+        let (table, space, srv) = (m.i32(u32::from(SLOT_TABLES)), m.i32(ROOT_CBV_SPACE), m.i8(0));
+        let bind = m.aggregate(bind_ty, &[table, table, space, srv]);
+        let (op_bind, op_load, undef, pair, eight) =
+            (m.i32(217), m.i32(139), m.undef(i32t), m.i8(3), m.i32(8));
+        let lists = m.call(entry, binding, vec![op_bind, bind, table, h.no]);
+        let lists = m.call(entry, h.ann, vec![h.op_ann, lists, h.props]);
+        let (at, end, off) = (m.i32(496), m.i32(999_999), m.i32(4));
+        let mut made = Vec::new();
+        for b in [then, other] {
+            let byte = m.bin(b, Bin::Add, x, at);
+            let entry_read = m.call(b, load, vec![op_load, lists, byte, undef, pair, eight]);
+            let slot = m.extract(b, entry_read, 0);
+            let idx = m.call(b, h.clamp, vec![h.op_umin, slot, end]);
+            let handle = m.call(b, h.heap, vec![h.op_heap, idx, h.no, h.no]);
+            let ann = m.call(b, h.ann, vec![h.op_ann, handle, h.props]);
+            // A title's buffer, read through the handle: stays.
+            let title = m.call(b, load, vec![op_load, ann, x, undef, pair, eight]);
+            let word = m.extract(b, title, 0);
+            m.call(b, writes, vec![ann, word]);
+            made.push((entry_read, title, b));
+        }
+        // (Two reads of one place of a table the program cannot change are one by
+        // [`FIXED`].)
+        m.optimise(HOIST | REUSE | FIXED | DEAD);
+        let shared = stores(&m, then)[0][0];
+        assert_eq!(shared, stores(&m, other)[0][0], "both branches store one handle");
+        assert_eq!(home(&m, shared), Some(entry));
+        let lists_reads = m.blocks[entry]
+            .body
+            .iter()
+            .filter(|&&i| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.i32"))
+            .count();
+        assert_eq!(lists_reads, 1, "one read of the entry, above the branches");
+        for (entry_read, title, b) in made {
+            assert!(home(&m, entry_read).is_none_or(|h| h == entry));
+            assert_eq!(home(&m, title), Some(b), "a title's buffer read stays in its branch");
+        }
         m.write();
     }
 
