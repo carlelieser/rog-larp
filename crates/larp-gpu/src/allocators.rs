@@ -381,7 +381,19 @@ fn free_later(pooled: Arc<Pooled>) {
         // Its thread has ended: not kept, so not reset ([`free`]).
         return;
     };
-    lock_pending(&home).push(pooled);
+    // One job for the pending ones: a job empties the pending ones, under
+    // their lock, so an allocator added while some wait is reset by the job
+    // that will take those; only one added to none needs a job of its own.
+    // (A frame turn lets go of many allocators of a thread at once: a job,
+    // boxed and queued, and a wake for each.)
+    {
+        let mut pending = lock_pending(&home);
+        let first = pending.is_empty();
+        pending.push(pooled);
+        if !first {
+            return;
+        }
+    }
     let home = Arc::downgrade(&home);
     crate::releaser::run_soon(move || {
         if let Some(home) = home.upgrade() {
