@@ -13464,12 +13464,14 @@ fn plan_card_order(runs: &[&HostList]) {
             return;
         }
         let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
+        // (Each once, in the order first met.)
+        let mut seen: FastSet<usize> = FastSet::default();
         for item in &line.line {
             if let Late::Run(flight) = item {
                 // (Closed ranges count as the copy's they came from.)
                 for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
                     let key = Arc::as_ptr(shadow) as usize;
-                    if !owners.iter().any(|o| o.0 == key) {
+                    if seen.insert(key) {
                         owners.push((key, shadow.clone()));
                     }
                 }
@@ -19656,21 +19658,25 @@ impl Host {
                 pre.sent(this_submission);
             }
             let mut closed: Vec<Closed> = Vec::new();
+            // The place in `closed` of each (copy, copy it came from).
+            let mut closed_at: FastMap<(usize, usize), usize> = FastMap::default();
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
             for (&list, &group) in runs.iter().zip(&groups_of) {
                 for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                     let range = (*address, *address + *len);
-                    match closed
-                        .iter_mut()
-                        .find(|(c, _, f)| std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from))
-                    {
-                        Some((_, ranges, _)) => {
+                    let key = (std::sync::Arc::as_ptr(copy) as usize, std::sync::Arc::as_ptr(from) as usize);
+                    match closed_at.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(at) => {
+                            let ranges = &mut closed[*at.get()].1;
                             if !ranges.contains(&range) {
                                 ranges.push(range);
                             }
                         }
-                        None => closed.push((copy.clone(), vec![range], from.clone())),
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(closed.len());
+                            closed.push((copy.clone(), vec![range], from.clone()));
+                        }
                     }
                 }
                 // Each write counts from the signal behind its list's group.
