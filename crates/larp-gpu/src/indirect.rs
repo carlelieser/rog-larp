@@ -763,7 +763,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
     unsafe {
-        let l = &list.list;
+        let l = &list.list();
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(4, budget);

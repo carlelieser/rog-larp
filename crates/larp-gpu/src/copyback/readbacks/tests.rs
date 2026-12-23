@@ -248,7 +248,7 @@ fn compare_full_object(
     gpu_finished(
         host,
         queue,
-        &[Some(list.list.cast().unwrap()), Some(behind.list)],
+        &[Some(list.list().cast().unwrap()), Some(behind.list)],
     );
     list.land_readbacks_for_test();
     // SAFETY: as above, now after delivery, through the same guest pointer.
