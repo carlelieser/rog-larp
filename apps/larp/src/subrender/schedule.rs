@@ -62,6 +62,30 @@ struct Job {
     task: usize,
     us: u32,
     ready: bool,
+    /// At a rank the title budgets recording blocks for: fewer unended
+    /// tasks queued before it than the title has workers ([`budgeted`]).
+    /// Only such a task may be taken ahead of the queue.
+    budgeted: bool,
+}
+
+/// Whether a task queued behind `rank` unended tasks has a block budget of
+/// its own with `workers` workers.
+///
+/// The title grants its recording blocks by rank: a task's record gets the
+/// number of unended tasks queued before it as it is queued (title+0x55CC05C),
+/// one fewer as each of those ends (title+0x4DEB5A0), and the budget of that
+/// rank (42, 32, 25, 19, 15, 13, 11, 9 blocks on the test scene; none past
+/// the one per worker), topped up from what ended tasks left. Beyond its
+/// budget a task borrows from a shared count of spare blocks, and sleeps
+/// once that is out until a task ending later in the queue tops it up. In
+/// the title's own order every running task is among the oldest unended,
+/// so at a budgeted rank. A task taken ahead from further back runs on the
+/// spares alone; enough of them drain the spares, the budgeted tasks that
+/// need a spare sleep with them, nothing ends, and the title's watchdog ends
+/// the run (the world-load stalls of 12-23, every worker asleep at ranks
+/// 8-37 with the spares at 0).
+fn budgeted(rank: u32, workers: usize) -> bool {
+    (rank as usize) < workers
 }
 
 // Rotating the first maximum preserves ties and the order of every job
@@ -71,7 +95,7 @@ fn promote(jobs: &mut [Job], min_us: u32) -> bool {
         .iter()
         .enumerate()
         .take_while(|(_, j)| j.task != 0)
-        .filter(|(_, j)| j.ready && j.us >= min_us)
+        .filter(|(_, j)| j.ready && j.budgeted && j.us >= min_us)
         .max_by_key(|(i, j)| (j.us, std::cmp::Reverse(*i)))
     else {
         return false;
@@ -100,50 +124,6 @@ fn pick(jobs: &mut [Job]) -> bool {
         1
     };
     promote(jobs, min)
-}
-
-/// A queued task's share of the title's recording blocks: its rank (the
-/// tasks ahead of it in the title's queue still unfinished) and its block
-/// pool word (byte 0 the blocks granted, 1 those in use, 2 those borrowed
-/// from the spares, bits 28-31 a sleeping worker).
-///
-/// The title grants blocks by rank as it queues a task (the nearer the
-/// head, the more: 42, 32, 25, 19, 15, 13, 11, 9 blocks on the test scene,
-/// none past the last rank) and, as each task ends, moves every rank one
-/// nearer. That holds while its workers take the queue in order. Once the
-/// scheduler has taken a far task ahead, that task records on the spares
-/// alone while the near ranks hold their blocks for tasks still queued; with
-/// every worker on such a task the spares run out, every worker sleeps for a
-/// block, none finishes to give one back, and the title's watchdog ends the
-/// run (the world-load stalls of 12-23).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Share {
-    rank: u32,
-    word: u32,
-}
-
-impl Share {
-    /// Not yet begun by a worker: nothing in use, borrowed or slept on.
-    fn untouched(self) -> bool {
-        self.word & 0xF0FF_FF00 == 0
-    }
-}
-
-/// Gives the queued tasks, in their queue order now, the ranks and granted
-/// blocks they hold between them in rank order, as if the title had queued
-/// them so. Only shares no worker has touched move; true where any did.
-fn rerank(shares: &mut [Share]) -> bool {
-    debug_assert!(shares.iter().all(|s| s.untouched()));
-    let mut sorted = [Share { rank: 0, word: 0 }; CAP];
-    let sorted = &mut sorted[..shares.len()];
-    sorted.copy_from_slice(shares);
-    // Stable: equal ranks keep their order.
-    sorted.sort_by_key(|s| s.rank);
-    if sorted == shares {
-        return false;
-    }
-    shares.copy_from_slice(sorted);
-    true
 }
 
 #[derive(Clone, Copy, Default)]
@@ -426,6 +406,7 @@ impl State {
         phase: Phase,
         base: usize,
         dependency_ready: bool,
+        budgeted: bool,
     ) -> Job {
         let part = self.frame.part(addr);
         let est = estimate(part, phase, base);
@@ -436,6 +417,7 @@ impl State {
             ready: addr != 0
                 && dependency_ready
                 && (part != Part::WaterB || self.frame.water_ready),
+            budgeted,
         }
     }
 
