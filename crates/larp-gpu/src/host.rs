@@ -6620,10 +6620,9 @@ struct Recording {
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
-    away: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+    away: Vec<(Uncounted<crate::resource::HostTexture>, u32)>,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
-    twins: FastMap<usize, std::sync::Arc<crate::resource::Twin>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: PipelineNames,
     /// What those copies read: the host copy (its pointer) and the title
@@ -6678,14 +6677,19 @@ impl std::fmt::Debug for PipelineNames {
 #[derive(Default)]
 struct NamedMap {
     map: FastMap<usize, Named>,
+    /// Textures held without a name ([`NamedMap::hold`]).
+    held: FastSet<usize>,
+    /// Twins held ([`NamedMap::hold_twin`]).
+    twins: FastSet<usize>,
     holds: Vec<std::sync::Arc<ThreadHolds>>,
     loose: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    loose_twins: Vec<std::sync::Arc<crate::resource::Twin>>,
 }
 
 impl NamedMap {
     /// The entry of `copy`, made (and the texture held) if there was none.
     fn of(&mut self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> &mut Named {
-        let NamedMap { map, holds, loose } = self;
+        let NamedMap { map, holds, loose, .. } = self;
         match map.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -6695,10 +6699,39 @@ impl NamedMap {
         }
     }
 
+    /// Holds `copy` for the recording (as a named texture is) without
+    /// naming it: the layer's own textures a list moves away from their
+    /// resting state (`Recording::away`).
+    fn hold(&mut self, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+        if self.held.insert(std::sync::Arc::as_ptr(copy) as usize) {
+            ThreadHolds::hold_texture(&mut self.holds, &mut self.loose, copy);
+        }
+    }
+
+    /// Holds `twin` for the recording, once.
+    fn hold_twin(&mut self, twin: &std::sync::Arc<crate::resource::Twin>) {
+        if !self.twins.insert(std::sync::Arc::as_ptr(twin) as usize) {
+            return;
+        }
+        match ThreadHolds::of_now(&mut self.holds) {
+            Some(h) => {
+                h.twins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(std::sync::Arc::as_ptr(twin) as usize)
+                    .or_insert_with(|| twin.clone());
+            }
+            None => self.loose_twins.push(twin.clone()),
+        }
+    }
+
     fn clear(&mut self) {
         self.map.clear();
+        self.held.clear();
+        self.twins.clear();
         self.holds.clear();
         self.loose.clear();
+        self.loose_twins.clear();
     }
 }
 
@@ -6714,7 +6747,6 @@ impl Recording {
         self.named.clear();
         self.entries.clear();
         self.away.clear();
-        self.twins.clear();
         self.pipelines.clear();
         self.card_reads.clear();
         self.notes.clear();
@@ -11932,7 +11964,10 @@ struct Deferred {
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
     /// For `crate::copyback`: the textures the list moved into a write
     /// state, by resource, with their host copies.
-    wrote: FastMap<usize, std::sync::Arc<crate::resource::HostTexture>>,
+    wrote: FastMap<usize, Uncounted<crate::resource::HostTexture>>,
+    /// Textures `wrote` names, held here instead of by the threads' holds
+    /// of the frame where there were no thread-locals (ending).
+    loose_textures: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// For `crate::copyback`: the copies into textures' readback buffers
     /// recorded behind the list's submission, counted once it has run.
     texture_backs: Vec<crate::copyback::Back>,
@@ -12005,6 +12040,7 @@ impl Deferred {
             writes,
             backs,
             wrote,
+            loose_textures,
             texture_backs,
             readbacks,
             readback_backs,
@@ -12021,6 +12057,21 @@ impl Deferred {
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         copies.reuse();
+        // The list's own upload and read-back buffers: released on the
+        // releasing thread (`crate::releaser`), not on the thread that
+        // resets the list. Every submission of the list has finished (the
+        // reset's rule), and the releaser holds them longer still.
+        if !uploads.is_empty() || !backs.is_empty() {
+            /// Buffers of the list's, only to be dropped where they go.
+            struct Released(#[allow(dead_code)] Vec<ID3D12Resource>);
+            // SAFETY: host D3D12 resources are free-threaded; these are
+            // referenced from nowhere else that needs them on this thread.
+            unsafe impl Send for Released {}
+            let mut gone = Vec::with_capacity(uploads.len() + backs.len());
+            gone.extend(uploads.drain(..));
+            gone.extend(backs.drain(..).map(|(buffer, ..)| buffer));
+            crate::releaser::later(Released(gone));
+        }
         uploads.reuse();
         *upload_bytes = 0;
         kept.reuse();
@@ -12039,6 +12090,7 @@ impl Deferred {
         writes.reuse();
         backs.reuse();
         wrote.reuse();
+        loose_textures.reuse();
         texture_backs.reuse();
         readbacks.reuse();
         readback_backs.reuse();
@@ -12199,6 +12251,8 @@ pub(crate) struct ThreadHolds {
     textures: Mutex<FastMap<usize, std::sync::Arc<crate::resource::HostTexture>>>,
     /// The COM objects its lists keep ([`HostList::keep`]).
     objects: Mutex<FastMap<usize, windows::core::IUnknown>>,
+    /// The depth textures' twins its lists name ([`HostList::holds_twin`]).
+    twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
 }
 
 thread_local! {
@@ -12296,6 +12350,7 @@ impl ThreadHolds {
                                 copies: Mutex::default(),
                                 textures: Mutex::default(),
                                 objects: Mutex::default(),
+                                twins: Mutex::default(),
                             });
                             *t = std::sync::Arc::downgrade(&h);
                             h
@@ -20872,7 +20927,11 @@ impl HostList {
         }
         if crate::copyback::writes(legal) {
             let mut deferred = self.deferred();
-            deferred.wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+            let d = &mut *deferred;
+            if let std::collections::hash_map::Entry::Vacant(v) = d.wrote.entry(resource as usize) {
+                ThreadHolds::hold_texture(&mut d.thread_holds, &mut d.loose_textures, copy);
+                v.insert(Uncounted::borrowed(copy));
+            }
             self.has_wrote_textures.store(true, Ordering::Relaxed);
             drop(deferred);
             // Diagnostics: a GPU writer of a texture whose lock writes go
@@ -21202,7 +21261,8 @@ impl HostList {
         let wanted = legal_for(copy.flags(), wanted);
         let to = if wanted & !rest == 0 { rest } else { wanted };
         let from = {
-            let away = &mut self.recording().away;
+            let mut recording = self.recording();
+            let Recording { away, named, .. } = &mut *recording;
             let at = away.iter().position(|(c, _)| std::sync::Arc::ptr_eq(c, copy));
             let from = at.map_or(rest, |at| away[at].1);
             match at {
@@ -21210,7 +21270,9 @@ impl HostList {
                 Some(at) if to == rest => drop(away.swap_remove(at)),
                 Some(at) => away[at].1 = to,
                 None => {
-                    away.push((copy.clone(), to));
+                    // Held by the recording, so the entry need not be.
+                    named.hold(copy);
+                    away.push((Uncounted::borrowed(copy), to));
                     self.has_away.store(true, Ordering::Relaxed);
                 }
             }
@@ -21244,7 +21306,7 @@ impl HostList {
     /// The list's commands name the twin of a depth texture (a view of it,
     /// a copy): held until the list is reset, whatever the title releases.
     pub(crate) fn holds_twin(&self, twin: &std::sync::Arc<crate::resource::Twin>) {
-        self.recording().twins.entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
+        self.recording().named.hold_twin(twin);
     }
 
     /// What follows in the list takes depth texture `depth` to its twin
