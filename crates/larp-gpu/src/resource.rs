@@ -1485,13 +1485,41 @@ impl Layouts {
         }
     }
 
+    /// [`Layouts::stated`] of each of `entries` in order, with the one
+    /// layout for every subresource taken back once, at the end (a
+    /// subresource's write before the end is the same whether the layouts
+    /// were taken back to one between the entries or not).
     fn stated_each(&mut self, shape: [u32; 3], entries: impl IntoIterator<Item = ([u32; 6], u32)>) {
         for (sub, layout) in entries {
-            self.stated(shape, sub, layout);
+            self.set(shape, sub, layout);
         }
+        self.collapse();
     }
 
     fn stated(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
+        self.set(shape, sub, layout);
+        self.collapse();
+    }
+
+    /// Every subresource in one layout: kept as that one ([`Layouts::all`]).
+    fn collapse(&mut self) {
+        if let Some(&first) = self.each.first()
+            && self.each.iter().all(|&l| l == first)
+        {
+            self.all = first;
+            self.each.clear();
+        }
+    }
+
+    /// The layouts each subresource is in, from the one for all: in the
+    /// room `each` had (kept across the takings back to one).
+    fn spread(&mut self, total: usize) {
+        self.each.clear();
+        self.each.resize(total, self.all);
+    }
+
+    /// [`Layouts::stated`] without taking the layouts back to one.
+    fn set(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
         if sub[1] == 0 && sub[0] == u32::MAX {
             self.all = layout;
             self.each.clear();
@@ -1516,7 +1544,7 @@ impl Layouts {
                 if self.all == layout {
                     return;
                 }
-                self.each = vec![self.all; total];
+                self.spread(total);
             }
             if let Some(l) = self.each.get_mut(index) {
                 *l = layout;
@@ -1539,7 +1567,7 @@ impl Layouts {
                 if self.all == layout {
                     return;
                 }
-                self.each = vec![self.all; total];
+                self.spread(total);
             }
             let mips_len = mips as usize;
             let plane_stride = mips_len * (slices as usize);
@@ -1554,9 +1582,48 @@ impl Layouts {
                 }
             }
         }
-        if self.each.iter().all(|&l| l == layout) {
-            self.all = layout;
-            self.each.clear();
+    }
+}
+
+#[cfg(test)]
+mod layouts_batch_tests {
+    use super::Layouts;
+
+    /// A list's entries applied at once leave each subresource where the
+    /// entries applied one at a time do, the layouts taken back to one
+    /// wherever those are.
+    #[test]
+    fn entries_at_once_leave_what_entries_one_by_one_do() {
+        let shape = [4u32, 3, 2];
+        let whole = [u32::MAX, 0, 0, 0, 0, 0];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(n)) as u32
+        };
+        for _ in 0..2000 {
+            let entries: Vec<([u32; 6], u32)> = (0..next(9))
+                .map(|_| {
+                    let layout = next(3);
+                    let sub = match next(4) {
+                        0 => whole,
+                        1 => [next(26), 0, 0, 0, 0, 0],
+                        _ => [next(4), next(4) + 1, next(3), next(3) + 1, next(2), next(2) + 1],
+                    };
+                    (sub, layout)
+                })
+                .collect();
+            let start = next(3);
+            let (mut one, mut all) = (Layouts::new(start), Layouts::new(start));
+            for &(sub, layout) in &entries {
+                one.stated(shape, sub, layout);
+            }
+            all.stated_each(shape, entries.iter().copied());
+            // (`all` is read only while `each` is empty.)
+            let seen = |l: &Layouts| if l.each.is_empty() { (true, vec![l.all; 24]) } else { (false, l.each.clone()) };
+            assert_eq!(seen(&one), seen(&all), "{entries:?}");
         }
     }
 }
