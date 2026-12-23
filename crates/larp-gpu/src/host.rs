@@ -6611,12 +6611,12 @@ struct Recording {
     /// between the host queues ([`Touch`]). Holding the copies keeps every
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
-    named: FastMap<usize, Named>,
+    named: NamedMap,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
-    entries: Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>,
+    entries: Vec<(Uncounted<crate::resource::HostTexture>, [u32; 6], u32)>,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -6667,6 +6667,45 @@ impl PipelineNames {
 impl std::fmt::Debug for PipelineNames {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.sorted().fmt(f)
+    }
+}
+
+/// The textures a recording names, by host copy ([`Named`]): each held once
+/// by the recording thread's holds of the frame ([`ThreadHolds`]), which the
+/// recording keeps until it is cleared. A `Named` and the recording's
+/// layout entries keep their texture uncounted ([`Uncounted`]): the clear
+/// drops no texture reference of its own, only the holds.
+#[derive(Default)]
+struct NamedMap {
+    map: FastMap<usize, Named>,
+    holds: Vec<std::sync::Arc<ThreadHolds>>,
+    loose: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+impl NamedMap {
+    /// The entry of `copy`, made (and the texture held) if there was none.
+    fn of(&mut self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> &mut Named {
+        let NamedMap { map, holds, loose } = self;
+        match map.entry(std::sync::Arc::as_ptr(copy) as usize) {
+            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                ThreadHolds::hold_texture(holds, loose, copy);
+                v.insert(Named::of(copy))
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.holds.clear();
+        self.loose.clear();
+    }
+}
+
+impl std::ops::Deref for NamedMap {
+    type Target = FastMap<usize, Named>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
     }
 }
 
@@ -6917,7 +6956,7 @@ impl AliasCopyState {
 /// What a list does with a title texture ([`Recording::named`]).
 struct Named {
     /// Held until the list is reset.
-    _copy: std::sync::Arc<crate::resource::HostTexture>,
+    _copy: Uncounted<crate::resource::HostTexture>,
     /// The list's last use of it ([`HostList::uses`]): the legacy state
     /// of a use that writes it, [`TEXTURE_READ`] for any that reads it, 0
     /// with none yet; and the states of the uses since that last changed,
@@ -7014,7 +7053,7 @@ mod layout_entry_tests {
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
         Named {
-            _copy: copy.clone(),
+            _copy: Uncounted::borrowed(copy),
             last: 0,
             seen: 0,
             none: [false; 2],
@@ -7025,6 +7064,32 @@ impl Named {
             bracket: false,
         }
     }
+}
+
+/// The textures a list's recording names and its layout entries take no
+/// reference each: the lists of a thread hold each once, until the last of
+/// them is cleared.
+#[test]
+fn named_textures_are_held_once_until_the_lists_are_cleared() {
+    use crate::barriers::{ACCESS_COPY_DEST, LAYOUT_UNDEFINED, WHOLE, around};
+    let (a, _la) = pix_test_support::mock_host_list();
+    let (b, _lb) = pix_test_support::mock_host_list();
+    let copy = crate::resource::copyback_tests::host_texture();
+    let alone = std::sync::Arc::strong_count(&copy);
+    let copies = std::slice::from_ref(&copy);
+    let [first, last] = around(&copy.texture, WHOLE, LAYOUT_UNDEFINED, ACCESS_COPY_DEST);
+    for list in [&a, &b] {
+        list.stated_batch(copies, &[first], &[(0, true, false)]);
+        list.stated_batch(copies, &[last], &[(0, false, true)]);
+    }
+    assert!(!a.recording().entries.is_empty(), "layout entries kept");
+    assert_eq!(std::sync::Arc::strong_count(&copy), alone + 1, "one reference for both lists' names and entries");
+    let mut evicted = Default::default();
+    a.clear(&mut evicted);
+    assert_eq!(std::sync::Arc::strong_count(&copy), alone + 1, "the other list still names it");
+    b.clear(&mut evicted);
+    drop(evicted);
+    assert_eq!(std::sync::Arc::strong_count(&copy), alone, "let go with the last list");
 }
 
 #[test]
@@ -11729,6 +11794,46 @@ impl StepFrom {
 }
 
 /// One piece of submission-time work, in recorded order.
+/// A step's copy ([`Step::Refresh`], [`Step::Exact`], [`Step::GpuWrite`]):
+/// the copy's `Arc` without a count of its own. The list holds the copy
+/// once, by its thread's holds of the frame ([`ThreadHolds`], through
+/// `Deferred::step_holds`), for as long as the step is there: its steps go
+/// only at the list's reset (`Deferred::clear`) or drop, never later than
+/// those holds. So the steps take no reference each at the recording and
+/// drop none at the reset. A clone made of it (`Arc::clone(&step_copy)`)
+/// is a counted reference like any other.
+pub(crate) type StepCopy = Uncounted<crate::shadow::Shadow>;
+
+/// An `Arc` without a count of its own: whoever makes one keeps a counted
+/// reference alive for as long as it is there ([`StepCopy`], the textures
+/// of a list's recording, [`NamedMap`]). It drops nothing; a clone of it is
+/// another uncounted one; `Arc::clone(&uncounted)` is a counted reference.
+pub(crate) struct Uncounted<T>(std::mem::ManuallyDrop<std::sync::Arc<T>>);
+
+impl<T> Uncounted<T> {
+    /// `arc`, uncounted. The caller keeps a counted reference alive for as
+    /// long as this (and any clone of it) is there.
+    fn borrowed(arc: &std::sync::Arc<T>) -> Self {
+        // SAFETY: the pointer is a live `Arc`'s; the `Arc` made of it is
+        // never dropped (`ManuallyDrop`), so the counts are untouched, and
+        // the caller keeps a counted reference for as long as it lives.
+        Self(std::mem::ManuallyDrop::new(unsafe { std::sync::Arc::from_raw(std::sync::Arc::as_ptr(arc)) }))
+    }
+}
+
+impl<T> Clone for Uncounted<T> {
+    fn clone(&self) -> Self {
+        Self::borrowed(&self.0)
+    }
+}
+
+impl<T> std::ops::Deref for Uncounted<T> {
+    type Target = std::sync::Arc<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 enum Step {
     /// A copy into title memory (destination, source, bytes, what made
     /// it): the title's buffer copies, which later refreshes must see.
@@ -11739,7 +11844,7 @@ enum Step {
     /// Brings a range (address, bytes) of a buffer's host copy up to date:
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes. With who asked (diagnostics, `crate::askwhy`).
-    Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
+    Refresh(StepCopy, usize, usize, Ask),
     /// Work that may write title memory.
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only.
@@ -11747,14 +11852,14 @@ enum Step {
     /// Work that writes host memory only, reading title memory `(address, bytes)`.
     HostRead(usize, usize, Box<dyn Fn() + Send>),
     /// Shaders write a range (address, bytes) of a buffer's host copy.
-    GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
+    GpuWrite(StepCopy, usize, usize),
     /// Brings exactly a range (address, bytes) of a buffer's host copy up
     /// to date, copied whole from title memory with nothing asked of the
     /// guards: a root view read by the engine's size (`crate::rootsize`).
     /// The checks of submissions sent ahead ([`late`]) take it as a read of
     /// title memory, as they take a `Refresh`; it is never done on the card
     /// behind the flights ([`plan_card_order`]).
-    Exact(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
+    Exact(StepCopy, usize, usize, Ask),
 }
 
 /// Keeps a real, unsubmitted shader write alive without building a host list.
@@ -11764,7 +11869,8 @@ pub(crate) fn recorded_gpu_write_for_test(
     address: usize,
     len: usize,
 ) -> impl Send {
-    Step::GpuWrite(shadow, address, len)
+    // (With the counted reference a list's holds keep for it.)
+    (Step::GpuWrite(StepCopy::borrowed(&shadow), address, len), shadow)
 }
 
 /// What a list does on the CPU when it is submitted: copies between host
@@ -11792,6 +11898,9 @@ struct Deferred {
     /// read or write, each once, by pointer ([`HostList::hold_copy`]). Each
     /// is kept alive by one of `thread_holds` (or `loose_holds`).
     copies_held: FastSet<usize>,
+    /// The copies of the list's steps ([`StepCopy`]), each once: each is
+    /// held by one of `thread_holds` (or `loose_holds`).
+    step_holds: FastSet<usize>,
     /// The holds of the recording threads' frames the list's holds are in
     /// ([`ThreadHolds`]), each once.
     thread_holds: Vec<std::sync::Arc<ThreadHolds>>,
@@ -11884,6 +11993,7 @@ impl Deferred {
             kept_ids,
             bound_pipelines,
             copies_held,
+            step_holds,
             thread_holds,
             loose_holds,
             refresh_holds,
@@ -11917,6 +12027,7 @@ impl Deferred {
         kept_ids.reuse();
         bound_pipelines.reuse();
         copies_held.reuse();
+        step_holds.reuse();
         thread_holds.clear();
         loose_holds.reuse();
         refresh_holds.reuse();
@@ -12084,6 +12195,10 @@ pub(crate) struct ThreadHolds {
     frame: u64,
     thread: usize,
     copies: Mutex<FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>>,
+    /// The textures named by its lists' recordings ([`NamedMap`]).
+    textures: Mutex<FastMap<usize, std::sync::Arc<crate::resource::HostTexture>>>,
+    /// The COM objects its lists keep ([`HostList::keep`]).
+    objects: Mutex<FastMap<usize, windows::core::IUnknown>>,
 }
 
 thread_local! {
@@ -12102,13 +12217,71 @@ impl ThreadHolds {
     /// Holds `shadow` for the list whose `deferred` this is, by this
     /// thread's holds of the frame.
     fn hold(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-        let Some(thread) = Self::this_thread() else {
-            deferred.loose_holds.push(shadow.clone());
-            return;
-        };
+        match Self::of_now(&mut deferred.thread_holds) {
+            Some(holds) => {
+                holds
+                    .copies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                    .or_insert_with(|| shadow.clone());
+            }
+            None => deferred.loose_holds.push(shadow.clone()),
+        }
+    }
+
+    /// Keeps COM `object` alive for the list whose `deferred` this is, by
+    /// this thread's holds of the frame: one reference a thread and frame,
+    /// however many of its lists keep it (`Deferred::kept_ids` says whether
+    /// the list keeps it already); in `Deferred::kept` on a thread without
+    /// its thread-locals.
+    fn hold_object(deferred: &mut Deferred, object: &impl Interface) {
+        let key = object.as_raw() as usize;
+        match Self::of_now(&mut deferred.thread_holds) {
+            Some(holds) => {
+                let mut objects = holds.objects.lock().unwrap_or_else(|e| e.into_inner());
+                if let std::collections::hash_map::Entry::Vacant(v) = objects.entry(key)
+                    && let Some(object) = held_unknown(object)
+                {
+                    v.insert(object);
+                }
+            }
+            None => {
+                if let Some(object) = held_unknown(object) {
+                    deferred.kept.push(object);
+                }
+            }
+        }
+    }
+
+    /// Holds texture `copy` for the list whose `holds` these are (its
+    /// recording's, [`NamedMap`]), by this thread's holds of the frame;
+    /// in `loose` on a thread without its thread-locals.
+    fn hold_texture(
+        holds: &mut Vec<std::sync::Arc<ThreadHolds>>,
+        loose: &mut Vec<std::sync::Arc<crate::resource::HostTexture>>,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+    ) {
+        match Self::of_now(holds) {
+            Some(h) => {
+                h.textures
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(std::sync::Arc::as_ptr(copy) as usize)
+                    .or_insert_with(|| copy.clone());
+            }
+            None => loose.push(copy.clone()),
+        }
+    }
+
+    /// This thread's holds of the current frame, put among the list's
+    /// `holds` if they were not; `None` on a thread without its
+    /// thread-locals (ending).
+    fn of_now(holds: &mut Vec<std::sync::Arc<ThreadHolds>>) -> Option<&ThreadHolds> {
+        let thread = Self::this_thread()?;
         let frame = crate::queue::presented();
         // The list's last one, nearly always this thread's of this frame.
-        let found = deferred.thread_holds.iter().rposition(|h| h.frame == frame && h.thread == thread);
+        let found = holds.iter().rposition(|h| h.frame == frame && h.thread == thread);
         let at = match found {
             Some(at) => at,
             None => {
@@ -12117,22 +12290,35 @@ impl ThreadHolds {
                     match t.upgrade().filter(|h| h.frame == frame) {
                         Some(h) => h,
                         None => {
-                            let h = std::sync::Arc::new(ThreadHolds { frame, thread, copies: Mutex::default() });
+                            let h = std::sync::Arc::new(ThreadHolds {
+                                frame,
+                                thread,
+                                copies: Mutex::default(),
+                                textures: Mutex::default(),
+                                objects: Mutex::default(),
+                            });
                             *t = std::sync::Arc::downgrade(&h);
                             h
                         }
                     }
                 });
-                deferred.thread_holds.push(h);
-                deferred.thread_holds.len() - 1
+                holds.push(h);
+                holds.len() - 1
             }
         };
-        deferred.thread_holds[at]
-            .copies
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-            .or_insert_with(|| shadow.clone());
+        Some(&holds[at])
+    }
+}
+
+impl Deferred {
+    /// `shadow` for a step of the list ([`StepCopy`]): held by the list
+    /// from here on (once, by its thread's holds of the frame) until its
+    /// reset.
+    fn step_copy(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> StepCopy {
+        if deferred.step_holds.insert(std::sync::Arc::as_ptr(shadow) as usize) {
+            ThreadHolds::hold(deferred, shadow);
+        }
+        StepCopy::borrowed(shadow)
     }
 }
 
@@ -13475,7 +13661,7 @@ static RECHECK: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::
 fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
     let deferred = runs.get(list)?.deferred();
     match deferred.copies.get(step_idx)? {
-        Step::Refresh(shadow, ..) | Step::Exact(shadow, ..) | Step::GpuWrite(shadow, ..) => Some(shadow.clone()),
+        Step::Refresh(shadow, ..) | Step::Exact(shadow, ..) | Step::GpuWrite(shadow, ..) => Some(std::sync::Arc::clone(shadow)),
         _ => None,
     }
 }
@@ -14091,7 +14277,7 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
             {
                 match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
                     Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
-                    None => spans.push((shadow.clone(), *address, *address + *len)),
+                    None => spans.push((std::sync::Arc::clone(shadow), *address, *address + *len)),
                 }
             }
         }
@@ -20451,14 +20637,9 @@ impl HostList {
         &self.raw7
     }
 
-    /// The host list without opening it, for what records nothing: its
-    /// identity (a key, a name in a report). Not a way to record a command.
-    pub(crate) fn list_id(&self) -> usize {
-        self.raw.as_raw() as usize
-    }
-
     /// Whether the host list is open now or was opened since its last
     /// [`HostList::open`] (it has something recorded, or is to).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn opened(&self) -> bool {
         !self.open_pending.load(Ordering::Acquire)
     }
@@ -20658,13 +20839,10 @@ impl HostList {
         alias: &std::sync::Arc<crate::resource::HostTexture>,
         source: &std::sync::Arc<crate::resource::HostTexture>,
     ) -> (bool, u64) {
-        let alias_key = std::sync::Arc::as_ptr(alias) as usize;
         let source_key = std::sync::Arc::as_ptr(source) as usize;
         let named = &mut self.recording().named;
         let source_epoch = named.get(&source_key).map_or(0, |n| n.write_epoch);
-        let alias_named = named
-            .entry(alias_key)
-            .or_insert_with(|| Named::of(alias));
+        let alias_named = named.of(alias);
         (
             alias_named.alias_copy.needs_refresh(source_key, source_epoch),
             source_epoch,
@@ -20677,12 +20855,9 @@ impl HostList {
         source: &std::sync::Arc<crate::resource::HostTexture>,
         source_epoch: u64,
     ) {
-        let alias_key = std::sync::Arc::as_ptr(alias) as usize;
         let source_key = std::sync::Arc::as_ptr(source) as usize;
         let named = &mut self.recording().named;
-        let alias_named = named
-            .entry(alias_key)
-            .or_insert_with(|| Named::of(alias));
+        let alias_named = named.of(alias);
         alias_named.alias_copy.refreshed(source_key, source_epoch);
     }
 
@@ -20711,7 +20886,7 @@ impl HostList {
         let class = use_class(wanted);
         let (before, _new) = {
             let named = &mut self.recording().named;
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let n = named.of(copy);
             if write {
                 n.write_epoch = n.write_epoch.wrapping_add(1);
             }
@@ -20892,15 +21067,14 @@ impl HostList {
         let Recording { named, entries, .. } = &mut *recording;
         for (barrier, &(at, written, terminal)) in textures.iter().zip(says) {
             let copy = &copies[at];
-            let key = std::sync::Arc::as_ptr(copy) as usize;
-            let n = named.entry(key).or_insert_with(|| Named::of(copy));
+            let n = named.of(copy);
             if written {
                 n.write_epoch = n.write_epoch.wrapping_add(1);
             }
             n.write |= written;
             n.none[0] |= barrier.sync[0] == crate::barriers::SYNC_NONE;
             n.none[1] |= terminal;
-            enter_layout(entries, &mut n.whole_at, copy, barrier.sub, barrier.layout[1]);
+            enter_layout(entries, &mut n.whole_at, &Uncounted::borrowed(copy), barrier.sub, barrier.layout[1]);
         }
     }
 
@@ -20909,7 +21083,7 @@ impl HostList {
     /// order with another queue's lists that read it hangs on this ([`Touch`]).
     pub(crate) fn note_bracket(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) {
         let mut recording = self.recording();
-        recording.named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).bracket = true;
+        recording.named.of(copy).bracket = true;
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -21084,7 +21258,7 @@ impl HostList {
         self.holds_twin(twin);
         if !colour {
             let named = &mut self.recording().named;
-            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            named.of(depth).write = true;
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
     }
@@ -21598,7 +21772,7 @@ impl HostList {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
-                && deferred.kept.is_empty()
+                && deferred.kept_ids.is_empty()
                 && deferred.copies_held.is_empty()
                 && deferred.refresh_holds.is_empty()
                 && deferred.held.is_empty()
@@ -21834,9 +22008,8 @@ impl HostList {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len, ask));
+            let copy = Deferred::step_copy(&mut deferred, shadow);
+            deferred.copies.push(Step::Refresh(copy, address, len, ask));
         }
     }
 
@@ -21855,7 +22028,8 @@ impl HostList {
         // Apart from a plain refresh of the same range.
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
         if deferred.refreshed.insert(key) {
-            deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
+            let copy = Deferred::step_copy(&mut deferred, shadow);
+            deferred.copies.push(Step::Exact(copy, address, len, ask));
         }
     }
 
@@ -21867,9 +22041,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.deferred()
-            .copies
-            .push(Step::GpuWrite(shadow.clone(), address, len));
+        let mut deferred = self.deferred();
+        let copy = Deferred::step_copy(&mut deferred, shadow);
+        deferred.copies.push(Step::GpuWrite(copy, address, len));
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -22402,10 +22576,8 @@ impl HostList {
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
-            && let Some(object) = held_unknown(object)
-        {
-            deferred.kept.push(object);
+        if deferred.kept_ids.insert(object.as_raw() as usize) {
+            ThreadHolds::hold_object(&mut deferred, object);
         }
     }
 
@@ -22421,15 +22593,11 @@ impl HostList {
         let pso_id = pso.as_raw() as usize;
         let root_id = root.as_raw() as usize;
         let mut deferred = self.deferred();
-        if deferred.kept_ids.insert(pso_id)
-            && let Some(object) = held_unknown(pso)
-        {
-            deferred.kept.push(object);
+        if deferred.kept_ids.insert(pso_id) {
+            ThreadHolds::hold_object(&mut deferred, pso);
         }
-        if deferred.kept_ids.insert(root_id)
-            && let Some(object) = held_unknown(root)
-        {
-            deferred.kept.push(object);
+        if deferred.kept_ids.insert(root_id) {
+            ThreadHolds::hold_object(&mut deferred, root);
         }
         deferred.bound_pipelines.insert(pso_id)
     }
@@ -22557,7 +22725,7 @@ impl HostList {
             let mut deferred = self.deferred();
             let had_work = !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
-                && deferred.kept.is_empty()
+                && deferred.kept_ids.is_empty()
                 && deferred.copies_held.is_empty()
                 && deferred.refresh_holds.is_empty()
                 && deferred.held.is_empty()
@@ -22784,7 +22952,7 @@ impl HostList {
                                         shadow.closing(*a, b - a);
                                     }
                                     self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                        shadow.clone(),
+                                        std::sync::Arc::clone(shadow),
                                         *a,
                                         b - a,
                                         source.clone(),
@@ -22793,7 +22961,7 @@ impl HostList {
                                         c.borrow_mut().push(CardCopy {
                                             src: source.clone(),
                                             from,
-                                            dst: shadow.clone(),
+                                            dst: std::sync::Arc::clone(shadow),
                                             to,
                                             len: (b - a) as u64,
                                         })
@@ -33856,6 +34024,32 @@ mod held_lately_tests {
         assert_eq!(std::sync::Arc::strong_count(&copies[2]), others[1], "let go with a list dropped unreset");
     }
 
+    /// The steps of lists take no reference of their copies each: the
+    /// lists of a thread hold each copy once, until the last is reset.
+    #[test]
+    fn steps_hold_their_copies_once_until_the_lists_are_reset() {
+        let copies = copies(2);
+        let c = &copies[0];
+        let alone = Arc::strong_count(c);
+        let (a, _la) = mock_host_list();
+        let (b, _lb) = mock_host_list();
+        for at in 0..8 {
+            let address = 0x20_0000_0000 + at * 64;
+            a.defer_refresh(c, address, 64, crate::askwhy::Ask::sized(crate::askwhy::Who::Fill, 64));
+            b.defer_exact(c, address, 64, crate::askwhy::Ask::sized(crate::askwhy::Who::Fill, 64));
+            a.defer_gpu_write(c, address, 64);
+        }
+        assert_eq!(Arc::strong_count(c), alone + 1, "one reference for all the steps of both lists");
+        assert!(!a.untouched() && !b.untouched());
+        let mut evicted = Default::default();
+        a.clear(&mut evicted);
+        assert_eq!(Arc::strong_count(c), alone + 1, "the other list's steps still hold it");
+        b.clear(&mut evicted);
+        drop(evicted);
+        assert_eq!(Arc::strong_count(c), alone, "let go with the last list");
+        assert_eq!(Arc::strong_count(&copies[1]), alone, "never held");
+    }
+
     /// A place names a copy only while the list holds it: the copy cannot
     /// be freed and its address reused by another while named.
     #[test]
@@ -34484,6 +34678,27 @@ pub(crate) mod pix_test_support {
         assert_eq!(pso_refs.load(Ordering::Relaxed), 2);
         drop(held);
         assert_eq!(pso_refs.load(Ordering::Relaxed), 1);
+    }
+
+    /// Lists of one thread and frame that keep an object hold it by one
+    /// reference between them, until the last of them is reset.
+    #[test]
+    fn lists_of_a_thread_keep_an_object_by_one_reference() {
+        let (a, _la) = mock_host_list();
+        let (b, _lb) = mock_host_list();
+        let (heap, refs) = mock_unknown();
+        a.keep(&heap);
+        b.keep(&heap);
+        a.keep(&heap);
+        assert_eq!(refs.load(Ordering::Relaxed), 2, "one reference for both lists");
+        assert!(a.kept_for_test(&heap) && b.kept_for_test(&heap));
+        assert!(!a.untouched(), "a list that keeps an object is not untouched");
+        let mut evicted = RecycledBindBuffers::default();
+        a.clear(&mut evicted);
+        assert_eq!(refs.load(Ordering::Relaxed), 2, "the other list still keeps it");
+        b.clear(&mut evicted);
+        drop(evicted);
+        assert_eq!(refs.load(Ordering::Relaxed), 1, "let go with the last list");
     }
 
     #[test]
