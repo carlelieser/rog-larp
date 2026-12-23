@@ -71,6 +71,12 @@ use crate::emit::shader::{
     ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, heap_view_slot,
 };
 
+thread_local! {
+    /// Whether [`HOIST`] moved anything in a module optimised on this thread since this was
+    /// cleared (`lower::with_hoist_if_no_more_pressure`).
+    pub(crate) static HOISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -1137,6 +1143,9 @@ impl Module {
                 // Handles first: the copies lifted to one block are one
                 // value for this round's [`REUSE`].
                 let mut changed = passes & HOIST != 0 && self.hoist_handles();
+                if changed {
+                    HOISTED.set(true);
+                }
                 if passes & FOLD != 0 {
                     changed |= self.factor_select_i1();
                 }
@@ -5181,6 +5190,208 @@ impl Module {
             }
         }
         true
+    }
+
+    /// The most values the wave holds once for all its lanes (scalar registers on AMD's
+    /// cards) that are live at one point of the program, as far as the module tells: a
+    /// value is uniform where it is a constant buffer's or one of the host's own tables'
+    /// (at uniform places), a first lane's, a handle's, or made by arithmetic, compares,
+    /// selects, clamps and joins of uniform values only; a 64-bit one counts two, a handle
+    /// or an aggregate none (the card loads a descriptor where it is used). A join of
+    /// uniform values is taken as uniform whatever branch decides it. An estimate, for
+    /// telling which of two forms of one program asks more of the card's scalar registers
+    /// ([`HOIST`]'s choice, `lower::with_hoist_if_no_more_pressure`).
+    pub(crate) fn uniform_peak(&self) -> usize {
+        let reached = self.reached();
+        let n = self.insts.len();
+        let ff = self.fixed_funcs();
+        // Per function: how its calls' results are uniform. 0: never; 1: where every
+        // argument is; 2: always (a first lane's).
+        let kinds: Vec<u8> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                if name.starts_with("waveReadLaneFirst") {
+                    2
+                } else if name.starts_with("cbufferLoadLegacy")
+                    || name.starts_with("createHandle")
+                    || name == "annotateHandle"
+                    || name.starts_with("binary.i32")
+                    || name.starts_with("unary.i32")
+                    || name.starts_with("rawBufferLoad")
+                {
+                    1
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let mut defined = vec![false; n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if reached[b] {
+                for &i in blk.phis.iter().chain(&blk.body) {
+                    defined[i as usize] = true;
+                }
+            }
+        }
+        // Optimistic, then down to a fixed point (joins may read later values).
+        let mut uniform = defined.clone();
+        let operand_uniform = |u: &[bool], v: V| match v {
+            V::Inst(o) => u[o as usize],
+            _ => true,
+        };
+        loop {
+            let mut changed = false;
+            for i in 0..n {
+                if !uniform[i] {
+                    continue;
+                }
+                let inst = &self.insts[i];
+                let keep = match &inst.op {
+                    Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Phi(_) => {
+                        let mut all = true;
+                        for_each_operand(&inst.op, |v| all &= operand_uniform(&uniform, v));
+                        all
+                    }
+                    Op::Call(f, args) => match kinds[*f as usize] {
+                        2 => true,
+                        1 => {
+                            let table = !self.funcs[*f as usize].name.contains("rawBufferLoad")
+                                || self.fixed_read(i as u32, false, &ff);
+                            table && args.iter().all(|&v| operand_uniform(&uniform, v))
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !keep {
+                    uniform[i] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // The values counted, numbered densely, with their weights.
+        let weight = |ty: Ty| match self.types[ty.0 as usize] {
+            TypeDef::Int(bits) if bits > 32 => 2u32,
+            TypeDef::Double => 2,
+            TypeDef::Int(_) | TypeDef::Half | TypeDef::Float => 1,
+            _ => 0,
+        };
+        let mut slot = vec![u32::MAX; n];
+        let mut weights = Vec::new();
+        for i in 0..n {
+            if uniform[i] {
+                let w = weight(self.insts[i].ty);
+                if w > 0 {
+                    slot[i] = weights.len() as u32;
+                    weights.push(w);
+                }
+            }
+        }
+        let words = weights.len().div_ceil(64);
+        if words == 0 {
+            return 0;
+        }
+        let wide: Vec<u64> = (0..words)
+            .map(|w| {
+                (0..64).fold(0u64, |m, k| {
+                    let x = w * 64 + k;
+                    if x < weights.len() && weights[x] == 2 { m | 1 << k } else { m }
+                })
+            })
+            .collect();
+        let count = |set: &[u64]| -> usize {
+            set.iter().zip(&wide).map(|(s, w)| (s.count_ones() + (s & w).count_ones()) as usize).sum()
+        };
+        let set_bit = |set: &mut [u64], v: V| {
+            if let V::Inst(o) = v
+                && slot[o as usize] != u32::MAX
+            {
+                let x = slot[o as usize] as usize;
+                set[x / 64] |= 1 << (x % 64);
+            }
+        };
+        let clear_bit = |set: &mut [u64], i: u32| {
+            if slot[i as usize] != u32::MAX {
+                let x = slot[i as usize] as usize;
+                set[x / 64] &= !(1 << (x % 64));
+            }
+        };
+        let nb = self.blocks.len();
+        // Live at each block's end, from its successors' starts and the values their
+        // joins take on the edge from it.
+        let mut live_in = vec![vec![0u64; words]; nb];
+        let block_in = |b: usize, out: &[u64]| -> Vec<u64> {
+            let mut live = out.to_vec();
+            let blk = &self.blocks[b];
+            if let Some(Term::CondBr(c, _, _)) = blk.term {
+                set_bit(&mut live, c);
+            }
+            for &i in blk.body.iter().rev() {
+                clear_bit(&mut live, i);
+                for_each_operand(&self.insts[i as usize].op, |v| set_bit(&mut live, v));
+            }
+            for &i in &blk.phis {
+                clear_bit(&mut live, i);
+            }
+            live
+        };
+        let live_out = |b: usize, live_in: &[Vec<u64>]| -> Vec<u64> {
+            let mut out = vec![0u64; words];
+            for &t in successors(self.blocks[b].term).iter() {
+                for (o, x) in out.iter_mut().zip(&live_in[t]) {
+                    *o |= x;
+                }
+                for &p in &self.blocks[t].phis {
+                    if let Op::Phi(inc) = &self.insts[p as usize].op {
+                        for &(v, from) in inc {
+                            if from == b {
+                                set_bit(&mut out, v);
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+        loop {
+            let mut changed = false;
+            for b in (0..nb).rev() {
+                if !reached[b] {
+                    continue;
+                }
+                let out = live_out(b, &live_in);
+                let new = block_in(b, &out);
+                if new != live_in[b] {
+                    live_in[b] = new;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut peak = 0;
+        for b in 0..nb {
+            if !reached[b] {
+                continue;
+            }
+            let mut live = live_out(b, &live_in);
+            if let Some(Term::CondBr(c, _, _)) = self.blocks[b].term {
+                set_bit(&mut live, c);
+            }
+            peak = peak.max(count(&live));
+            for &i in self.blocks[b].body.iter().rev() {
+                clear_bit(&mut live, i);
+                for_each_operand(&self.insts[i as usize].op, |v| set_bit(&mut live, v));
+                peak = peak.max(count(&live));
+            }
+        }
+        peak
     }
 
     /// Host scalar instructions of the lane masks the reached blocks compute: a select of

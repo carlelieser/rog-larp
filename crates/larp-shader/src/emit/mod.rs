@@ -1064,7 +1064,9 @@ fn emit_hashed(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    lower::smaller_of_mask_forms(|| emit_once(c, hash, native, p, st, io, res), |s| s.dxil.len())
+    lower::with_hoist_if_no_more_pressure(|| {
+        lower::smaller_of_mask_forms(|| emit_once(c, hash, native, p, st, io, res), |s| s.dxil.len())
+    })
 }
 
 fn emit_once(

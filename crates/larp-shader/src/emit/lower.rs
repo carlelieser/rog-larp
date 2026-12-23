@@ -6681,6 +6681,66 @@ thread_local! {
     /// Lane-mask instructions of the modules finished since this was cleared
     /// ([`note_mask_ops`]).
     pub(super) static MASK_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The uniform values live at once of the modules finished since this was cleared
+    /// ([`note_uniform_peak`]), summed.
+    static UNIFORM_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether this thread's translation runs with [`HOIST`](super::bitcode::opt::HOIST)
+    /// ([`with_hoist_if_no_more_pressure`]).
+    static HOIST_TRIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Adds a finished module's lane-mask instructions to [`MASK_OPS`].
+pub(super) fn note_mask_ops(n: usize) {
+    MASK_OPS.set(MASK_OPS.get() + n);
+}
+
+/// Adds a finished module's [`Module::uniform_peak`](super::bitcode::Module::uniform_peak)
+/// to [`UNIFORM_PEAK`].
+pub(super) fn note_uniform_peak(n: usize) {
+    UNIFORM_PEAK.set(UNIFORM_PEAK.get() + n);
+}
+
+/// The passes over a module of this thread's translation: `asked`
+/// ([`super::shader_opt`]) with [`HOIST`](super::bitcode::opt::HOIST) while
+/// [`with_hoist_if_no_more_pressure`] tries it.
+pub(super) fn module_passes(asked: u32) -> u32 {
+    if HOIST_TRIED.get() { asked | super::bitcode::opt::HOIST } else { asked }
+}
+
+/// Runs `translate` (one program's translation) with [`HOIST`](super::bitcode::opt::HOIST)
+/// where the passes asked for leave it out but have the ones that make its copies one
+/// (`REUSE`, `FIXED`, `DEAD`), and, where it moved anything, again without it. The hoisted
+/// form stands where its finished modules hold no more uniform values live at once
+/// ([`UNIFORM_PEAK`], `Module::uniform_peak`) than the other's: a handle's index made once
+/// above the branches that use it is less code, but it stays in a scalar register over
+/// all of them, and a program at the card's limit of those spills (a53, 2fe0, 5a51) for
+/// what the copies saved. Both are the same program.
+pub(super) fn with_hoist_if_no_more_pressure<T>(
+    mut translate: impl FnMut() -> Result<T, ShaderError>,
+) -> Result<T, ShaderError> {
+    use super::bitcode::opt::{DEAD, FIXED, HOIST, HOISTED, REUSE};
+    let asked = super::shader_opt();
+    if asked & HOIST != 0 || asked & (REUSE | FIXED | DEAD) != REUSE | FIXED | DEAD || HOIST_TRIED.get() {
+        return translate();
+    }
+    let (moved, peak) = (HOISTED.replace(false), UNIFORM_PEAK.replace(0));
+    let hoisted = crate::scope::with_cell(&HOIST_TRIED, true, &mut translate);
+    let (took, hoisted_peak) = (HOISTED.replace(false), UNIFORM_PEAK.replace(0));
+    let finish = |r| {
+        HOISTED.set(moved);
+        UNIFORM_PEAK.set(peak);
+        r
+    };
+    let Ok(hoisted) = hoisted else { return finish(translate()) };
+    if !took {
+        return finish(Ok(hoisted));
+    }
+    let plain = translate();
+    let plain_peak = UNIFORM_PEAK.get();
+    finish(match plain {
+        Ok(plain) if hoisted_peak > plain_peak => Ok(plain),
+        _ => Ok(hoisted),
+    })
 }
 
 /// `emit` run with lane booleans lowered by the operations they were made by where that
@@ -6691,32 +6751,30 @@ thread_local! {
 /// booleans that the made form does not share, and the code around the masks changes
 /// with it (a program at its register limit spills by its whole shape), so it is taken
 /// only where the whole program is smaller by both counts. Both are the same program.
-/// Adds a finished module's lane-mask instructions to [`MASK_OPS`].
-pub(super) fn note_mask_ops(n: usize) {
-    MASK_OPS.set(MASK_OPS.get() + n);
-}
-
 pub(super) fn smaller_of_mask_forms<T>(
     mut translate: impl FnMut() -> Result<T, ShaderError>,
     size: impl Fn(&T) -> usize,
 ) -> Result<T, ShaderError> {
-    let (used, ops) = (MASK_WAYS_USED.replace(false), MASK_OPS.replace(0));
+    // (The uniform peak noted is the one of the form that stands.)
+    let (used, ops, peak) = (MASK_WAYS_USED.replace(false), MASK_OPS.replace(0), UNIFORM_PEAK.replace(0));
     let made = translate();
-    let (took, made_ops) = (MASK_WAYS_USED.replace(used), MASK_OPS.replace(0));
-    let finish = |r| {
+    let (took, made_ops, made_peak) =
+        (MASK_WAYS_USED.replace(used), MASK_OPS.replace(0), UNIFORM_PEAK.replace(0));
+    let finish = |r, form_peak| {
         MASK_OPS.set(ops);
+        UNIFORM_PEAK.set(peak + form_peak);
         r
     };
-    let Ok(made) = made else { return finish(made) };
+    let Ok(made) = made else { return finish(made, made_peak) };
     if !took || !MASK_WAYS.get() {
-        return finish(Ok(made));
+        return finish(Ok(made), made_peak);
     }
     let plain = crate::scope::with_cell(&MASK_WAYS, false, &mut translate);
-    let plain_ops = MASK_OPS.get();
-    finish(match plain {
-        Ok(plain) if made_ops >= plain_ops || size(&made) > size(&plain) => Ok(plain),
-        _ => Ok(made),
-    })
+    let (plain_ops, plain_peak) = (MASK_OPS.get(), UNIFORM_PEAK.get());
+    match plain {
+        Ok(plain) if made_ops >= plain_ops || size(&made) > size(&plain) => finish(Ok(plain), plain_peak),
+        _ => finish(Ok(made), made_peak),
+    }
 }
 
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and

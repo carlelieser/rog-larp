@@ -1051,10 +1051,11 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let passes = super::lower::module_passes(super::shader_opt()) & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise_shader(passes, self.mesh.is_some(), super::shader_d2());
             super::lower::note_mask_ops(self.m.mask_ops());
+            super::lower::note_uniform_peak(self.m.uniform_peak());
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
