@@ -12039,6 +12039,24 @@ impl Drop for Deferred {
     }
 }
 
+/// Of uploads in order, each into a texture (by key) of whole subresources
+/// (index, footprint): for each copy, whether it is wanted, that is, no
+/// later upload copies into the same subresource of the same texture.
+fn later_copies_win<'a>(
+    uploads: impl DoubleEndedIterator<Item = (usize, &'a [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)])>,
+) -> Vec<Vec<bool>> {
+    let mut seen: FastSet<(usize, u32)> = FastSet::default();
+    let mut wanted: Vec<Vec<bool>> = uploads
+        .rev()
+        .map(|(texture, copies)| copies.iter().rev().map(|&(sub, _)| seen.insert((texture, sub))).collect::<Vec<_>>())
+        .collect();
+    wanted.reverse();
+    for w in &mut wanted {
+        w.reverse();
+    }
+    wanted
+}
+
 /// Whether a queue's submissions go to the card without a wait for each:
 /// always but in the timing run (`LARP_GPU_TIMING`, [`timing_on`]), which
 /// waits for every list on its own, in a build without diagnostics too.
@@ -16419,14 +16437,20 @@ impl Host {
             to_copy.extend(there);
             back.extend(from);
         }
+        // A subresource a later upload of the batch copies again is not
+        // copied by an earlier one: each copy writes its whole subresource
+        // (a footprint of the subresource, no box), and nothing reads the
+        // texture between the copies, which run one after the other here
+        // between the barriers into and out of the copy layout.
+        let wanted = later_copies_win(uploads.iter().map(|u| (std::sync::Arc::as_ptr(&u.host) as usize, u.copies.as_slice())));
         let list = self.pre_list(pre, crate::queues::SEND_OBJECT_TEXTURES, "the texture events' uploads into texture objects");
         crate::cardzones::layer(&list, true, "layer: uploads into texture objects");
         // SAFETY: an open list; live textures and upload buffers (retired
         // below, held until then), footprints inside them.
         unsafe {
             crate::barriers::record_textures(&list, &to_copy);
-            for u in &uploads {
-                for &(subresource, footprint) in &u.copies {
+            for (u, wanted) in uploads.iter().zip(&wanted) {
+                for (&(subresource, footprint), _) in u.copies.iter().zip(wanted).filter(|(_, w)| **w) {
                     let to = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::transmute_copy(&u.host.texture),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -33473,6 +33497,20 @@ mod held_lately_tests {
             assert!(list.hold_copy(c), "first hold after the clear");
             assert!(!list.hold_copy(c));
         }
+    }
+
+    /// Of uploads in one batch, a subresource copied by a later upload of
+    /// the same texture is left out of the earlier ones; the rest stay.
+    #[test]
+    fn later_uploads_of_a_subresource_win() {
+        use crate::host::later_copies_win;
+        let f = windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let a = [(0, f), (1, f), (2, f)];
+        let b = [(1, f), (2, f)];
+        let other = [(0, f)];
+        let wanted = later_copies_win([(1, &a[..]), (2, &other[..]), (1, &b[..])].into_iter());
+        assert_eq!(wanted, [vec![true, false, false], vec![true], vec![true, true]]);
+        assert!(later_copies_win(std::iter::empty()).is_empty());
     }
 
     /// A place names a copy only while the list holds it: the copy cannot
