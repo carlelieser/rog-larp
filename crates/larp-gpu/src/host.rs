@@ -22116,16 +22116,34 @@ impl HostList {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
-    /// For `crate::copyback`: visits every texture the list moved into a write
-    /// state since its reset, by resource, with its host copy, without copying
-    /// the map. `f` runs with the list's deferred work locked, so `f` must not
-    /// ask this list for more.
-    pub(crate) fn for_each_wrote(&self, mut f: impl FnMut(usize, &std::sync::Arc<crate::resource::HostTexture>)) {
-        if !self.has_wrote_textures.load(Ordering::Relaxed) {
+    /// For `crate::copyback`: of the textures the list moved into a write
+    /// state since its reset, those `of` names (by resource): `f` gets
+    /// `of`'s value and the texture's host copy, without copying the map.
+    /// Whichever of the two is smaller is walked and the other looked up
+    /// (each texture once; in no set order). `f` runs with the list's
+    /// deferred work locked, so `f` must not ask this list for more.
+    pub(crate) fn for_each_wrote_in<V>(
+        &self,
+        of: &FastMap<usize, V>,
+        mut f: impl FnMut(&V, &std::sync::Arc<crate::resource::HostTexture>),
+    ) {
+        if of.is_empty() || !self.has_wrote_textures.load(Ordering::Relaxed) {
             return;
         }
-        for (&resource, copy) in &self.deferred().wrote {
-            f(resource, copy);
+        let deferred = self.deferred();
+        let wrote = &deferred.wrote;
+        if of.len() < wrote.len() {
+            for (resource, v) in of {
+                if let Some(copy) = wrote.get(resource) {
+                    f(v, copy);
+                }
+            }
+        } else {
+            for (resource, copy) in wrote {
+                if let Some(v) = of.get(resource) {
+                    f(v, copy);
+                }
+            }
         }
     }
 
