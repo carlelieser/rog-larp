@@ -352,6 +352,18 @@ fn stacks(why: &str) {
     }
     tracing::warn!("stall: {why}; every thread's stack follows (said once)");
     dump();
+    if let Some(also) = ALSO.get() {
+        also();
+    }
+}
+
+/// What the app says beside the stacks of a stall ([`also_with`]): the
+/// state of the title's parts it drives, which no stack shows.
+static ALSO: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Keeps `say` to be called once after the stacks of the first stall.
+pub fn also_with(say: fn()) {
+    let _ = ALSO.set(say);
 }
 
 /// The name a thread was given (`SetThreadDescription`), if any.

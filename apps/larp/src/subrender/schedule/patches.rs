@@ -1,7 +1,7 @@
 //! Retail call sites, split boundaries and the per-worker bindings skipped by a split.
 
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 static FREE: AtomicUsize = AtomicUsize::new(0);
 
@@ -12,6 +12,14 @@ const LOCK: usize = 0x04E9_B640;
 const EVENT: usize = 0x5930;
 const EXEC: usize = 0x043C_4370;
 const HISTORY: usize = 0x0329_8510;
+/// The title's count of spare recording blocks (`lock cmpxchg` at
+/// title+0x49FD, given back at title+0x57471).
+const SPARES: usize = 0x09C3_D7EC;
+/// The title's per-rank block budgets (`subrender_rank_budget`), moved.
+const RANK_BUDGETS: usize = 0x09C3_D7F0;
+/// The title's block pool records and their count.
+const POOLS: usize = 0x09C3_BE60;
+const POOL_COUNT: usize = 0x09C3_D7E0;
 
 unsafe extern "C" {
     fn larp_light_begin();
@@ -60,6 +68,7 @@ pub(in crate::subrender) fn place(
         free_phase as *const () as usize,
         &FREE,
     )?;
+    larp_gpu::stall_also_with(say_stall);
     calls(|site, bytes, hook| {
         // SAFETY: the caller checked the retail hash and runner before startup.
         // Each replacement matches this call's ABI, and call_site verifies its bytes.
@@ -420,6 +429,94 @@ extern "system" fn pop_lock(mutex: usize) -> usize {
     result
 }
 
+/// What each title worker is executing, by the title's worker index, for
+/// a stall's report: the phase's id in bits 32-63, its entry's offset in
+/// the title (in 16 bytes) in bits 8-31, its part in bits 1-7 and bit 0
+/// set; 0 between tasks.
+static RUNNING: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+
+/// Notes the task at `addr` (a phase, 0 for none) as this worker's.
+fn note_running(addr: usize, part: Part, base: usize) -> Option<usize> {
+    // SAFETY: a title worker, whose TLS block the title initialized.
+    let block = unsafe { tls() };
+    if block == 0 {
+        return None;
+    }
+    // SAFETY: as above; the worker's index byte, as bind_part reads it.
+    let worker = usize::from(unsafe { *((block + 0x1294) as *const u8) });
+    let slot = RUNNING.get(worker)?;
+    let (id, entry) = if addr == 0 {
+        (0, 0)
+    } else {
+        // SAFETY: the phase the worker holds for the call.
+        let phase = unsafe { (addr as *const Phase).read() };
+        (u64::from(phase.id), (phase.entry.wrapping_sub(base) as u64 >> 4) & 0xFF_FFFF)
+    };
+    slot.store(id << 32 | entry << 8 | (part as u64) << 1 | 1, Ordering::Relaxed);
+    Some(worker)
+}
+
+/// The title's recording-block spares (the count its block allocator
+/// takes from once a context's own blocks are used up) and what every
+/// worker is executing, said once with a stall's stacks.
+fn say_stall() {
+    let base = image();
+    // SAFETY: a u32 in the mapped title's data, read for a report.
+    let spares = unsafe { ((base + SPARES) as *const u32).read_volatile() };
+    let mut running = String::new();
+    for (w, slot) in RUNNING.iter().enumerate() {
+        let v = slot.load(Ordering::Relaxed);
+        if v != 0 {
+            let part = [Part::Whole, Part::A1, Part::A2, Part::B, Part::C, Part::WaterA, Part::WaterB]
+                .get(((v >> 1) & 0x7F) as usize)
+                .copied()
+                .unwrap_or_default();
+            running += &format!(" worker {w}: phase {} at title+{:#x} ({part:?});", v >> 32, ((v >> 8) & 0xFF_FFFF) << 4);
+        }
+    }
+    // The title's block pool records (0x30 bytes each from title+0x9C3BE60,
+    // their count at title+0x9C3D7E0; the word at +0x28: byte 0 blocks,
+    // 1 in use, 2 borrowed from the spares, bits 28-31 a sleeping worker),
+    // as its rebalance at title+0x4DEB5A0 walks them.
+    // SAFETY: the title's static array and count, read for a report.
+    let pools = unsafe {
+        let count = ((base + POOL_COUNT) as *const u32).read_volatile().min(135) as usize;
+        let (mut blocks, mut used, mut borrowed) = (0u32, 0u32, 0u32);
+        let mut sleepers = String::new();
+        for r in 0..count {
+            let record = base + POOLS + r * 0x30;
+            let word = ((record + 0x28) as *const u32).read_volatile();
+            let (b, u, l) = (word & 0xFF, word >> 8 & 0xFF, word >> 16 & 0xFF);
+            blocks += b;
+            used += u;
+            borrowed += l;
+            if word >> 28 != 0 || (u >= b && b != 0) {
+                let flag = ((record + 0x20) as *const u8).read_volatile();
+                let n = ((record + 0x24) as *const u32).read_volatile();
+                sleepers += &format!(" #{r} {u}/{b} borrowed {l} sleeper {} flag {flag} n {n};", word >> 28);
+            }
+        }
+        format!(" {count} records, {used} of {blocks} blocks in use, {borrowed} borrowed; full or slept on:{sleepers}")
+    };
+    let mut ranks = String::new();
+    if let Some(live) = super::super::LIVE.get() {
+        if let Some(i) = live.table.tables.iter().position(|t| t.rva == RANK_BUDGETS) {
+            for r in 0..super::super::BUILT + live.added.len() {
+                // SAFETY: the moved array of u32 budgets, one per rank.
+                let budget = unsafe { ((live.homes[i] + r * 4) as *const u32).read_volatile() };
+                ranks += &format!(" {budget}");
+            }
+        }
+    }
+    let (split, pops, promoted) = match STATE.try_lock() {
+        Ok(s) => (format!("{}", s.frame.lighting != 0 || s.frame.water != 0), s.pops, s.promoted),
+        Err(_) => ("(state locked)".to_string(), 0, 0),
+    };
+    tracing::warn!(
+        "stall: recording tasks: title block spares {spares}; rank budgets{ranks}; split frame {split}, {pops} pops, {promoted} promoted;{running} pools:{pools}"
+    );
+}
+
 extern "system" fn execute(task: usize, ctx: usize, async_ctx: usize) -> u64 {
     let base = image();
     // SAFETY: the worker holds this task until the call returns. Its first
@@ -440,6 +537,7 @@ extern "system" fn execute(task: usize, ctx: usize, async_ctx: usize) -> u64 {
         Part::WaterB => wait_for(Part::WaterA),
         _ => {}
     }
+    let worker = note_running(addr, part, base);
     let previous = PART.replace(part);
     // SAFETY: original worker call at the verified site, with its three arguments.
     let exec: extern "system" fn(usize, usize, usize) -> u64 =
@@ -448,6 +546,9 @@ extern "system" fn execute(task: usize, ctx: usize, async_ctx: usize) -> u64 {
     let result = exec(task, ctx, async_ctx);
     let elapsed = start.elapsed().as_micros();
     PART.set(previous);
+    if let Some(w) = worker {
+        RUNNING[w].store(0, Ordering::Relaxed);
+    }
     // An early return before marker 0x47 must also release B.
     if part == Part::A2 {
         signal(Part::A2);
