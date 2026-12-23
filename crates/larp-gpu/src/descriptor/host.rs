@@ -2340,6 +2340,15 @@ impl HostHeap {
         {
             return;
         }
+        // A buffer view written over a slot that holds one already: the
+        // slot is among `buffers` (its bit is set and cleared only here,
+        // with the set, and every caller holds the slot's making stripe, so
+        // no other change of this slot's place runs meanwhile), and only
+        // the change is noted.
+        if stride.is_some() && self.is_buffer_bit(index) {
+            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            return;
+        }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
             if let Some(w) = self.is_buffer.get(word) {
