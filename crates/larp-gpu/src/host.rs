@@ -11836,6 +11836,23 @@ impl Deferred {
 /// measured: how large lists' containers grow.
 pub(crate) const KEEP_BYTES: usize = 256 << 10;
 
+/// A reference of `object`'s own as an `IUnknown`, for a list to hold it
+/// ([`HostList::keep`]): the interface pointer itself, with one more
+/// reference (`AddRef`), released when the list lets it go.
+///
+/// Every COM interface begins with `IUnknown`'s methods, and the host's
+/// objects (vkd3d-proton's) count references once per object whichever of
+/// their interfaces is called, so this holds the object exactly as a
+/// `QueryInterface` for `IUnknown` did, without the query: that asked the
+/// host for the interface at every first use of a pipeline, root signature
+/// or heap in a list, on the recording threads.
+pub(crate) fn held_unknown(object: &impl Interface) -> Option<windows::core::IUnknown> {
+    let raw = object.as_raw();
+    // SAFETY: `raw` is a live interface pointer of `object`, borrowed for
+    // this call; `cloned` adds the reference the returned value releases.
+    unsafe { windows::core::IUnknown::from_raw_borrowed(&raw) }.cloned()
+}
+
 /// The per-list maps' and sets' hasher: their keys are pointers,
 /// addresses and small numbers the layer makes, each mixed once
 /// (`crate::descriptor::stage::KeyHasher`) in place of SipHash.
@@ -21894,7 +21911,7 @@ impl HostList {
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
         if deferred.kept_ids.insert(object.as_raw() as usize)
-            && let Ok(object) = object.cast::<windows::core::IUnknown>()
+            && let Some(object) = held_unknown(object)
         {
             deferred.kept.push(object);
         }
@@ -21913,12 +21930,12 @@ impl HostList {
         let root_id = root.as_raw() as usize;
         let mut deferred = self.deferred();
         if deferred.kept_ids.insert(pso_id)
-            && let Ok(object) = pso.cast::<windows::core::IUnknown>()
+            && let Some(object) = held_unknown(pso)
         {
             deferred.kept.push(object);
         }
         if deferred.kept_ids.insert(root_id)
-            && let Ok(object) = root.cast::<windows::core::IUnknown>()
+            && let Some(object) = held_unknown(root)
         {
             deferred.kept.push(object);
         }
@@ -33764,6 +33781,11 @@ pub(crate) mod pix_test_support {
         assert!(host_list.skippable_after_steps());
     }
 
+    thread_local! {
+        /// The mock objects' `QueryInterface` calls on this thread.
+        static MOCK_QUERIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
     #[repr(C)]
     struct MockUnknown {
         vtbl: *const [*const (); 3],
@@ -33775,6 +33797,7 @@ pub(crate) mod pix_test_support {
         iid: *const windows::core::GUID,
         ppv: *mut *mut c_void,
     ) -> windows::core::HRESULT {
+        MOCK_QUERIES.with(|q| q.set(q.get() + 1));
         if !iid.is_null() && unsafe { *iid == windows::core::IUnknown::IID } {
             let obj = unsafe { &*this.cast::<MockUnknown>() };
             obj.refs.fetch_add(1, Ordering::Relaxed);
@@ -33818,6 +33841,29 @@ pub(crate) mod pix_test_support {
         }));
         let unk = unsafe { windows::core::IUnknown::from_raw(raw.cast()) };
         (unk, refs)
+    }
+
+    #[test]
+    fn a_kept_object_is_held_by_its_own_pointer_without_a_query() {
+        let (host_list, _log) = mock_host_list();
+        let (pso, pso_refs) = mock_unknown();
+        let (root, root_refs) = mock_unknown();
+        let (heap, heap_refs) = mock_unknown();
+        let queries = MOCK_QUERIES.with(|q| q.get());
+        assert!(host_list.keep_pipeline(&pso, &root));
+        host_list.keep(&heap);
+        host_list.keep(&heap);
+        assert_eq!(MOCK_QUERIES.with(|q| q.get()), queries, "no QueryInterface");
+        assert_eq!([pso_refs.load(Ordering::Relaxed), root_refs.load(Ordering::Relaxed), heap_refs.load(Ordering::Relaxed)], [2, 2, 2]);
+        let mut evicted = RecycledBindBuffers::default();
+        host_list.clear(&mut evicted);
+        drop(evicted);
+        assert_eq!([pso_refs.load(Ordering::Relaxed), root_refs.load(Ordering::Relaxed), heap_refs.load(Ordering::Relaxed)], [1, 1, 1]);
+        let held = held_unknown(&pso).expect("a live pointer");
+        assert_eq!(held.as_raw(), pso.as_raw());
+        assert_eq!(pso_refs.load(Ordering::Relaxed), 2);
+        drop(held);
+        assert_eq!(pso_refs.load(Ordering::Relaxed), 1);
     }
 
     #[test]
