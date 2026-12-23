@@ -8684,6 +8684,22 @@ fn note_twinned<T>(twinned: &std::sync::atomic::AtomicBool, upload: Option<&T>) 
     }
 }
 
+/// Whose scratch a list's prelude copies up to the card ([`HostList::prelude`]).
+#[derive(Clone, Copy)]
+enum Twins<'a> {
+    /// The list's own.
+    Own,
+    /// The list's and those of the lists after it in the submission: the
+    /// first list's prelude copies all of them up, in one list, ahead of
+    /// all of them, instead of a list of its own (opened, closed and sent)
+    /// for each. The scratch is each list's own, written by the CPU, and no
+    /// list ahead of its own reads it.
+    Of(&'a [&'a HostList]),
+    /// Copied up already by an earlier list's prelude ([`Twins::Of`]); the
+    /// list's fills still have one of their own.
+    Done,
+}
+
 /// Whether a list may need a prelude: it has fills done on the card, or its
 /// scratch chunks may have upload buffers to copy up.
 fn prelude_due(no_fills: bool, twinned: bool) -> bool {
@@ -19173,6 +19189,10 @@ impl Host {
         // On one queue the order of the calls is all a value wait needs: a
         // signal behind the write is for the other queue ([`late_met`]).
         let marks = crate::queues::compute_lately();
+        // The first list given back with nothing since is not this one: its
+        // prelude copies up the scratch of all the lists from it on
+        // ([`Twins::Of`]).
+        let twins_from = runs.iter().position(|l| !l.released());
         for (i, list) in runs.iter().enumerate() {
             #[cfg(feature = "diagnostics")]
             if timed {
@@ -19228,7 +19248,13 @@ impl Host {
                 scopes.rr_prelude(&mut lists, Some(conversion), &sources);
                 list_start = lists.len();
             }
-            if let Some(prelude) = list.prelude(&mut noted) {
+            let scratch = match twins_from {
+                _ if released => Twins::Own,
+                Some(from) if from == i => Twins::Of(&runs[i..]),
+                Some(from) if from < i => Twins::Done,
+                _ => Twins::Own,
+            };
+            if let Some(prelude) = list.prelude(&mut noted, scratch) {
                 lists.push(Some(prelude));
             }
             crate::cardzones::layers_before(i, queue);
@@ -20875,10 +20901,23 @@ impl HostList {
         self.mesh_rests.load(Ordering::Relaxed)
     }
 
+    /// The list's scratch chunks with an upload buffer to copy up from
+    /// ([`scratch_twin`]), and the bytes of each to copy, into `out`.
+    fn twins_into(&self, out: &mut Vec<(ID3D12Resource, ID3D12Resource, u64)>) {
+        let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, (c, size)) in s.chunks.iter().enumerate().take(s.current + 1) {
+            let len = if i < s.current { *size } else { s.used };
+            if let Some(upload) = c.upload.as_ref().filter(|_| len > 0) {
+                out.push((c.buffer.clone(), upload.clone(), len));
+            }
+        }
+    }
+
     /// At submission: the list that runs just before this one with the
     /// fills done on the card ([`fill_late`]), if it has any. What it
     /// reads goes into `noted`.
-    fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
+    /// `scratch` says whose scratch it copies up ([`Twins`]).
+    fn prelude(&self, noted: &mut PreludeNotes, scratch: Twins<'_>) -> Option<ID3D12CommandList> {
         self.assert_closed();
         let _zone = larp_tracy::zone!("list prelude");
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
@@ -20888,22 +20927,55 @@ impl HostList {
         if !prelude_due(fills.is_empty(), twinned) {
             return None;
         }
+        // Copied up before an earlier list of the submission, and no fills:
+        // nothing to do.
+        if fills.is_empty() && matches!(scratch, Twins::Done) {
+            return None;
+        }
         // The list's scratch chunks in the card's memory ([`scratch_twin`]):
         // the bytes used of each, from its upload buffer. A chunk before
         // the one in use is copied whole (the list went on for want of room
-        // at its end).
+        // at its end). With [`Twins::Of`], those of the lists after it in
+        // the submission too, each once.
         // The vectors are the thread's, kept with their capacity from one
         // prelude to the next, as this path runs for every list submitted.
         let mut bufs = PRELUDE_BUFS.with(|b| std::mem::take(&mut *b.borrow_mut()));
         if twinned {
-            let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-            for (i, (c, size)) in s.chunks.iter().enumerate().take(s.current + 1) {
-                let len = if i < s.current { *size } else { s.used };
-                if let Some(upload) = c.upload.as_ref().filter(|_| len > 0) {
-                    bufs.twins.push((c.buffer.clone(), upload.clone(), len));
+            match scratch {
+                Twins::Own | Twins::Done => self.twins_into(&mut bufs.twins),
+                Twins::Of(lists) => {
+                    for list in lists {
+                        list.twins_into(&mut bufs.twins);
+                    }
+                    // (A chunk is one list's, and a list is in a submission
+                    // once: no twin twice. Made sure of, as a twin copied
+                    // again behind its barrier would be written in the
+                    // wrong state.)
+                    let mut i = 0;
+                    while i < bufs.twins.len() {
+                        let raw = bufs.twins[i].0.as_raw();
+                        if bufs.twins[..i].iter().any(|t| t.0.as_raw() == raw) {
+                            bufs.twins.swap_remove(i);
+                        } else {
+                            i += 1;
+                        }
+                    }
                 }
             }
         }
+        let copy_twins = !matches!(scratch, Twins::Done);
+        // The state the scratch copied up is left in for the lists that read
+        // it: readable, for the list's own copy right ahead of it. Copied
+        // ahead of other lists ([`Twins::Of`]), it may be read in another
+        // call to the host than the copy's, by when a buffer has decayed to
+        // the common state: left in the common state, which a buffer's
+        // first read promotes from, so that the barrier of a list's fills
+        // into it ([`Twins::Done`]) states what it is in either way.
+        let twin_read = if matches!(scratch, Twins::Own) {
+            D3D12_RESOURCE_STATE_GENERIC_READ
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        };
         let PreludeBufs {
             twins,
             chunks,
@@ -20927,7 +20999,7 @@ impl HostList {
                 // from its upload buffer (in the common state, as every
                 // buffer is at a submission's start, taken to the copy
                 // state by the copy), then readable.
-                if !twins.is_empty() {
+                if copy_twins && !twins.is_empty() {
                     #[cfg(feature = "diagnostics")]
                     SCRATCH_TWIN[2].fetch_add(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
@@ -20937,9 +21009,7 @@ impl HostList {
                     }
                     barriers.clear();
                     barriers.extend(
-                        twins
-                            .iter()
-                            .map(|(t, _, _)| transition(t, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)),
+                        twins.iter().map(|(t, _, _)| transition(t, D3D12_RESOURCE_STATE_COPY_DEST, twin_read)),
                     );
                     list.ResourceBarrier(barriers);
                 }
@@ -20967,13 +21037,7 @@ impl HostList {
                         twins
                             .iter()
                             .any(|(t, _, _)| t.as_raw() == chunk.as_raw())
-                            .then(|| {
-                                transition(
-                                    chunk,
-                                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
-                                )
-                            })
+                            .then(|| transition(chunk, twin_read, D3D12_RESOURCE_STATE_COPY_DEST))
                     }));
                     if !barriers.is_empty() {
                         list.ResourceBarrier(barriers);
