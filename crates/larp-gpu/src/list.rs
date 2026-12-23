@@ -163,11 +163,21 @@ static KEPT_DROPPED: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::ne
 impl List {
     /// A closed recording moves to its submission as a unit. The title
     /// cannot reset this list until submission has taken both owners.
-    fn take_recording(&mut self, host: &crate::host::HostList) -> (Vec<Vec<u8>>, crate::draw::State) {
+    fn take_recording(&mut self, host: &crate::host::HostList) -> (Vec<Vec<u8>>, Box<crate::draw::State>) {
+        self.take_recording_for(host, spare_state())
+    }
+
+    /// [`List::take_recording`], leaving the list `spare` for its next
+    /// recording.
+    fn take_recording_for(
+        &mut self,
+        host: &crate::host::HostList,
+        spare: Box<crate::draw::State>,
+    ) -> (Vec<Vec<u8>>, Box<crate::draw::State>) {
         host.assert_closed();
         *self.has_uploads.get_mut() = false;
         let uploads = std::mem::take(self.uploads.get_mut().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::replace(self.state.get_mut(), spare_state());
+        let state = std::mem::replace(self.state.get_mut(), spare);
         (uploads, state)
     }
 }
@@ -210,7 +220,10 @@ mod recording {
 
     #[derive(Default)]
     pub(super) struct State {
-        value: UnsafeCell<crate::draw::State>,
+        /// Boxed: the state moves at every detach and recycle
+        /// ([`super::List::take_recording`], `SPARE_STATES`) and inline each
+        /// move copied all of it.
+        value: UnsafeCell<Box<crate::draw::State>>,
         // Check the external exclusion contract in debug builds. In release
         // a plain flag still rejects recursive entry from a recording hook.
         #[cfg(debug_assertions)]
@@ -231,7 +244,7 @@ mod recording {
     }
 
     impl State {
-        pub(super) fn new(value: crate::draw::State) -> Self {
+        pub(super) fn new(value: Box<crate::draw::State>) -> Self {
             Self { value: UnsafeCell::new(value), busy: Default::default() }
         }
 
@@ -247,10 +260,10 @@ mod recording {
             // SAFETY: State is !Sync, and the flag excludes reentry until
             // Borrow drops, including on unwind. The callback cannot return
             // a reference tied to this borrow.
-            f(unsafe { &mut *self.value.get() })
+            f(unsafe { &mut **self.value.get() })
         }
 
-        pub(super) fn get_mut(&mut self) -> &mut crate::draw::State {
+        pub(super) fn get_mut(&mut self) -> &mut Box<crate::draw::State> {
             self.value.get_mut()
         }
 
@@ -609,7 +622,7 @@ pub(crate) struct Detached {
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    _state: Option<Box<crate::draw::State>>,
 }
 
 impl Detached {
@@ -795,10 +808,10 @@ fn maybe_cut(this: This, units: u32) {
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync::Mutex::new(Vec::new());
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
+fn spare_state() -> Box<crate::draw::State> {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
@@ -826,18 +839,92 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
+/// What one [`detach`] gives the lists it takes: idle host lists and
+/// cleared draw states, each pool's taken under one taking of its lock for
+/// the whole submission instead of once a list, and what is left given
+/// back the same way when it ends.
+struct Spares {
+    lists: Vec<Idle>,
+    states: Vec<Box<crate::draw::State>>,
+}
+
+impl Spares {
+    /// At most `n` of each, as many as the pools hold.
+    fn take(n: usize) -> Self {
+        let lists = {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            let at = idle.0.len().saturating_sub(n);
+            let lists: Vec<Idle> = idle.0.drain(at..).collect();
+            idle.1 -= lists.iter().map(|l| l.1).sum::<u64>();
+            lists
+        };
+        let states = {
+            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            let at = spare.len().saturating_sub(n);
+            spare.drain(at..).collect()
+        };
+        Spares { lists, states }
+    }
+
+    /// As [`spare_list`]: one of those taken, or a new one.
+    fn list(&mut self) -> Option<crate::host::HostList> {
+        match self.lists.pop() {
+            Some(Idle(list, _)) => Some(list),
+            None => new_spare_list(),
+        }
+    }
+
+    /// As [`spare_state`].
+    fn state(&mut self) -> Box<crate::draw::State> {
+        self.states.pop().unwrap_or_default()
+    }
+}
+
+impl Drop for Spares {
+    fn drop(&mut self) {
+        // Within the pools' bounds, as `recycle` keeps them (others may have
+        // given lists back meanwhile); what does not fit is let go.
+        if !self.lists.is_empty() {
+            let keep_all = keep_command_memory();
+            let mut over = Vec::new();
+            {
+                let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                for Idle(list, bytes) in self.lists.drain(..) {
+                    if keep_all || (idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1) {
+                        idle.0.push(Idle(list, bytes));
+                        idle.1 += bytes;
+                    } else {
+                        over.push(list);
+                    }
+                }
+            }
+            // Released outside the lock.
+            drop(over);
+        }
+        if !self.states.is_empty() {
+            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            let room = IDLE_MOST.0.saturating_sub(spare.len());
+            let n = self.states.len().min(room);
+            spare.extend(self.states.drain(..n));
+        }
+    }
+}
+
+/// A new closed host list on no allocator, for [`spare_list`].
+fn new_spare_list() -> Option<crate::host::HostList> {
+    crate::host::host().and_then(|h| {
+        let mut list = h.new_closed_list().ok()?;
+        list.mark_title();
+        Some(list)
+    })
+}
+
 /// A closed host list on no allocator, for a title list whose host side a
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
 fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
-        crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list().ok()?;
-            list.mark_title();
-            Some(list)
-        })
-    })
+    idle_list().or_else(new_spare_list)
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -1284,9 +1371,10 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let _place = crate::submitzones::enter(crate::submitzones::Place::Detach);
+    let mut spares = Spares::take(lists.len());
     take_in_order(lists, |this, taken| {
         let spare = crate::submitzones::enter(crate::submitzones::Place::DetachSpare);
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spares.list() else {
             return;
         };
         drop(spare);
@@ -1304,7 +1392,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         list.cut_units = 0;
         let (uploads, state) = {
             let _state = crate::submitzones::enter(crate::submitzones::Place::DetachState);
-            list.take_recording(&host)
+            list.take_recording_for(&host, spares.state())
         };
         taken.extend(earlier.into_iter().map(|part| Detached {
             host: part.host,
@@ -1503,7 +1591,7 @@ fn new_list(
             }
         }),
         state: {
-            let mut state = crate::draw::State::default();
+            let mut state = Box::<crate::draw::State>::default();
             state.set_pipeline(pipeline);
             recording::State::new(state)
         },
@@ -7162,6 +7250,41 @@ mod spec_guard_tests {
                 "{label}: readback matched {} bytes ({rows} rows x {row_bytes} bytes)",
                 expected.len(),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod spares_tests {
+    use super::*;
+
+    /// What moves at a detach is a pointer: the host list and the draw
+    /// state are boxed ([`crate::host::HostList`], `recording::State`).
+    #[test]
+    fn a_detach_moves_pointers_not_the_lists_and_states() {
+        assert_eq!(size_of::<crate::host::HostList>(), size_of::<usize>());
+        assert_eq!(size_of::<Option<crate::host::HostList>>(), size_of::<usize>());
+        println!(
+            "sizes moved before: host list {} bytes, draw state {} bytes",
+            size_of::<crate::host::HostListInner>(),
+            size_of::<crate::draw::State>()
+        );
+    }
+
+    /// The states a detach takes and does not use go back to the pool.
+    #[test]
+    fn spare_states_left_over_go_back() {
+        let mine: Vec<Box<crate::draw::State>> = (0..3).map(|_| Box::default()).collect();
+        let at: Vec<usize> = mine.iter().map(|s| std::ptr::from_ref(&**s) as usize).collect();
+        SPARE_STATES.lock().unwrap().extend(mine);
+        let mut spares = Spares::take(2);
+        assert_eq!(spares.states.len(), 2);
+        let used = spares.state();
+        drop(spares);
+        let used_at = std::ptr::from_ref(&*used) as usize;
+        let pool: Vec<usize> = SPARE_STATES.lock().unwrap().iter().map(|s| std::ptr::from_ref(&**s) as usize).collect();
+        for a in &at {
+            assert_eq!(pool.contains(a), *a != used_at, "{a:#x}");
         }
     }
 }
