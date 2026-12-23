@@ -15700,6 +15700,7 @@ impl<'a> Lower<'a> {
             let at = (b, j);
             if self.scalar.get(&at).is_some_and(|a| a.param == CODE || a.param == MEMORY)
                 || self.made_of.evals.contains(&at)
+                || self.merged_reads.contains_key(&at)
             {
                 continue;
             }
@@ -15755,6 +15756,8 @@ impl<'a> Lower<'a> {
             self.s.m.bin(head, Bin::Add, addr, k)
         };
         let guarded = lo != 0 || self.s.m.known_u32_max(addr, 12) > u32::MAX - shift_max - last_byte;
+        #[cfg(test)]
+        MERGE_GROUPS.with_borrow_mut(|g| g.push((members.iter().map(|m| (m.1, m.2)).collect(), lo, hi, guarded)));
         let (fast, slow, join) = if guarded {
             let reach = self.s.m.i32(last_byte);
             let t = self.s.m.bin(head, Bin::Add, s, reach);
@@ -26066,6 +26069,14 @@ thread_local! {
     pub(crate) static MERGE_NOTES: std::cell::RefCell<HashMap<&'static str, u32>> = std::cell::RefCell::new(HashMap::new());
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests: each merged group's members (distance in dwords, dwords), lowest and end
+    /// dword, and whether it is guarded.
+    #[allow(clippy::type_complexity)]
+    pub(crate) static MERGE_GROUPS: std::cell::RefCell<Vec<(Vec<(i32, u32)>, i32, i32, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn merge_note(_why: &'static str) {
     #[cfg(test)]
     MERGE_NOTES.with_borrow_mut(|m| *m.entry(_why).or_insert(0) += 1);
@@ -26095,16 +26106,24 @@ mod merged_read_tests {
     /// `s_buffer_load_dwordx2` at 16 (plus `s<soffset>`), then storing their sum: its
     /// pre-optimisation op names, and whether its DXIL has a conditional branch.
     fn lowered(soffset: u8, bounds: bool) -> (Vec<String>, Vec<u8>) {
+        let loads = [(0x08, 8, 4, 0, soffset), (0x08, 9, 4, 4, soffset), (0x08, 10, 4, 12, soffset), (0x09, 12, 4, 16, soffset)];
+        lowered_with(&[], &loads, &[8, 9, 10, 12, 13], bounds)
+    }
+
+    /// As [`lowered`]: `prelude` after the descriptor loads (s[4:7] the SRV), then each
+    /// `(op, sdata, sbase, offset, soffset)` scalar buffer load, then the sum of `sum`'s SGPRs stored.
+    fn lowered_with(prelude: &[u32], loads: &[(u32, u8, u8, u32, u8)], sum: &[u32], bounds: bool) -> (Vec<String>, Vec<u8>) {
         let s_mov_b32 = |sdst: u32, src0: u32| 0xBE80_0000 | sdst << 16 | 0x03 << 8 | src0;
         let s_load_dwordx4 = |dst: u32, base: u32| [0x3D << 26 | 0x02 << 18 | dst << 6 | base >> 1, 125 << 25];
         let mut words = vec![s_mov_b32(1, 0x80), s_mov_b32(3, 0x80)];
         words.extend(s_load_dwordx4(4, 0));
         words.extend(s_load_dwordx4(20, 2));
-        for (op, sdata, offset) in [(0x08, 8, 0), (0x08, 9, 4), (0x08, 10, 12), (0x09, 12, 16)] {
-            words.extend(smem_buffer(op, sdata, 4, offset, soffset));
+        words.extend(prelude);
+        for &(op, sdata, sbase, offset, soffset) in loads {
+            words.extend(smem_buffer(op, sdata, sbase, offset, soffset));
         }
-        words.push(0x7E00_0000 | 1 << 9 | 8); // v_mov_b32 v0, s8
-        for s in [9u32, 10, 12, 13] {
+        words.push(0x7E00_0000 | 1 << 9 | sum[0]); // v_mov_b32 v0, s<sum[0]>
+        for &s in &sum[1..] {
             words.push((0x25 << 25) | s); // v_add_nc_u32 v0, s<s>, v0
         }
         // buffer_store_dword v0, off, s[20:23], 0
@@ -26180,6 +26199,30 @@ mod merged_read_tests {
         let (guarded, _) = lowered(0, true);
         let (guarded_alone, _) = lowered(0, false);
         assert_eq!(raw_loads(&guarded), raw_loads(&guarded_alone) + 2, "register offset: {guarded:?} against {guarded_alone:?}");
+    }
+
+    #[test]
+    fn register_offsets_of_one_root_reloaded_descriptors_and_earlier_dwords_merge() {
+        // s29 = s0 + 16; s[24:27] the SRV's descriptor loaded again. Reads in code order:
+        // dword s0+8, dword s0+0 (before the first), a pair at s29+0 (s0+16), dword s0+4
+        // through the reloaded descriptor: bytes 0..24 of s0, two loads behind the guard.
+        let mut prelude = vec![0x8000_0000 | 29 << 16 | 0x90 << 8]; // s_add_u32 s29, s0, 16
+        prelude.extend([0x3D << 26 | 0x02 << 18 | 24 << 6, 125 << 25]); // s_load_dwordx4 s[24:27], s[0:1]
+        let loads = [(0x08, 8, 4, 8, 0), (0x08, 9, 4, 0, 0), (0x09, 10, 4, 0, 29), (0x08, 12, 24, 4, 0)];
+        super::MERGE_NOTES.with_borrow_mut(|m| m.clear());
+        super::MERGE_GROUPS.with_borrow_mut(|g| g.clear());
+        let _ = lowered_with(&prelude, &loads, &[8, 9, 10, 11, 12], true);
+        let notes = super::MERGE_NOTES.with_borrow(|m| m.clone());
+        assert_eq!(notes.get("merged"), Some(&1), "{notes:?}");
+        // From the first read (s0+8): s0+0 two dwords back, the pair two on, s0+4 one
+        // back; guarded, as the lowest offset may wrap below 0.
+        let groups = super::MERGE_GROUPS.with_borrow(|g| g.clone());
+        assert_eq!(groups, vec![(vec![(-2, 1), (2, 2), (-1, 1)], -2, 4, true)]);
+        // Another root (s30, not s0 plus a constant) stays apart.
+        let other = [(0x08, 8, 4, 8, 0), (0x08, 9, 4, 0, 30)];
+        super::MERGE_GROUPS.with_borrow_mut(|g| g.clear());
+        let _ = lowered_with(&[], &other, &[8, 9], true);
+        assert!(super::MERGE_GROUPS.with_borrow(|g| g.is_empty()));
     }
 }
 
