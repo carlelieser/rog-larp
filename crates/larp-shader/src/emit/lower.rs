@@ -15517,24 +15517,127 @@ impl<'a> Lower<'a> {
         out
     }
 
+    /// A scalar memory offset operand as a root value plus a constant: `None` for no
+    /// register (root `None`), else the value it reads followed back through
+    /// `s_mov_b32`, and `s_add`/`s_sub`/`s_addk` of a constant, in the console's own code
+    /// (two offsets of one root differ by the difference of their constants, modulo 2^32).
+    fn scalar_offset(&self, inst: &Inst, op: &Operand) -> Option<(Option<Value>, u32)> {
+        match *op {
+            Operand::Scalar { code: NULL, .. } => Some((None, 0)),
+            Operand::Scalar { code, .. } if code < 106 => Some(self.root_plus(inst.read(Reg::S(code))?, 8)),
+            Operand::Const(c) => crate::resource::inline(c).map(|k| (None, k)),
+            Operand::Literal(k) => Some((None, k)),
+            _ => None,
+        }
+    }
+
+    /// [`Self::scalar_offset`] of the value `v`, through at most `depth` instructions.
+    fn root_plus(&self, v: Value, depth: u8) -> (Option<Value>, u32) {
+        let here = (Some(v), 0);
+        if depth == 0 || self.fixed.phi_at.contains_key(&v) {
+            return here;
+        }
+        let Some(&b) = self.fixed.def_block.get(&v) else {
+            return here;
+        };
+        let p = self.x.p;
+        let Some(def) = p.blocks[b].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v)) else {
+            return here;
+        };
+        let Fields::Sop { src, imm, .. } = &def.fields else {
+            return here;
+        };
+        // (only the result's own register: an s_add also writes SCC)
+        if def.writes.iter().find(|w| w.1 == v).is_none_or(|w| !matches!(w.0, Reg::S(_))) {
+            return here;
+        }
+        let konst = |op: &Operand| match *op {
+            Operand::Const(c) => crate::resource::inline(c),
+            Operand::Literal(k) => Some(k),
+            _ => None,
+        };
+        let reg = |op: &Operand| match *op {
+            Operand::Scalar { code, .. } if code < 106 => def.read(Reg::S(code)),
+            _ => None,
+        };
+        let follow = |x: Value, k: u32| {
+            let (root, c) = self.root_plus(x, depth - 1);
+            (root, c.wrapping_add(k))
+        };
+        match (def.name(), src.len()) {
+            ("s_mov_b32", 1) => match (reg(&src[0]), konst(&src[0])) {
+                (Some(x), _) => follow(x, 0),
+                (None, Some(k)) => (None, k),
+                _ => here,
+            },
+            ("s_add_u32" | "s_add_i32", 2) => match (reg(&src[0]), konst(&src[0]), reg(&src[1]), konst(&src[1])) {
+                (Some(x), _, _, Some(k)) | (_, Some(k), Some(x), _) => follow(x, k),
+                (_, Some(a), _, Some(c)) => (None, a.wrapping_add(c)),
+                _ => here,
+            },
+            ("s_sub_u32" | "s_sub_i32", 2) => match (reg(&src[0]), konst(&src[1])) {
+                (Some(x), Some(k)) => follow(x, k.wrapping_neg()),
+                _ => here,
+            },
+            ("s_addk_i32", 1) => match (reg(&src[0]), imm) {
+                (Some(x), Some(k)) => follow(x, i32::from(*k as i16) as u32),
+                _ => here,
+            },
+            _ => here,
+        }
+    }
+
+    /// Whether descriptors `a` and `b` are one view: the same source, or dwords `first..`
+    /// of two scalar loads of the same registers at the same offset (the console loads a
+    /// descriptor again for each use; the tables do not change while a program runs).
+    fn same_view(&self, a: &Source, b: &Source) -> bool {
+        if a == b {
+            return true;
+        }
+        let (Source::Loaded { load: la, first: fa }, Source::Loaded { load: lb, first: fb }) = (a, b) else {
+            return false;
+        };
+        let p = self.x.p;
+        let (ia, ib) = (&p.blocks[la.0].insts[la.1], &p.blocks[lb.0].insts[lb.1]);
+        let (
+            Fields::Smem { base: Operand::Scalar { code: ca, .. }, offset: oa, soffset: sa, .. },
+            Fields::Smem { base: Operand::Scalar { code: cb, .. }, offset: ob, soffset: sb, .. },
+        ) = (&ia.fields, &ib.fields)
+        else {
+            return false;
+        };
+        fa == fb
+            && ia.name() == ib.name()
+            && oa == ob
+            && ia.read(Reg::S(*ca)).is_some()
+            && ia.read(Reg::S(*ca)) == ib.read(Reg::S(*cb))
+            && ia.read(Reg::S(*ca + 1)) == ib.read(Reg::S(*cb + 1))
+            && self.scalar_offset(ia, sa).is_some()
+            && self.scalar_offset(ia, sa) == self.scalar_offset(ib, sb)
+    }
+
     /// Later `s_buffer_load_dword*` of block `site.0` that read the same raw heap view
-    /// `src` as the one at `site` (`addr`, `count` dwords), at the same register offset
-    /// and a fixed number of dwords past it within [`MERGED_READ_BYTES`], read with it
-    /// as one load of up to four dwords per 16 bytes: the dwords of `site`'s load, the
-    /// later ones' kept in [`Self::merged_reads`] for their own sites. `None` where no
-    /// later load qualifies, or the host does not bound raw offsets by the view
+    /// as the one at `site` (`src`, or the same descriptor loaded again: [`Self::same_view`])
+    /// at an offset a fixed number of bytes from its own (`addr`, `count` dwords) either
+    /// way, all within [`MERGED_READ_BYTES`], read with it as one load of up to four
+    /// dwords per 16 bytes: the dwords of `site`'s load, the later ones' kept in
+    /// [`Self::merged_reads`] for their own sites. Offsets in registers are compared as a
+    /// root value plus a constant ([`Self::scalar_offset`]). `None` where no later load
+    /// qualifies, or the host does not bound raw offsets by the view
     /// ([`host_bounds_raw_offsets`]).
     ///
     /// Each load on its own reads its dwords at `max(a, a + shift)`, `a` its own byte
     /// offset ([`Self::shifted_bounded`]), and a byte offset near 2^32 wraps onto the
-    /// view's first bytes there. Where `addr + shift + 4 * (last dword)` stays below
-    /// 2^32 (the guard: the 32-bit sum's carry), no member's offset or shifted offset
-    /// wraps, every member reads at `addr + shift` plus its distance, and one load at
-    /// `addr + shift` gives the same dwords (the host bounds each dword of a raw load by
-    /// the view). Elsewhere each member is read as before. A guard the offset's known
-    /// bound settles is left out. Loads are read early only past instructions that
-    /// write no memory, in straight code of the block (no open span, guarded code,
-    /// wave section or mesh allocation), so the values reach the later loads' places.
+    /// view's first bytes there. With `first` the lowest member's offset (`addr` less
+    /// some dwords, modulo 2^32): where `first + shift + 4 * (last dword)` stays below
+    /// 2^32 (the guard: the 32-bit sum's carry, which also fails where `first` wrapped
+    /// below 0), no member's offset or shifted offset wraps, every member reads at
+    /// `first + shift` plus its distance, and loads at `first + shift` give the same
+    /// dwords (the host bounds each dword of a raw load by the view). Elsewhere each
+    /// member is read as before. A guard the offset's known bound settles is left out.
+    /// Loads are read early only past instructions that write no memory, in straight
+    /// code of the block (no open span, guarded code, wave section or mesh allocation),
+    /// so the values reach the later loads' places.
     #[allow(clippy::too_many_arguments)]
     fn merged_scalar_reads(
         &mut self,
@@ -15547,28 +15650,31 @@ impl<'a> Lower<'a> {
         count: u32,
     ) -> Option<Vec<V>> {
         let (b, i) = site;
-        if !host_bounds_raw_offsets()
-            || super::by_hash::current_lowering().bounded_scalar_reads
-            || self.span.is_some()
-            || self.guard_depth != 0
-            || self.sections.contains_key(&b)
-            || self.mesh_alloc.as_ref().is_some_and(|plan| plan.alloc_at.0 == b)
-            || !self.s.m.handle_from_heap(h)
-            || 4 * count >= MERGED_READ_BYTES
-        {
+        let why = [
+            (!host_bounds_raw_offsets(), "host"),
+            (super::by_hash::current_lowering().bounded_scalar_reads, "bounded"),
+            (self.span.is_some(), "span"),
+            (self.guard_depth != 0, "guarded"),
+            (self.sections.contains_key(&b), "section"),
+            (self.mesh_alloc.as_ref().is_some_and(|plan| plan.alloc_at.0 == b), "mesh"),
+            (!self.s.m.handle_from_heap(h), "root view"),
+            (4 * count >= MERGED_READ_BYTES, "wide"),
+        ]
+        .into_iter()
+        .find(|w| w.0);
+        if let Some((_, why)) = why {
+            merge_note(why);
             return None;
         }
         let Fields::Smem { offset: first, soffset, .. } = &inst.fields else {
             return None;
         };
-        let soffset_value = |inst: &Inst, op: &Operand| match *op {
-            Operand::Scalar { code: NULL, .. } => Some(None),
-            Operand::Scalar { code, .. } => inst.read(Reg::S(code)).map(Some),
-            _ => None,
+        let Some(so) = self.scalar_offset(inst, soffset) else {
+            merge_note("register offset unknown");
+            return None;
         };
-        let so = soffset_value(inst, soffset)?;
-        // (site, first dword past `addr`, dwords)
-        let mut members: Vec<(Site, u32, u32)> = Vec::new();
+        // (site, its first dword's distance from `addr`'s in dwords, dwords)
+        let mut members: Vec<(Site, i32, u32)> = Vec::new();
         let p = self.x.p;
         let insts = &p.blocks[b].insts;
         for (j, later) in insts.iter().enumerate().skip(i + 1).take(MERGED_READ_LOOKAHEAD) {
@@ -15594,38 +15700,68 @@ impl<'a> Lower<'a> {
             let at = (b, j);
             if self.scalar.get(&at).is_some_and(|a| a.param == CODE || a.param == MEMORY)
                 || self.made_of.evals.contains(&at)
-                || self.descriptors.get(&(at, false)).is_none_or(|&d| d != src)
-                || soffset_value(later, soffset) != Some(so)
             {
                 continue;
             }
-            let delta = i64::from(*offset) - i64::from(*first);
-            if delta <= 0 || delta % 4 != 0 || delta + 4 * i64::from(n) > i64::from(MERGED_READ_BYTES) {
+            if self.descriptors.get(&(at, false)).is_none_or(|&d| !self.same_view(d, src)) {
+                merge_note("later: other view");
                 continue;
             }
-            members.push((at, delta as u32 / 4, n));
+            let Some(later_so) = self.scalar_offset(later, soffset).filter(|o| o.0 == so.0) else {
+                merge_note("later: other register offset");
+                continue;
+            };
+            // `addr` of the later load less this one's, modulo 2^32, in dwords either way
+            let delta = (*offset as u32).wrapping_sub(*first as u32).wrapping_add(later_so.1.wrapping_sub(so.1)) as i32;
+            if delta % 4 != 0 || delta.unsigned_abs() + 4 * n >= MERGED_READ_BYTES {
+                merge_note("later: out of reach");
+                continue;
+            }
+            members.push((at, delta / 4, n));
         }
+        // dwords from `lo` (relative to `addr`) up to `hi`, within the reach
+        let lo = members.iter().map(|m| m.1).min().unwrap_or(0).min(0);
+        let hi = members.iter().map(|m| m.1 + m.2 as i32).max().unwrap_or(0).max(count as i32);
+        members.retain(|m| m.1 + m.2 as i32 - lo <= (MERGED_READ_BYTES / 4) as i32 && hi - m.1 <= (MERGED_READ_BYTES / 4) as i32);
         if members.is_empty() {
+            merge_note("alone");
             return None;
         }
-        let dwords = members.iter().map(|&(_, d, n)| d + n).max().unwrap_or(0).max(count);
+        let lo = members.iter().map(|m| m.1).min().unwrap_or(0).min(0);
+        let hi = members.iter().map(|m| m.1 + m.2 as i32).max().unwrap_or(0).max(count as i32);
+        if hi - lo > (MERGED_READ_BYTES / 4) as i32 {
+            merge_note("span");
+            return None;
+        }
+        merge_note("merged");
+        let dwords = (hi - lo) as u32;
         let last_byte = 4 * (dwords - 1);
         let (s, shift_max) = shift;
         if shift_max > u32::MAX - last_byte {
             return None;
         }
+        let at_of = |d: i32| (d - lo) as u32;
         let mut needed = vec![false; dwords as usize];
-        needed[..count as usize].fill(true);
+        needed[at_of(0) as usize..(at_of(0) + count) as usize].fill(true);
         for &(_, d, n) in &members {
-            needed[d as usize..(d + n) as usize].fill(true);
+            needed[at_of(d) as usize..(at_of(d) + n) as usize].fill(true);
         }
         let head = self.cur;
-        let guarded = self.s.m.known_u32_max(addr, 12) > u32::MAX - shift_max - last_byte;
+        // the first dword's offset (where `lo < 0`, below `addr`: a sum that may wrap, which the guard then fails)
+        let first_at = if lo == 0 {
+            addr
+        } else {
+            let k = self.s.m.i32((4 * lo) as u32);
+            self.s.m.bin(head, Bin::Add, addr, k)
+        };
+        let guarded = lo != 0 || self.s.m.known_u32_max(addr, 12) > u32::MAX - shift_max - last_byte;
         let (fast, slow, join) = if guarded {
             let reach = self.s.m.i32(last_byte);
             let t = self.s.m.bin(head, Bin::Add, s, reach);
-            let end = self.s.m.bin(head, Bin::Add, addr, t);
-            let fits = self.s.m.cmp(head, pred::IUGE, end, addr);
+            let end = self.s.m.bin(head, Bin::Add, first_at, t);
+            // (where `addr + 4 * lo` wrapped below 0, the sum is at least 2^32 - 4 * lo and
+            // `last_byte >= -4 * lo`: it carries, and the guard fails as it must)
+            let fits = self.s.m.cmp(head, pred::IUGE, end, first_at);
             let (fast, slow, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
             self.s.m.terminate(head, Term::CondBr(fits, fast, slow));
             (fast, Some(slow), Some(join))
@@ -15633,11 +15769,11 @@ impl<'a> Lower<'a> {
             (head, None, None)
         };
         // One load per 16 bytes, up to the last dword read in them.
-        let o = self.s.m.bin(fast, Bin::Add, addr, s);
+        let o = self.s.m.bin(fast, Bin::Add, first_at, s);
         let mut words: Vec<Option<V>> = vec![None; dwords as usize];
         for chunk in 0..dwords.div_ceil(4) {
-            let lo = 4 * chunk;
-            let Some(top) = (lo..(lo + 4).min(dwords)).rev().find(|&d| needed[d as usize]) else {
+            let c0 = 4 * chunk;
+            let Some(top) = (c0..(c0 + 4).min(dwords)).rev().find(|&d| needed[d as usize]) else {
                 continue;
             };
             let at = if chunk == 0 {
@@ -15646,20 +15782,20 @@ impl<'a> Lower<'a> {
                 let k = self.s.m.i32(16 * chunk);
                 self.s.m.bin(fast, Bin::Add, o, k)
             };
-            let mask = (1u8 << (top - lo + 1)) - 1;
+            let mask = (1u8 << (top - c0 + 1)) - 1;
             // (the dwords' offsets do not pass 2^32 here, and the host bounds each by the view)
             let r = self.s.raw_buffer_load_i32(fast, h, at, mask, 4, true);
-            for d in lo..=top {
+            for d in c0..=top {
                 if needed[d as usize] {
-                    words[d as usize] = Some(self.s.m.extract(fast, r, d - lo));
+                    words[d as usize] = Some(self.s.m.extract(fast, r, d - c0));
                 }
             }
         }
         let word = |d: u32| words[d as usize].expect("a needed dword");
-        let mut out: Vec<V> = (0..count).map(word).collect();
+        let mut out: Vec<V> = (at_of(0)..at_of(0) + count).map(word).collect();
         let mut later: Vec<(Site, Vec<V>)> = members
             .iter()
-            .map(|&(at, d, n)| (at, (d..d + n).map(word).collect()))
+            .map(|&(at, d, n)| (at, (at_of(d)..at_of(d) + n).map(word).collect()))
             .collect();
         if let (Some(slow), Some(join)) = (slow, join) {
             self.s.m.terminate(fast, Term::Br(join));
@@ -15668,7 +15804,7 @@ impl<'a> Lower<'a> {
             let alone = self.raw_buffer_load_dwords(h, addr, Some(shift), None, count);
             let mut alone_later = Vec::with_capacity(members.len());
             for &(_, d, n) in &members {
-                let k = self.s.m.i32(4 * d);
+                let k = self.s.m.i32((4 * d) as u32);
                 let a = self.s.m.bin(self.cur, Bin::Add, addr, k);
                 alone_later.push(self.raw_buffer_load_dwords(h, a, Some(shift), None, n));
             }
@@ -15676,7 +15812,7 @@ impl<'a> Lower<'a> {
             self.s.m.terminate(slow_end, Term::Br(join));
             self.guard_depth -= 1;
             self.cur = join;
-            let mut join_of = |m: &mut super::bitcode::Module, merged: V, single: V| {
+        let mut join_of = |m: &mut super::bitcode::Module, merged: V, single: V| {
                 let ty = m.type_of(merged);
                 let phi = m.phi(join, ty);
                 m.set_phi(phi, vec![(merged, fast), (single, slow_end)]);
@@ -25924,9 +26060,20 @@ mod mad_mac_f16_tests {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests: why each scalar buffer load of a raw heap view was or was not read with later ones.
+    pub(crate) static MERGE_NOTES: std::cell::RefCell<HashMap<&'static str, u32>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn merge_note(_why: &'static str) {
+    #[cfg(test)]
+    MERGE_NOTES.with_borrow_mut(|m| *m.entry(_why).or_insert(0) += 1);
+}
+
 /// The bytes after a scalar buffer load's offset that later loads of the same view and
 /// register offset may lie in to be read with it ([`Lower::merged_scalar_reads`]).
-const MERGED_READ_BYTES: u32 = 64;
+const MERGED_READ_BYTES: u32 = 128;
 /// Instructions after a scalar buffer load searched for such later loads.
 const MERGED_READ_LOOKAHEAD: usize = 96;
 
@@ -26033,5 +26180,25 @@ mod merged_read_tests {
         let (guarded, _) = lowered(0, true);
         let (guarded_alone, _) = lowered(0, false);
         assert_eq!(raw_loads(&guarded), raw_loads(&guarded_alone) + 2, "register offset: {guarded:?} against {guarded_alone:?}");
+    }
+}
+
+#[cfg(test)]
+mod merged_read_survey {
+    /// `LARP_T2_CDXIL=<saved .cdxil>[,...]`: translates each as the AMD host under Wine would
+    /// and prints why its scalar raw reads were or were not merged (a survey, not a check).
+    #[test]
+    #[ignore]
+    fn survey_merged_reads() {
+        let Ok(list) = std::env::var("LARP_T2_CDXIL") else { return };
+        for path in list.split(',') {
+            let bytes = std::fs::read(path).expect("container");
+            super::TEST_HOST_BOUNDS_RAW_OFFSETS.set(Some(true));
+            super::MERGE_NOTES.with_borrow_mut(|m| m.clear());
+            let r = crate::emit::translate(&bytes);
+            let mut notes: Vec<_> = super::MERGE_NOTES.with_borrow(|m| m.iter().map(|(k, v)| (*k, *v)).collect());
+            notes.sort();
+            eprintln!("{path}: ok={} {notes:?}", r.is_ok());
+        }
     }
 }
