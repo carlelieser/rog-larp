@@ -26238,6 +26238,24 @@ mod merged_read_survey {
         }
     }
 
+    /// `LARP_T2_CDXIL=<saved .cdxil>[,...]` `LARP_T2_DUMP=<folder>`: each one's translation for
+    /// the AMD host under Wine (64-lane waves), kept there as `<file name>.dxil`.
+    #[test]
+    #[ignore]
+    fn dump_translations() {
+        let (Ok(list), Ok(dir)) = (std::env::var("LARP_T2_CDXIL"), std::env::var("LARP_T2_DUMP")) else { return };
+        for path in list.split(',') {
+            let bytes = std::fs::read(path).expect("container");
+            super::TEST_HOST_BOUNDS_RAW_OFFSETS.set(Some(true));
+            let wave = std::env::var("LARP_T2_WAVE32").is_ok();
+            super::TEST_HOST_WAVE32.set(Some(wave));
+            let r = crate::emit::translate(&bytes).expect("translation");
+            let name = std::path::Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
+            std::fs::write(format!("{dir}/{name}.dxil"), &r.dxil).expect("dump");
+            super::TEST_HOST_WAVE32.set(None);
+        }
+    }
+
     /// `LARP_T2_CDXIL=<saved .cdxil>[,...]`: whether each translates for a host of 32-lane
     /// waves in its first form (the plain lowering) or needed the later ones (a survey).
     #[test]
@@ -26249,7 +26267,7 @@ mod merged_read_survey {
             super::TEST_HOST_BOUNDS_RAW_OFFSETS.set(Some(true));
             super::TEST_HOST_WAVE32.set(Some(true));
             let r = crate::emit::translate(&bytes);
-            eprintln!("{path}: ok={} plain form={} dxil={}", r.is_ok(), crate::emit::last_form_was_plain(), r.map(|s| s.dxil.len()).unwrap_or(0));
+            eprintln!("{path}: ok={} form={:?} dxil={}", r.is_ok(), crate::emit::last_form(), r.map(|s| s.dxil.len()).unwrap_or(0));
             super::TEST_HOST_WAVE32.set(None);
         }
     }

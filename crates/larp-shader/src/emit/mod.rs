@@ -648,22 +648,22 @@ pub fn translate_native(
         Ok((shader, diag))
     };
     let attempt = || if quad_masked { lower::with_quad_mask(run) } else { run() };
-    // A program named in [`by_hash`]: in waves of 32 where the host runs those too, if its
-    // plain form takes it there (otherwise as any other program).
+    // A program named in [`by_hash`]: in waves of 32 where the host runs those too, if an
+    // exact form takes it there (otherwise as any other program).
     if by_hash::wave32_on_rdna(hash)
         && native.stage == HwStage::Cs
         && native.wave64
         && lower::host_runs_wave64()
         && !host_uses_wave32()
     {
-        let mut plain = false;
-        PLAIN_FORM.set(false);
+        let mut exact = false;
+        FORM.set("");
         let narrow = lower::with_forced_wave32(|| {
             let r = attempt();
-            plain = last_form_was_plain();
+            exact = last_form_is_exact();
             r
         });
-        if plain && narrow.is_ok() {
+        if exact && narrow.is_ok() {
             return narrow;
         }
     }
@@ -1260,7 +1260,7 @@ fn forms(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    PLAIN_FORM.set(false);
+    FORM.set("");
     if let crate::native::StageIo::Cs(compute) = native.io {
         let mut wide = lower::escaping_execz_branches(p, st);
         wide.extend(st.wide.iter().copied());
@@ -1351,7 +1351,7 @@ fn forms(
     // dropped here when the paired form does not take the program at 32 lanes.
     let mut paired_err: Option<(usize, &'static str)> = None;
     // (the result is `original` itself unless the program is stuck at 64 lanes)
-    PLAIN_FORM.set(!stuck && original.is_ok());
+    FORM.set(if !stuck && original.is_ok() { "plain" } else { "" });
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
@@ -1359,6 +1359,7 @@ fn forms(
         if by_hash::rule_of(hash) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, hash, native, p);
             if done(&paired) {
+                FORM.set("lane pairs");
                 return paired.map(|(shader, _)| shader);
             }
             paired_err = lane_pair_data_refusal(&paired);
@@ -1390,6 +1391,7 @@ fn forms(
         if by_hash::rule_of(hash) == Some(by_hash::Rule::WaveWide) {
             let again = widen(c, hash, native, p, false, Some((st, io, res)));
             if done(&again) {
+                FORM.set("wave-wide");
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -1401,6 +1403,7 @@ fn forms(
         if by_hash::rule_of(hash) == Some(by_hash::Rule::WaveWideMade) {
             let again = lower::with_made(|| widen(c, hash, native, p, false, Some((st, io, res))));
             if done(&again) {
+                FORM.set("wave-wide made");
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -1412,6 +1415,7 @@ fn forms(
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, hash, native, p, st, io, res);
                 if done(&again) {
+                    FORM.set("stripped");
                     return again.map(|(shader, _)| shader);
                 }
             }
@@ -1431,6 +1435,7 @@ fn forms(
                 if let Some((p, st, io, res)) = &*deep {
                     let again = emit_program(c, hash, native, p, st, io, res);
                     if done(&again) {
+                        FORM.set("stripped deep");
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -1442,6 +1447,7 @@ fn forms(
                 if by_hash::rule_of(hash) == Some(by_hash::Rule::ConsoleBranches) {
                     let again = lower::with_console_branches(|| widen(c, hash, native, p, true, None));
                     if done(&again) {
+                        FORM.set("console branches");
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -1459,6 +1465,7 @@ fn forms(
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, hash, native, p, st, io, res));
                 if done(&local) {
+                    FORM.set(if exact { "local exact" } else { "local approximate" });
                     return local.map(|(shader, _)| shader);
                 }
             }
@@ -1468,6 +1475,7 @@ fn forms(
                 {
                     let local = lower::with_local_waves(|| emit_program(c, hash, native, p, st, io, res));
                     if done(&local) {
+                        FORM.set(if exact { "local stripped exact" } else { "local stripped approximate" });
                         return local.map(|(shader, _)| shader);
                     }
                 }
@@ -1478,11 +1486,13 @@ fn forms(
             for (p, st, io, res) in forms.iter().flatten() {
                 let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
                 if done(&local) {
+                    FORM.set("local any stripped approximate");
                     return local.map(|(shader, _)| shader);
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
             if done(&local) {
+                FORM.set("local any approximate");
                 return local.map(|(shader, _)| shader);
             }
         }
@@ -1507,6 +1517,7 @@ fn forms(
             let first = std::ptr::eq(base, p).then_some((st, io, res));
             let again = widen(c, hash, native, base, false, first);
             if done(&again) {
+                FORM.set("widen last");
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -1525,6 +1536,7 @@ fn forms(
                 let (again, wide) =
                     ir::without_stall_guard(|| emit_forms(c, hash, native, p, st, io, res));
                 if again.is_ok() && !wide {
+                    FORM.set("no stall guard");
                     return again;
                 }
             }
@@ -1629,14 +1641,22 @@ thread_local! {
 }
 
 thread_local! {
-    /// Whether the last [`forms`] on this thread gave the program's plain form: its first
-    /// lowering, not a wave-wide, local-wave, lane-pair or stripped one.
-    static PLAIN_FORM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Which form the last [`forms`] on this thread gave a console wave64 compute program on a
+    /// host of 32-lane waves: `"plain"` (its first lowering), a later form by name (those
+    /// that are not exact end in `"approximate"`), or `""` (none of these: another stage,
+    /// a refusal, or still 64 lanes).
+    static FORM: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
 }
 
-/// [`PLAIN_FORM`].
-pub(crate) fn last_form_was_plain() -> bool {
-    PLAIN_FORM.get()
+/// [`FORM`].
+pub(crate) fn last_form() -> &'static str {
+    FORM.get()
+}
+
+/// Whether [`last_form`] is one of the exact forms (the plain one or a later exact one).
+pub(crate) fn last_form_is_exact() -> bool {
+    let form = FORM.get();
+    !form.is_empty() && !form.ends_with("approximate")
 }
 
 /// The refusal text of [`BARRIER_IN_WIDE`].

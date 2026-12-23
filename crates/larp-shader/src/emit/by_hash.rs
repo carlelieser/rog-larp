@@ -498,10 +498,11 @@ pub(super) fn stripped_gone_of(h: u64) -> bool {
 }
 
 /// Console wave64 compute programs translated with the forms for 32-lane waves first on a host
-/// that runs waves of 64 and of 32 (AMD RDNA: `lower::with_forced_wave32`), where that form is
-/// the program's plain one and the host's compiler gives it fewer instructions, spills or more
-/// lanes in flight than the 64-lane form. Elsewhere such a host runs the console's 64 lanes.
-/// The counts that chose each: with the entries.
+/// that runs waves of 64 and of 32 (AMD RDNA: `lower::with_forced_wave32`), where an exact form
+/// takes the program there (`super::last_form_is_exact`: its plain form or an exact later one,
+/// never an approximate one) and the host's compiler gives it fewer instructions, spills or
+/// more lanes in flight than the 64-lane form. Elsewhere such a host runs the console's 64
+/// lanes. The form and the counts that chose each: with the entries.
 pub(super) const WAVE32_ON_RDNA: &[u64] = include!("by_hash/wave32_on_rdna.rs");
 
 pub(super) fn wave32_on_rdna(h: u64) -> bool {
@@ -1572,6 +1573,7 @@ mod tests {
             .chain(EXCHANGED_ADDS.iter().copied())
             .chain(ROUNDED_POINT_SAMPLES.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
+            .chain(WAVE32_ON_RDNA.iter().copied())
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
             .chain(super::super::sites::table_hashes())
             .collect();
@@ -1594,6 +1596,7 @@ mod tests {
                     && lowering_of(h1) == lowering_of(h2)
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
+                    && wave32_on_rdna(h1) == wave32_on_rdna(h2)
                     && site_digest(h1) == site_digest(h2);
                 assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
             }
