@@ -6762,7 +6762,33 @@ impl Recording {
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
-pub(crate) struct HostList {
+///
+/// One pointer to what it holds ([`HostListInner`]): a host list moves by
+/// value every time it changes hands (into a title list at its reset, out
+/// at a submission's detach, into a flight, back to the idle lists), and
+/// held inline each of those moves copied all of it (its recording, its
+/// deferred work and their locks, a few kilobytes) on the submitting
+/// thread and the lander ("the title lists detached", "detach: a spare
+/// host list" in `crate::submitzones`).
+pub(crate) struct HostList(Box<HostListInner>);
+
+impl std::ops::Deref for HostList {
+    type Target = HostListInner;
+    #[inline(always)]
+    fn deref(&self) -> &HostListInner {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for HostList {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut HostListInner {
+        &mut self.0
+    }
+}
+
+/// What a [`HostList`] holds, behind its one pointer.
+pub(crate) struct HostListInner {
     /// The host list. Reached only through [`HostList::list`] and
     /// [`HostList::list7`], which open it at its first use since a reset
     /// ([`HostList::reset`] leaves it unopened): a list the title resets and
@@ -15481,7 +15507,7 @@ impl Host {
             let compute_list = unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
             // SAFETY: the freshly created list is live and GetType only queries it.
             let is_direct = unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT;
-            Ok(HostList {
+            Ok(HostList(Box::new(HostListInner {
                 is_direct,
                 #[cfg(debug_assertions)]
                 closed: (!open).into(),
@@ -15537,7 +15563,7 @@ impl Host {
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
-            })
+            })))
         }
     }
 
@@ -34562,7 +34588,7 @@ pub(crate) mod pix_test_support {
         }));
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) };
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
-        let host_list = HostList {
+        let host_list = HostList(Box::new(HostListInner {
             is_direct: true,
             #[cfg(debug_assertions)]
             closed: false.into(),
@@ -34618,7 +34644,7 @@ pub(crate) mod pix_test_support {
             stamps: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             barrier_marks: Mutex::default(),
-        };
+        }));
         (host_list, MockListLog { ops, failures })
     }
 
