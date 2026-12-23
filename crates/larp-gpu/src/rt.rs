@@ -4410,7 +4410,8 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
         ranges.chain(positions),
     );
     l.note_rt_write();
-    l.used_pipeline("[layer: host ray-tracing builds]");
+    static NAME: std::sync::LazyLock<std::sync::Arc<str>> = std::sync::LazyLock::new(|| "[layer: host ray-tracing builds]".into());
+    l.used_pipeline(&NAME);
     // The copies of the positions, from what the builds read.
     let copied = !writes.is_empty();
     if copied {
@@ -4848,7 +4849,8 @@ fn copy_view(address: u64) -> (u64, u32) {
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
-    l.used_pipeline("[layer: position copies]");
+    static NAME: std::sync::LazyLock<std::sync::Arc<str>> = std::sync::LazyLock::new(|| "[layer: position copies]".into());
+    l.used_pipeline(&NAME);
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
     for (k, range) in writes {

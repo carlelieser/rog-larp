@@ -6549,7 +6549,7 @@ struct Recording {
     /// ([`HostList::holds_twin`]), by twin.
     twins: FastMap<usize, std::sync::Arc<crate::resource::Twin>>,
     /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: std::collections::BTreeSet<String>,
+    pipelines: PipelineNames,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -6558,6 +6558,40 @@ struct Recording {
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
     notes: Vec<Note>,
+}
+
+/// The names of the pipelines a list binds ([`HostList::used_pipeline`]),
+/// each once: the pipelines' own shared names, so noting one allocates
+/// nothing and a reset frees no strings. (As a set of `String`s each
+/// pipeline a list bound made a string and a tree node on the recording
+/// thread, freed again at every reset of the list: 0.50 ms a frame of the
+/// lists' reset on the thread that lands them, d31-on1.) Reports see them
+/// sorted, as the set gave them.
+#[derive(Default)]
+pub(crate) struct PipelineNames(Vec<std::sync::Arc<str>>);
+
+impl PipelineNames {
+    /// Notes `name`, unless a pipeline of that name was noted already.
+    pub(crate) fn note(&mut self, name: &std::sync::Arc<str>) {
+        if !self.0.iter().any(|n| std::sync::Arc::ptr_eq(n, name) || **n == **name) {
+            self.0.push(name.clone());
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The names, sorted and each once, for a report.
+    pub(crate) fn sorted(&self) -> std::collections::BTreeSet<String> {
+        self.0.iter().map(|n| n.to_string()).collect()
+    }
+}
+
+impl std::fmt::Debug for PipelineNames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.sorted().fmt(f)
+    }
 }
 
 impl Recording {
@@ -13560,7 +13594,7 @@ fn say_blocked_copy(list: &HostList, dst: usize, src: usize, len: usize, by_copy
         .filter(|&&(_, a, b)| a < src + len && src < b || a < dst + len && dst < b)
         .map(|&(o, a, b)| format!("{a:#x}..{b:#x} by {o:#x}"))
         .collect();
-    let pipelines: Vec<String> = list.recording().pipelines.iter().take(4).cloned().collect();
+    let pipelines: Vec<String> = list.recording().pipelines.sorted().into_iter().take(4).collect();
     tracing::debug!(
         dst = format_args!("{dst:#x}"),
         src = format_args!("{src:#x}"),
@@ -19539,7 +19573,7 @@ impl Host {
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.recording().pipelines.clone())
+                .flat_map(|l| l.recording().pipelines.sorted())
                 .collect();
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
@@ -19548,7 +19582,7 @@ impl Host {
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.recording().pipelines.clone())
+                .flat_map(|l| l.recording().pipelines.sorted())
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
@@ -19557,7 +19591,7 @@ impl Host {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.recording().pipelines.clone();
+                let pipelines = run.recording().pipelines.sorted();
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
             }
             fail(format_args!(
@@ -21094,11 +21128,8 @@ impl HostList {
     }
 
     /// Notes a pipeline the list binds.
-    pub(crate) fn used_pipeline(&self, name: &str) {
-        let pipelines = &mut self.recording().pipelines;
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
-        }
+    pub(crate) fn used_pipeline(&self, name: &std::sync::Arc<str>) {
+        self.recording().pipelines.note(name);
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -33787,6 +33818,24 @@ pub(crate) mod pix_test_support {
         }));
         let unk = unsafe { windows::core::IUnknown::from_raw(raw.cast()) };
         (unk, refs)
+    }
+
+    #[test]
+    fn pipeline_names_are_noted_once_shared_and_reported_sorted() {
+        let mut names = PipelineNames::default();
+        let b: Arc<str> = "b-pipeline".into();
+        let a: Arc<str> = "a-pipeline".into();
+        let b_again: Arc<str> = "b-pipeline".into();
+        names.note(&b);
+        names.note(&a);
+        names.note(&b);
+        names.note(&b_again);
+        assert_eq!(names.0.len(), 2, "each name once, by pointer or by text");
+        assert!(Arc::ptr_eq(&names.0[0], &b), "the pipeline's own name, not a copy");
+        assert_eq!(names.sorted().into_iter().collect::<Vec<_>>(), ["a-pipeline", "b-pipeline"]);
+        assert_eq!(format!("{names:?}"), r#"{"a-pipeline", "b-pipeline"}"#);
+        names.clear();
+        assert!(names.sorted().is_empty());
     }
 
     #[test]
