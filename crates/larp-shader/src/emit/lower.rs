@@ -6276,6 +6276,32 @@ pub fn host_rounds_points() -> bool {
     host_is_amd() && super::on_wine()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_bounds_raw_offsets`], whatever the host.
+    pub(crate) static TEST_HOST_BOUNDS_RAW_OFFSETS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host bounds every byte offset of a raw buffer access by the view's
+/// descriptor, so an offset near 2^32 reads 0 (and a store there is dropped) without the
+/// `UMin(off, 0x7fff_ffc0)` the translation puts in front of unproven raw offsets
+/// (`Shader::op_inner`): an AMD card under Wine. vkd3d-proton gives RADV each raw view as
+/// a storage buffer descriptor whose record count is the view's size, and the card's
+/// range check takes the whole 32-bit offset (gpu-work/oob on the Ryzen Z1's 1002:15bf:
+/// unclamped dwords at 0xffff_fff0..0xffff_fffc read 0). The clamp is for NVIDIA under
+/// vkd3d-proton, which adds the offset to the view's address unbounded. AMD's Windows
+/// driver is not measured, and keeps the clamp. `LARP_RAW_OFFSET_CLAMP=1` keeps every clamp
+/// on any host (the translation as before, for comparisons).
+pub fn host_bounds_raw_offsets() -> bool {
+    #[cfg(test)]
+    if let Some(bounds) = TEST_HOST_BOUNDS_RAW_OFFSETS.get() {
+        return bounds;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let clamp_all = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_RAW_OFFSET_CLAMP"));
+    clamp_all != Some(true) && host_is_amd() && super::on_wine()
+}
+
 /// Whether the host may give a zero the other sign than the arithmetic written: under
 /// Wine, where a shader reaches the card as SPIR-V of vkd3d-proton's, which does not ask
 /// the driver to keep a zero's sign. Mesa then takes `x == 0 || y == 0 ? 0 : x * y` for

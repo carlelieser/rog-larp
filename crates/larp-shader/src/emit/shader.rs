@@ -550,6 +550,27 @@ impl Shader {
         )
     }
 
+    /// Whether raw buffer access `args` (`rawBufferLoad`/`rawBufferStore`
+    /// overload `name`, without the opcode) needs no `UMin` clamp: the host
+    /// bounds raw offsets by the descriptor, the handle is a heap view's, and
+    /// every 32-bit component's dword index `(off >> 2) + k` stays below 2^30.
+    fn raw_offset_bounded(&self, name: &str, args: &[V]) -> bool {
+        if !super::lower::host_bounds_raw_offsets() || !(name.ends_with(".i32") || name.ends_with(".f32")) {
+            return false;
+        }
+        let mask_at = if name.starts_with("rawBufferLoad") { 3 } else { 7 };
+        let (Some(&h), Some(&off), Some(mask)) =
+            (args.first(), args.get(1), args.get(mask_at).and_then(|&m| self.m.int_value(m)))
+        else {
+            return false;
+        };
+        if !self.m.handle_from_heap(h) || !(1..=15).contains(&mask) {
+            return false;
+        }
+        let last = 7 - (mask as u8).leading_zeros();
+        last == 0 || self.m.known_u32_max(off, 12) >> 2 <= (u32::MAX >> 2) - last
+    }
+
     fn op_inner(
         &mut self,
         block: usize,
@@ -577,6 +598,13 @@ impl Shader {
         // clamp when statically proven in bounds; typed ops (68/69, cap
         // 0x07ff_ffff) and atomics (78/79) always stay clamped.
         let clamp = clamp || !matches!(opcode, 139 | 140);
+        // A host that bounds raw offsets by the view's descriptor
+        // (`lower::host_bounds_raw_offsets`) reads 0 at any offset past a heap
+        // view's end, near 2^32 too, without the clamp. Kept where the access's
+        // dwords could pass 2^32: the host splits it into dwords at
+        // `(off >> 2) + k`, and one past 2^32 wraps onto the view's first bytes,
+        // which the clamp reads as 0. Kept for root views (no descriptor bounds).
+        let clamp = clamp && !(matches!(opcode, 139 | 140) && self.raw_offset_bounded(name, args));
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
         let args = match opcode {
@@ -1615,6 +1643,66 @@ mod tests {
             ps_lp.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), true);
         });
         assert_eq!(ps_lp.flags & flags::WAVE_OPS, 0);
+    }
+
+    /// On a host that bounds raw offsets by the descriptor (AMD under Wine), a heap
+    /// view's raw access at an unproven offset has no `UMin` clamp when none of its
+    /// dwords can pass 2^32: one dword, or a wider one whose offset is known small.
+    /// A wider one at any offset, a root view's, and every access on other hosts keep it.
+    #[test]
+    fn raw_offset_clamp_left_out_only_where_the_host_bounds_it() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::emit::lower::TEST_HOST_BOUNDS_RAW_OFFSETS.set(None);
+            }
+        }
+        let _restore = Restore;
+        // (bounding host, heap view, mask, offset known below 2^16, clamps expected)
+        for (bounds, heap, mask, small, clamps) in [
+            (true, true, 1u8, false, 0),
+            (true, true, 15, false, 1),
+            (true, true, 15, true, 0),
+            (true, true, 3, false, 1),
+            (true, false, 1, false, 1),
+            (false, true, 1, false, 1),
+            (false, true, 15, true, 1),
+        ] {
+            crate::emit::lower::TEST_HOST_BOUNDS_RAW_OFFSETS.set(Some(bounds));
+            for store in [false, true] {
+                let mut s = Shader::new(false);
+                let b = s.entry;
+                let zero = s.m.i32(0);
+                let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+                let off = if small {
+                    let k = s.m.i32(0xfffc);
+                    s.m.bin(b, Bin::And, tid, k)
+                } else {
+                    tid
+                };
+                let h = if heap {
+                    s.heap_handle(b, zero, false, false, (if store { 11 | 0x1000 } else { 11 }, 0))
+                } else if store {
+                    s.root_uav_handle(1)
+                } else {
+                    s.root_srv_handle(0)
+                };
+                let (undef, m, four) = (s.m.undef(s.t.i32), s.m.i8(mask), s.m.i32(4));
+                let (_, ops) = recording(|| {
+                    if store {
+                        let void = s.t.void;
+                        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, off, undef, tid, tid, tid, tid, m, four]);
+                    } else {
+                        s.raw_buffer_load_i32(b, h, off, mask, 4, false);
+                    }
+                });
+                let got = ops.iter().filter(|o| *o == "binary.i32").count();
+                assert_eq!(
+                    got, clamps,
+                    "bounds {bounds} heap {heap} mask {mask} small {small} store {store}: {ops:?}"
+                );
+            }
+        }
     }
 
     use crate::emit::bitcode::{Bin, Term};
