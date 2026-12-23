@@ -5177,6 +5177,31 @@ impl Module {
         true
     }
 
+    /// Host scalar instructions of the lane masks the reached blocks compute: a select of
+    /// `i1` values three (`s_and`, `s_andn2`, `s_or` of masks), an `and`, `or` or `xor` of
+    /// them one.
+    pub(crate) fn mask_ops(&self) -> usize {
+        let reached = self.reached();
+        let mut n = 0;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in &blk.body {
+                let inst = &self.insts[id as usize];
+                if self.int_bits(inst.ty) != Some(1) {
+                    continue;
+                }
+                n += match inst.op {
+                    Op::Select(..) => 3,
+                    Op::Bin(Bin::And | Bin::Or | Bin::Xor, ..) => 1,
+                    _ => 0,
+                };
+            }
+        }
+        n
+    }
+
     /// Rewrites single-use `select i1 (c, a, and(a, b))` into `and(a, or(c, b))`
     /// and `select i1 (c, or(a, b), a)` into `or(a, and(c, b))` in place (2 -> 2
     /// ops, zero new allocations) when the inner `and`/`or` is in the same block

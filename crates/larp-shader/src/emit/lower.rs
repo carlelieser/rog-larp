@@ -6678,30 +6678,45 @@ thread_local! {
     static MASK_WAYS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// Whether a translation since this was cleared lowered a lane boolean that way.
     static MASK_WAYS_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Lane-mask instructions of the modules finished since this was cleared
+    /// ([`note_mask_ops`]).
+    pub(super) static MASK_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// `emit` run with lane booleans lowered by the operations they were made by where
-/// that is smaller for each, and, if it took that form anywhere, again with every lane
-/// boolean in decision-diagram form; the translation of fewer DXIL bytes stands (the
-/// first on a tie). Per boolean the made form is smaller, but the diagram's nodes are
-/// shared between booleans that the made form does not share, and the whole program
-/// decides which takes less code. Both are the same program.
+/// `emit` run with lane booleans lowered by the operations they were made by where that
+/// is smaller for each, and, if it took that form anywhere, again with every lane boolean
+/// in decision-diagram form. The made form stands only where its finished module has
+/// fewer host scalar instructions of lane masks ([`MASK_OPS`]) and no more DXIL bytes:
+/// per boolean the made form is smaller, but the diagram's nodes are shared between
+/// booleans that the made form does not share, and the code around the masks changes
+/// with it (a program at its register limit spills by its whole shape), so it is taken
+/// only where the whole program is smaller by both counts. Both are the same program.
+/// Adds a finished module's lane-mask instructions to [`MASK_OPS`].
+pub(super) fn note_mask_ops(n: usize) {
+    MASK_OPS.set(MASK_OPS.get() + n);
+}
+
 pub(super) fn smaller_of_mask_forms<T>(
     mut translate: impl FnMut() -> Result<T, ShaderError>,
     size: impl Fn(&T) -> usize,
 ) -> Result<T, ShaderError> {
-    let used = MASK_WAYS_USED.replace(false);
+    let (used, ops) = (MASK_WAYS_USED.replace(false), MASK_OPS.replace(0));
     let made = translate();
-    let took = MASK_WAYS_USED.replace(used);
-    let Ok(made) = made else { return made };
+    let (took, made_ops) = (MASK_WAYS_USED.replace(used), MASK_OPS.replace(0));
+    let finish = |r| {
+        MASK_OPS.set(ops);
+        r
+    };
+    let Ok(made) = made else { return finish(made) };
     if !took || !MASK_WAYS.get() {
-        return Ok(made);
+        return finish(Ok(made));
     }
     let plain = crate::scope::with_cell(&MASK_WAYS, false, &mut translate);
-    match plain {
-        Ok(plain) if size(&plain) < size(&made) => Ok(plain),
+    let plain_ops = MASK_OPS.get();
+    finish(match plain {
+        Ok(plain) if made_ops >= plain_ops || size(&made) > size(&plain) => Ok(plain),
         _ => Ok(made),
-    }
+    })
 }
 
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and

@@ -1054,6 +1054,7 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise_shader(passes, self.mesh.is_some(), super::shader_d2());
+            super::lower::note_mask_ops(self.m.mask_ops());
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
