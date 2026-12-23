@@ -639,16 +639,17 @@ pub fn translate_native(
         });
         // Host ray queries in place of listed structure walks ([`sites`]); as before if that
         // form does not translate.
+        let size = |s: &HostShader| s.dxil.len();
         let shader = if let Some(q) = sites::substituted_hashed(hash, native, &p) {
-            match translate_built_hashed(c, hash, native, &q) {
+            match lower::smaller_of_mask_forms(|| translate_built_hashed(c, hash, native, &q), size) {
                 Ok(shader) => shader,
                 Err(e) => {
                     sites::note(hash, &format!("translated with its walks: {e}"));
-                    translate_built_hashed(c, hash, native, &p)?
+                    lower::smaller_of_mask_forms(|| translate_built_hashed(c, hash, native, &p), size)?
                 }
             }
         } else {
-            translate_built_hashed(c, hash, native, &p)?
+            lower::smaller_of_mask_forms(|| translate_built_hashed(c, hash, native, &p), size)?
         };
         Ok((shader, diag))
     };

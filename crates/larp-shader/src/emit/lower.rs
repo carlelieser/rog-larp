@@ -6672,6 +6672,37 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
     crate::scope::with_cell(&QUAD_MASK, true, f)
 }
 
+thread_local! {
+    /// Whether lane booleans may be lowered by the operations they were made by
+    /// ([`Lower::boolean`]); off for the second translation of [`smaller_of_mask_forms`].
+    static MASK_WAYS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Whether a translation since this was cleared lowered a lane boolean that way.
+    static MASK_WAYS_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `translate` run with lane booleans lowered by the operations they were made by where
+/// that is smaller for each, and, if it took that form anywhere, again with every lane
+/// boolean in decision-diagram form; the translation of fewer DXIL bytes stands (the
+/// first on a tie). Per boolean the made form is smaller, but the diagram's nodes are
+/// shared between booleans that the made form does not share, and the whole program
+/// decides which takes less code. Both are the same program.
+pub(super) fn smaller_of_mask_forms<T>(
+    mut translate: impl FnMut() -> Result<T, ShaderError>,
+    size: impl Fn(&T) -> usize,
+) -> Result<T, ShaderError> {
+    let used = MASK_WAYS_USED.replace(false);
+    let made = translate();
+    let took = MASK_WAYS_USED.replace(used);
+    let Ok(made) = made else { return made };
+    if !took || !MASK_WAYS.get() {
+        return Ok(made);
+    }
+    match crate::scope::with_cell(&MASK_WAYS, false, &mut translate) {
+        Ok(plain) if size(&plain) < size(&made) => Ok(plain),
+        _ => Ok(made),
+    }
+}
+
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
 /// then rewritten so that every host thread carries console lanes `n` and `n + 32`
 /// ([`super::shader::Shader::pair_lanes`]): a host wave of 32 then is a whole console wave.
@@ -10687,7 +10718,8 @@ impl<'a> Lower<'a> {
             None => st.bools.weighted_ops(b, usize::MAX, false, |n| made.contains_key(&(at, false, n))),
         };
         let made_ops = st.bools.weighted_ops(b, chosen, true, |n| made.contains_key(&(at, false, n)));
-        if made_ops < chosen {
+        if made_ops < chosen && MASK_WAYS.get() {
+            MASK_WAYS_USED.set(true);
             return self.lowered(b, false, true, at);
         }
         match reordered {
