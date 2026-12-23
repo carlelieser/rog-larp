@@ -756,6 +756,7 @@ fn encode_entry(
         | (u32::from(meta.threads.is_some()) << 4)
         | (u32::from(meta.diag.is_some()) << 5)
         | (u32::from(code_key.is_some()) << 6)
+        | (u32::from(s.list_pairs) << 7)
         | (u32::from(facts.bits()) << 8);
     word(&mut out, flags);
     if let Some(threads) = meta.threads {
@@ -875,7 +876,7 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedEntry> {
     }
 
     let flags = r.word()?;
-    if flags & !0xFF7F != 0 {
+    if flags & !0xFFFF != 0 {
         return None;
     }
     let facts = emit::ProgramFacts::from_bits((flags >> 8) as u8)?;
@@ -935,6 +936,7 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedEntry> {
             lds_meetings,
             constant_reads,
             slot_views,
+            list_pairs: flags & (1 << 7) != 0,
         },
         meta: NativeMeta {
             used,

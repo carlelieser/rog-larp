@@ -557,6 +557,7 @@ pub(super) mod gpu {
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
+            list_pairs: true,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -695,6 +696,30 @@ pub(super) mod gpu {
                 return Err(format!("SM {:#x} only", sm.HighestShaderModel.0));
             }
             Ok(Host { device })
+        }
+    }
+
+    /// Writes the table list `words` (one word an entry) at `p` in the form `shader` reads
+    /// it: the pair form of a translation (`HostShader::list_pairs`, `emit::list_pair`, as
+    /// larp-gpu `draw.rs` `write_pairs` writes it) or the word form.
+    ///
+    /// # Safety
+    ///
+    /// Room at `p` for the list in that form.
+    unsafe fn write_list(p: *mut u32, words: &[u32], shader: &HostShader) {
+        if !shader.list_pairs {
+            // SAFETY: the caller's room.
+            unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), p, words.len()) };
+            return;
+        }
+        let heap_view = crate::emit::heap_view_slot();
+        for (k, &w) in words.iter().enumerate() {
+            let [slot, offset] = crate::emit::list_pair(w, heap_view);
+            // SAFETY: the caller's room.
+            unsafe {
+                p.add(2 * k).write(slot);
+                p.add(2 * k + 1).write(offset);
+            }
         }
     }
 
@@ -2886,6 +2911,7 @@ pub(super) mod gpu {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                list_pairs: true,
             };
             if let Ok(mut v) =
                 validator::Validator::load(validator::Validator::default_path().as_deref())
@@ -4959,7 +4985,7 @@ pub(super) mod gpu {
             let mut p = std::ptr::null_mut();
             lists.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
-            p.cast::<u32>().add(1).write(1);
+            write_list(p.cast::<u32>(), &[0, 1], shader);
             lists.Unmap(0, None);
             list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(&root);
@@ -6753,6 +6779,7 @@ pub(super) mod gpu {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                list_pairs: true,
             };
             if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
                 let mut copy = shader.dxil.clone();
@@ -7052,7 +7079,7 @@ pub(super) mod gpu {
                 let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
                 lists.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
                 std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
-                std::ptr::copy_nonoverlapping(t252_words.as_ptr(), p.cast::<u32>(), t252_words.len());
+                write_list(p.cast::<u32>(), t252_words, shader);
                 lists.Unmap(0, None);
 
                 let shifts_bytes = (t253_words.len() * 4).max(256);
@@ -7787,6 +7814,7 @@ pub(super) mod gpu {
             lds_meetings: pl.lds_meetings,
             constant_reads: pl.constant_reads,
             slot_views: pl.slot_views,
+            list_pairs: true,
         };
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())
@@ -8330,6 +8358,7 @@ pub(super) mod gpu {
             lds_meetings: lowered.lds_meetings,
             constant_reads: lowered.constant_reads,
             slot_views: lowered.slot_views,
+            list_pairs: true,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -9096,7 +9125,7 @@ pub(super) mod gpu {
             let mut p = std::ptr::null_mut();
             lists.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
-            p.cast::<u32>().add(1).write(table_slot);
+            write_list(p.cast::<u32>(), &[0, table_slot], shader);
             lists.Unmap(0, None);
 
             list.SetDescriptorHeaps(&[Some(heap.clone())]);

@@ -462,6 +462,10 @@ pub(crate) struct Stage {
 pub(crate) struct Plan {
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
+    /// It reads them in the pair form (`HostShader::list_pairs`,
+    /// `larp_shader::emit::list_pair`): every translation; a hand replacement
+    /// reads the word form.
+    pub(crate) pairs: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -592,6 +596,7 @@ impl Plan {
             .collect();
         Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES),
+            pairs: host.list_pairs,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -2164,6 +2169,7 @@ mod replacement_fallback_tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            list_pairs: false,
         }
     }
 

@@ -300,15 +300,17 @@ fn wave32_and_wave64_dxil_parity() {
     // view and are unchanged. Regenerated with the t253 fix, not before it;
     // again when a raw view's wrap check became one UMax and a table's slot
     // word was taken without a mask (the compute fixtures shrink); again when
-    // view shifts and constant bases were clamped to 2^31 - 1 (they grow).
+    // view shifts and constant bases were clamped to 2^31 - 1 (they grow);
+    // again when the lists became pairs the host decodes (`emit::list_pair`):
+    // each list read loads the entry's two dwords (they grow).
     const EXPECTED: &[(&str, usize, &str)] = &[
-        ("cs_w32_loop", 2604, "73a934080aeb2e00af5a62b0c30801c001d11d0009b841938247f895f182d46a"),
-        ("cs_w32_skip_join", 2872, "8a12ebca4eb44e2b91bf01be146c9a0a4d0d5a0661e504d9a0264e6572c48cfe"),
-        ("cs_w64_skip_join_h32", 2848, "e4878e7a14c27b106eafca514f034740761eb8a81e29c09edb3fd2000d124c6d"),
-        ("cs_w64_skip_join_h64", 2864, "ae9491dbbc5f9f7befb5b73a0f0f561e1ab90f4178eff30dc6bcda906431dd7e"),
-        ("cs_w64_early_out_h32", 2820, "12ff353642380bee1826e384ffcbb7f3de93d2de699138499836a7020dca2893"),
-        ("cs_w32_large", 5196, "805bf5adddce153fadaa8bad3cd590dfad0e4b60929d7ccd7c95697304a98919"),
-        ("cs_w64_large_h32", 3852, "e29d269e95806d5bfb078546033843e97f6c4ae9bfdf46b28554bd57b972cb6a"),
+        ("cs_w32_loop", 2612, "9bbc3090ba7809fb3216151f50c004a5fa57bea54204add8d75a94b02fefc2b2"),
+        ("cs_w32_skip_join", 2880, "e5715edfdd6b8c31961196b253ed064dc91ae91d9b64419ac58a53d994d30303"),
+        ("cs_w64_skip_join_h32", 2856, "b443fd475686474d0ef472d5e0ec62e8825c2c3599e747ae7977609fb81a98c7"),
+        ("cs_w64_skip_join_h64", 2876, "8bf631f4b3d4546530063b2e64c3101e02d69f1b64c3c5126de49ab2446389f1"),
+        ("cs_w64_early_out_h32", 2832, "680433d262b8dba8ea14c1a3262536844a59fb4508bc3a1505a1c9fcaa05a907"),
+        ("cs_w32_large", 5208, "906f0380ed07642151ab8a688498f8e64ca7131f4a8e9646a8c770f2faf98093"),
+        ("cs_w64_large_h32", 3864, "7cbf2e0454ae818f0153ac73cdaa70c10a054140033a2ffbfeed300c38e1572a"),
         ("ps_w32_lane", 1490, "cf05ef3807229852d1c12e720467ebf4c373add6c2691b7430f4629733faf84d"),
         ("ps_w64_lane", 1498, "b150d01cc63218a0db163038fd252741129f49c991ec751ff7f482e2f9f6064b"),
     ];

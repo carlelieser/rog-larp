@@ -693,6 +693,7 @@ fn stub_with(pixel: bool, inputs: Vec<SigElement>, outputs: Vec<SigElement>) -> 
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        list_pairs: false,
     }
 }
 
