@@ -88,7 +88,9 @@ pub const FACTS: u32 = 8;
 /// One read for one place within a block, while nothing is stored.
 pub const LOADS: u32 = 16;
 /// One read for one place of a buffer the program cannot change, over the
-/// blocks above it.
+/// blocks above it; and, in the finished module, a read of one of the host's
+/// own tables made once before each loop whose iterations take it
+/// ([`Module::tables_out_of_loops`]).
 pub const FIXED: u32 = 64;
 /// Loop-invariant instructions computed once, before their natural loop.
 pub const LICM: u32 = 256;
@@ -4303,6 +4305,250 @@ impl Module {
             }
         }
         Some(moved)
+    }
+
+    /// [`FIXED`]: moves each read of one of the host's own tables
+    /// ([`Self::fixed_read`]: the program writes none of them, and a raw read
+    /// faults nowhere) whose place is computed before its natural loop
+    /// (innermost first) to a block run once just before the loop's header,
+    /// with the extracts of its dwords and the chain of clamps and masks a
+    /// dword alone feeds ([`Self::hoistable_index`], one value in for one
+    /// out). A descriptor's entry in the stage's lists is then read once per
+    /// run of the loop instead of once per iteration of every branch that
+    /// takes it, and holds one register per dword the loop takes; the handle
+    /// made from it stays where it is used. Returns whether anything moved
+    /// and whether a block was added.
+    ///
+    /// Run on the finished module, after [`Self::uniform_peak`] is taken for the choice of
+    /// [`HOIST`]'s form (`lower::with_hoist_if_no_more_pressure`): a value moved here is
+    /// taken on every iteration of the loop it leaves, not what that choice weighs.
+    pub(crate) fn tables_out_of_loops(&mut self) -> (bool, bool) {
+        if self.blocks.len() <= 1 {
+            return (false, false);
+        }
+        let ff = self.fixed_funcs();
+        if !ff.buf_load.iter().any(|&b| b) || ff.binding.is_none() {
+            return (false, false);
+        }
+        let mut tree = self.dominator_tree();
+        let mut loops = self.natural_loops(&tree);
+        if loops.is_empty() {
+            return (false, false);
+        }
+        let n = self.insts.len();
+        let mut uses = vec![0u32; n];
+        let mut def_block = vec![usize::MAX; n];
+        for &b in &tree.order {
+            let blk = &self.blocks[b];
+            for &i in blk.phis.iter().chain(&blk.body) {
+                def_block[i as usize] = b;
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(o) = v {
+                        uses[o as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term {
+                uses[c as usize] += 1;
+            }
+        }
+        // Per instruction: the place of a table's read alone, made by the instructions
+        // [`Self::hoistable_index`] takes (every use a table's read's or another such).
+        let mut users: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(o) = v {
+                        users[o as usize].push(i);
+                    }
+                });
+            }
+        }
+        let table_read = |m: &Self, i: u32| {
+            matches!(m.insts[i as usize].op, Op::Call(..))
+                && m.int_bits(m.insts[i as usize].ty).is_none()
+                && m.fixed_read(i, false, &ff)
+        };
+        let mut place: Vec<bool> = (0..n as u32)
+            .map(|i| {
+                def_block[i as usize] != usize::MAX
+                    && matches!(self.insts[i as usize].op, Op::Bin(..) | Op::Cast(..))
+                    && self.int_bits(self.insts[i as usize].ty).is_some_and(|bits| bits > 1)
+                    && uses[i as usize] > 0
+                    && uses[i as usize] as usize == users[i as usize].len()
+                    && self.hoistable_index(i)
+            })
+            .collect();
+        let reads: Vec<bool> = (0..n as u32)
+            .map(|i| def_block[i as usize] != usize::MAX && table_read(self, i))
+            .collect();
+        loop {
+            let mut changed = false;
+            for i in 0..n {
+                if place[i] && !users[i].iter().all(|&u| reads[u as usize] || place[u as usize]) {
+                    place[i] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Per instruction: moved out of a loop as a table's read or made from one.
+        let mut derived = vec![false; n];
+        let mut movable = vec![false; n];
+        // The values moved, per block and instruction; those met twice, by the first.
+        let mut made: FxHashMap<(usize, String), u32> = FxHashMap::default();
+        let mut same: FxHashMap<u32, V> = FxHashMap::default();
+        let (mut moved, mut added) = (false, false);
+        for cur in 0..loops.len() {
+            let header = loops[cur].header;
+            let mut outside = tree.preds[header].iter().copied().filter(|&p| !loops[cur].in_loop[p]);
+            let (Some(entry), None) = (outside.next(), outside.next()) else {
+                continue;
+            };
+            let mut preheader = match self.blocks[entry].term {
+                Some(Term::Br(_)) => Some(entry),
+                Some(Term::CondBr(_, t, f)) if (t == header) != (f == header) => None,
+                _ => continue,
+            };
+            let blocks: Vec<usize> =
+                tree.order.iter().copied().filter(|&b| loops[cur].in_loop[b]).collect();
+            // The table reads and places of the loop that leave it: every operand made in
+            // the loop one that leaves too, and every use of a place one's that leaves.
+            let mut leaves: Vec<u32> = blocks
+                .iter()
+                .flat_map(|&b| self.blocks[b].body.iter().copied())
+                .filter(|&i| reads[i as usize] || place[i as usize])
+                .collect();
+            for &i in &leaves {
+                movable[i as usize] = true;
+            }
+            loop {
+                let before = leaves.len();
+                leaves.retain(|&i| {
+                    let mut ok = true;
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        if let V::Inst(op) = v {
+                            let d = def_block[op as usize];
+                            ok &= d != usize::MAX
+                                && (!loops[cur].in_loop[d] || movable[op as usize]);
+                        }
+                    });
+                    ok &= !place[i as usize] || users[i as usize]
+                        .iter()
+                        .all(|&u| movable[u as usize] || same.contains_key(&u));
+                    if !ok {
+                        movable[i as usize] = false;
+                    }
+                    ok
+                });
+                if leaves.len() == before {
+                    break;
+                }
+            }
+            loop {
+                let mut round = false;
+                for &b in &blocks {
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    let mut kept = Vec::with_capacity(body.len());
+                    for i in body {
+                        let above = preheader.unwrap_or(entry);
+                        let inst = &self.insts[i as usize];
+                        let mut invariant = true;
+                        let mut from_table = false;
+                        let mut one_each = true;
+                        for_each_operand(&inst.op, |v| {
+                            if let V::Inst(op) = v {
+                                let d = def_block[op as usize];
+                                if d == usize::MAX
+                                    || loops[cur].in_loop[d]
+                                    || !dominates(&tree.idom, d, above)
+                                {
+                                    invariant = false;
+                                }
+                                if derived[op as usize] {
+                                    from_table = true;
+                                    one_each &= uses[op as usize] == 1;
+                                }
+                            }
+                        });
+                        let wide = self.int_bits(inst.ty).is_some_and(|bits| bits > 1);
+                        let take = invariant
+                            && match &inst.op {
+                                // A table's read (its result an aggregate of dwords).
+                                Op::Call(..) if self.int_bits(inst.ty).is_none() => movable[i as usize],
+                                // The place of one.
+                                Op::Bin(..) | Op::Cast(..) if place[i as usize] => movable[i as usize],
+                                Op::Extract(..) => from_table,
+                                // A clamp, mask or shift of one value of a table's alone.
+                                Op::Bin(..) | Op::Cast(..) | Op::Call(..) => {
+                                    from_table && one_each && wide && self.hoistable_index(i)
+                                }
+                                _ => false,
+                            };
+                        if !take {
+                            kept.push(i);
+                            continue;
+                        }
+                        let ph = match preheader {
+                            Some(ph) => ph,
+                            None => {
+                                let ph =
+                                    self.split_preheader(entry, header, &mut tree, &mut loops, cur);
+                                preheader = Some(ph);
+                                added = true;
+                                ph
+                            }
+                        };
+                        // One value for one place: a nested loop's copy may meet the outer
+                        // loop's in this block.
+                        map_operands(&mut self.insts[i as usize].op, |v| match v {
+                            V::Inst(o) => same.get(&o).copied().unwrap_or(v),
+                            _ => v,
+                        });
+                        let key = (ph, format!("{:?} {:?}", self.insts[i as usize].ty, self.insts[i as usize].op));
+                        derived[i as usize] = true;
+                        round = true;
+                        moved = true;
+                        if let Some(&first) = made.get(&key) {
+                            same.insert(i, V::Inst(first));
+                            def_block[i as usize] = ph;
+                            derived[first as usize] = true;
+                            continue;
+                        }
+                        made.insert(key, i);
+                        self.blocks[ph].body.push(i);
+                        def_block[i as usize] = ph;
+                    }
+                    self.blocks[b].body = kept;
+                }
+                if !round {
+                    break;
+                }
+            }
+            for &i in &leaves {
+                movable[i as usize] = false;
+            }
+        }
+        if !same.is_empty() {
+            let resolve = |v: V| match v {
+                V::Inst(o) => same.get(&o).copied().unwrap_or(v),
+                _ => v,
+            };
+            for blk in &mut self.blocks {
+                if let Some(Term::CondBr(c, t, f)) = blk.term {
+                    blk.term = Some(Term::CondBr(resolve(c), t, f));
+                }
+            }
+            let (blocks, insts) = (&self.blocks, &mut self.insts);
+            for blk in blocks {
+                for &i in blk.phis.iter().chain(&blk.body) {
+                    map_operands(&mut insts[i as usize].op, resolve);
+                }
+            }
+        }
+        (moved, added)
     }
 
     /// Whether the program holds a store to a buffer or an atomic (texture
@@ -11240,6 +11486,69 @@ mod tests {
             assert!(home(&m, entry_read).is_none_or(|h| h == entry));
             assert_eq!(home(&m, title), Some(b), "a title's buffer read stays in its branch");
         }
+        m.write();
+    }
+
+    #[test]
+    fn fixed_moves_list_reads_out_of_loops_and_keeps_their_handles() {
+        let mut k = kit();
+        let entry = k.b;
+        let h = heap_fns(&mut k.m);
+        let m = &mut k.m;
+        let (i8t, i32t, i1t) = (m.int(8), m.int(32), m.int(1));
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let fb = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+        m.ptr(fb);
+        let binding = m.function("dx.op.createHandleFromBinding", fb, Some(Attr::ReadNone), false);
+        let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let fl = m.func_ty(res_ret, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(fl);
+        let load = m.function("dx.op.rawBufferLoad.i32", fl, Some(Attr::ReadOnly), false);
+        let (table, space, srv) = (m.i32(u32::from(SLOT_TABLES)), m.i32(ROOT_CBV_SPACE), m.i8(0));
+        let bind = m.aggregate(bind_ty, &[table, table, space, srv]);
+        let (op_bind, op_load, undef, pair, eight) =
+            (m.i32(217), m.i32(139), m.undef(i32t), m.i8(3), m.i32(8));
+        let (zero, one, at, end) = (m.i32(0), m.i32(1), m.i32(496), m.i32(999_999));
+        let x = m.call(entry, k.reads, vec![one, one]);
+        let lists = m.call(entry, binding, vec![op_bind, bind, table, h.no]);
+        let lists = m.call(entry, h.ann, vec![h.op_ann, lists, h.props]);
+        // entry -> head -> (then ->) latch -> head | exit; the loop stores.
+        let (head, then, latch, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        m.terminate(entry, Term::Br(head));
+        let count = m.phi(head, i32t);
+        let c = m.cmp(head, pred::IULT, count, x);
+        m.terminate(head, Term::CondBr(c, then, latch));
+        // The entry at a place made in the loop of values made before it: out, with its
+        // place and the clamp its dword alone feeds.
+        let base = m.bin(then, Bin::Add, x, at);
+        let fixed = m.call(then, load, vec![op_load, lists, base, undef, pair, eight]);
+        let slot = m.extract(then, fixed, 0);
+        let idx = m.call(then, h.clamp, vec![h.op_umin, slot, end]);
+        let handle = m.call(then, h.heap, vec![h.op_heap, idx, h.no, h.no]);
+        let ann = m.call(then, h.ann, vec![h.op_ann, handle, h.props]);
+        let title = m.call(then, load, vec![op_load, ann, x, undef, pair, eight]);
+        let word = m.extract(then, title, 0);
+        m.call(then, k.writes, vec![ann, word]);
+        // The entry at a place the loop's counter makes: stays.
+        let varying_at = m.bin(then, Bin::Add, x, count);
+        let varying = m.call(then, load, vec![op_load, lists, varying_at, undef, pair, eight]);
+        let vslot = m.extract(then, varying, 0);
+        m.call(then, k.writes, vec![vslot, word]);
+        m.terminate(then, Term::Br(latch));
+        let next = m.bin(latch, Bin::Add, count, one);
+        let more = m.cmp(latch, pred::IULT, next, eight);
+        m.terminate(latch, Term::CondBr(more, head, exit));
+        m.set_phi(count, vec![(zero, entry), (next, latch)]);
+        m.terminate(exit, Term::Ret);
+        m.optimise(FIXED | DEAD);
+        assert_eq!(m.tables_out_of_loops(), (true, false));
+        assert_eq!(home(m, fixed), Some(entry), "the entry is read once, before the loop");
+        assert_eq!(home(m, base), Some(entry), "with its place");
+        assert_eq!(home(m, slot), Some(entry));
+        assert_eq!(home(m, idx), Some(entry), "with the clamp its dword alone feeds");
+        assert_eq!(home(m, handle), Some(then), "the handle stays where it is used");
+        assert_eq!(home(m, title), Some(then), "a title's buffer read stays");
+        assert_eq!(home(m, varying), Some(then), "a place the loop makes stays");
         m.write();
     }
 

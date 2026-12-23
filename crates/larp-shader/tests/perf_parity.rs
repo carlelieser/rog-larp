@@ -307,7 +307,7 @@ fn wave32_and_wave64_dxil_parity() {
     // live at once do not rise (`lower::with_hoist_if_no_more_pressure`: three
     // compute fixtures read a list entry once above their branches, so they shrink).
     const EXPECTED: &[(&str, usize, &str)] = &[
-        ("cs_w32_loop", 2612, "d63ca42129f4eeb9f1501b744532e159b7a7f31ea6d84920b486aab213d93405"),
+        ("cs_w32_loop", 2608, "77b165382db8c7941ed174631a925106f743968397f818f21575b9f0f7355c2b"),
         ("cs_w32_skip_join", 2880, "e5715edfdd6b8c31961196b253ed064dc91ae91d9b64419ac58a53d994d30303"),
         ("cs_w64_skip_join_h32", 2856, "b443fd475686474d0ef472d5e0ec62e8825c2c3599e747ae7977609fb81a98c7"),
         ("cs_w64_skip_join_h64", 2876, "8bf631f4b3d4546530063b2e64c3101e02d69f1b64c3c5126de49ab2446389f1"),
