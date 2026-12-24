@@ -462,8 +462,8 @@ pub(crate) struct Stage {
 pub(crate) struct Plan {
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
-    /// It reads them in the pair form (`HostShader::list_pairs`,
-    /// `larp_shader::emit::list_pair`): every translation; a hand replacement
+    /// It reads them in the entry form (`HostShader::list_pairs`,
+    /// `larp_shader::emit::list_entry`): every translation; a hand replacement
     /// reads the word form.
     pub(crate) pairs: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
@@ -494,6 +494,10 @@ pub(crate) struct TablePlan {
     /// The entries it names, a bit each (entry k: bit k % 64 of word
     /// k / 64): what a bind tests a list's owed entries against.
     pub(crate) named_bits: Vec<u64>,
+    /// The entries its list must hold for the shader's reads at places its
+    /// code fixes that take the slots unclamped (`list_reach`): the null slot
+    /// past the table's end, a list of null slots where none is made.
+    pub(crate) reach: u32,
     /// The views it picks by a root constant (`root_indexed_views`).
     pub(crate) indexed: Vec<larp_shader::resource::RootIndexedView>,
     /// The entries the shader moves halves through (`half_views`), in order,
@@ -540,6 +544,7 @@ impl Plan {
             .filter(|u| u.root == RootType::Table)
             .map(|u| u.slot)
             .chain(table_used.iter().map(|u| u.slot))
+            .chain(host.list_reach.iter().map(|r| r.0))
             .collect();
         slots.sort_unstable();
         slots.dedup();
@@ -568,6 +573,7 @@ impl Plan {
                     used,
                     named,
                     named_bits,
+                    reach: host.list_reach.iter().filter(|r| r.0 == slot).map(|r| r.1).max().unwrap_or(0),
                     indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
                     halves,
                     half_dwords,
@@ -2170,6 +2176,7 @@ mod replacement_fallback_tests {
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
             list_pairs: false,
+            list_reach: Vec::new(),
         }
     }
 

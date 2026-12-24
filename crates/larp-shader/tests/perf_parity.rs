@@ -301,19 +301,22 @@ fn wave32_and_wave64_dxil_parity() {
     // again when a raw view's wrap check became one UMax and a table's slot
     // word was taken without a mask (the compute fixtures shrink); again when
     // view shifts and constant bases were clamped to 2^31 - 1 (they grow);
-    // again when the lists became pairs the host decodes (`emit::list_pair`):
+    // again when the lists became pairs the host decodes (`emit::list_pair` then):
     // each list read loads the entry's two dwords (they grow); again when handle
     // hoisting became the translator's choice per program where the uniform values
     // live at once do not rise (`lower::with_hoist_if_no_more_pressure`: three
-    // compute fixtures read a list entry once above their branches, so they shrink).
+    // compute fixtures read a list entry once above their branches, so they shrink);
+    // again when the entries became four dwords, one for each kind of use
+    // (`emit::list_entry`), read as one load of three, its slots masked to the null
+    // slot's bits (they grow).
     const EXPECTED: &[(&str, usize, &str)] = &[
-        ("cs_w32_loop", 2608, "77b165382db8c7941ed174631a925106f743968397f818f21575b9f0f7355c2b"),
-        ("cs_w32_skip_join", 2880, "e5715edfdd6b8c31961196b253ed064dc91ae91d9b64419ac58a53d994d30303"),
-        ("cs_w64_skip_join_h32", 2856, "b443fd475686474d0ef472d5e0ec62e8825c2c3599e747ae7977609fb81a98c7"),
-        ("cs_w64_skip_join_h64", 2876, "8bf631f4b3d4546530063b2e64c3101e02d69f1b64c3c5126de49ab2446389f1"),
-        ("cs_w64_early_out_h32", 2832, "680433d262b8dba8ea14c1a3262536844a59fb4508bc3a1505a1c9fcaa05a907"),
-        ("cs_w32_large", 4644, "c38e003eea156b4d82d9deefbf60980a0bd3101f69facf6159dc3ad370e06261"),
-        ("cs_w64_large_h32", 3524, "7d229700f8167e7c16bf6769c5dad8a62de07760b6545a77c6ac7978ef8fccc1"),
+        ("cs_w32_loop", 2612, "f3726d18f123e6e67aa30e0338ea1edbab953480bd568e6eac5beace9210d1c3"),
+        ("cs_w32_skip_join", 2892, "983d8aa77e5ead2dcd525f572edab26e0b4052de0b6c34b5c05c0922c65bddef"),
+        ("cs_w64_skip_join_h32", 2864, "45cbc5744e7b3458ea885fec7ef17285e0c1cfef5dd44b544a019f33bded586c"),
+        ("cs_w64_skip_join_h64", 2888, "3373996906e840a7618894ba2bebd603059f256cbf3ac6d7cf76d918aded6dd8"),
+        ("cs_w64_early_out_h32", 2832, "b6e4795f0f4870c5e633a4608c7a6eca1e8fdd913772753097645abb11b5b61b"),
+        ("cs_w32_large", 4684, "917ec091c17aecd10537dc969f5a2106a9159102058d3b56af5e021eee9d7927"),
+        ("cs_w64_large_h32", 3552, "b3937943f97946152d3ef950e2b0d99c05531b9678e6dd867d8a5b0df58dc106"),
         ("ps_w32_lane", 1490, "cf05ef3807229852d1c12e720467ebf4c373add6c2691b7430f4629733faf84d"),
         ("ps_w64_lane", 1498, "b150d01cc63218a0db163038fd252741129f49c991ec751ff7f482e2f9f6064b"),
     ];

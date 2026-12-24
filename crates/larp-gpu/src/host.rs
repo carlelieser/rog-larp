@@ -8653,18 +8653,19 @@ impl ScratchCursor {
         Some((buffer, at, data.cast()))
     }
 
-    /// Room for `entries` entries of table lists in the pair form (two dwords each,
-    /// `larp_shader::emit::list_pair`), at 8-byte alignment in a chunk's raw SRV.
+    /// Room for `entries` entries of table lists in the entry form (four dwords each,
+    /// `larp_shader::emit::list_entry`), at 16-byte alignment in a chunk's raw SRV.
     #[inline]
     pub(crate) fn pairs<'a>(
         &mut self,
         list: &'a HostList,
         entries: usize,
-    ) -> Option<(windows::core::InterfaceRef<'a, ID3D12Resource>, u64, *mut u64)> {
+    ) -> Option<(windows::core::InterfaceRef<'a, ID3D12Resource>, u64, *mut [u32; 4])> {
+        const BYTES: u64 = larp_shader::emit::LIST_ENTRY_BYTES as u64;
         if entries == 0 {
             return None;
         }
-        let (buffer, at, _, data) = list.scratch_at::<8>((entries as u64).checked_mul(8)?, Some(self))?;
+        let (buffer, at, _, data) = list.scratch_at::<BYTES>((entries as u64).checked_mul(BYTES)?, Some(self))?;
         Some((buffer, at, data.cast()))
     }
 }

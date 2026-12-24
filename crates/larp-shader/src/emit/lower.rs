@@ -63,6 +63,30 @@ enum Val {
     Missing(Why),
 }
 
+/// How [`Lower::heap_handle`] bounds a view slot to the null slot (`VIEW_LIMIT`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Bound {
+    /// `UMin` to the null slot ([`super::shader::Shader::heap_handle`]).
+    Clamp,
+    /// None: an index into the view heap that stops at the end of the title's slots.
+    Title,
+    /// None: a table list's slot the host clamped, read where its list holds an entry
+    /// ([`Lower::in_reach`]); otherwise as [`Bound::Clamp`].
+    List,
+}
+
+/// The dwords of a table list's entry past its first (`shader::list_entry`), as values
+/// of the translation ([`Lower::list_parts`]).
+#[derive(Clone, Copy, Debug)]
+struct ListParts {
+    /// The raw view's slot: the bits of the word the null slot takes.
+    raw: V,
+    /// The byte where its bytes begin in the heap view.
+    offset: V,
+    /// The word: bit 31 (its bytes lie in the heap view) and the slot bits.
+    word: V,
+}
+
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
@@ -92,6 +116,8 @@ pub(crate) struct Lowered {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::list_reach`].
+    pub list_reach: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     /// The two host waves can disagree on lane order across returning counters.
@@ -1667,6 +1693,9 @@ struct Lower<'a> {
     /// entry of a table ([`super::EVERY_ENTRY`]) where one was made at a
     /// place the code does not fix. ([`super::HostShader::slot_views`].)
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
+    /// [`super::HostShader::list_reach`], by root parameter: one past the last entry
+    /// read at a fixed place whose slots a handle takes unclamped ([`Self::in_reach`]).
+    list_reach: BTreeMap<u8, u32>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
@@ -1702,11 +1731,12 @@ struct Lower<'a> {
     /// Cached [`Self::listed_shift_bounded`] results by
     /// `(block, index, allow_in_heap)`.
     listed_shifts: HashMap<(usize, V, bool), (V, u32)>,
-    /// The second dword of a table list's entry (the pair form, `shader::list_pair`: where
-    /// its bytes begin in the heap view), by the value of its first (the slot) as
+    /// The other dwords of a table list's entry (the entry form, `shader::list_entry`: the
+    /// raw view's slot, where its bytes begin in the heap view, and the word), by the
+    /// value of its first (the slot of a handle that is no raw view's) as
     /// [`Self::list_word`] loads it and the choices among those values make it (selects
-    /// and phis of heap indices, [`Self::list_offset`]).
-    list_offsets: HashMap<V, V>,
+    /// and phis of heap indices, [`Self::list_parts`]).
+    list_parts: HashMap<V, ListParts>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -7512,6 +7542,7 @@ impl<'a> Lower<'a> {
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
+            list_reach: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
             descriptors: &fixed.descriptors,
@@ -7531,7 +7562,7 @@ impl<'a> Lower<'a> {
             shifts: HashMap::new(),
             merged_reads: HashMap::new(),
             listed_shifts: HashMap::new(),
-            list_offsets: HashMap::new(),
+            list_parts: HashMap::new(),
             constants: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -8646,6 +8677,7 @@ impl<'a> Lower<'a> {
             cs_group_size: self.cs_group_size,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            list_reach: std::mem::take(&mut self.list_reach).into_iter().collect(),
             dxil,
             user_data,
             samplers: self.samplers,
@@ -15052,11 +15084,13 @@ impl<'a> Lower<'a> {
     }
 
     /// Emits a descriptor heap handle, omitting the `VIEW_LIMIT` `UMin` clamp
-    /// when `!sampler && bounded` (the caller has proved `index <= VIEW_LIMIT`:
-    /// a `ResourceHeap` index already clamped to `view_title_limit() <= VIEW_LIMIT`).
-    /// A slot read from a table's list is never bounded: the list word is read at
-    /// an offset the title computes, and the list view spans the whole scratch
-    /// chunk, so a read past a list yields any 28-bit slot.
+    /// where `bound` says the caller has proved `index <= VIEW_LIMIT` (not for a
+    /// sampler): [`Bound::Title`], a `ResourceHeap` index already clamped to
+    /// `view_title_limit() <= VIEW_LIMIT`; [`Bound::List`], a table list's slot the host
+    /// clamped, read at a place its list holds ([`Self::in_reach`]). Any other slot read
+    /// from a table's list keeps the clamp: it is read at an offset the title computes,
+    /// and the list view spans the whole scratch chunk, so a read past a list yields any
+    /// value.
     fn heap_handle(
         &mut self,
         block: usize,
@@ -15064,10 +15098,13 @@ impl<'a> Lower<'a> {
         sampler: bool,
         nonuniform: bool,
         props: (u32, u32),
-        bounded: bool,
+        bound: Bound,
     ) -> V {
-        if sampler || !bounded {
+        if sampler || bound == Bound::Clamp {
             return self.s.heap_handle(block, index, sampler, nonuniform, props);
+        }
+        if bound == Bound::List {
+            return self.s.listed_heap_handle(block, index, nonuniform, props);
         }
         self.s.flags |= flags::RESOURCE_HEAP;
         #[cfg(test)]
@@ -15107,8 +15144,8 @@ impl<'a> Lower<'a> {
             return self.handle(site, src, false, props);
         }
         let index = self.heap_index(site, first, false)?;
-        let (index, bounded) = self.listed(src, index, false, props);
-        Ok(self.heap_handle(self.cur, index, false, true, props, bounded))
+        let (index, bound) = self.listed(src, index, false, props);
+        Ok(self.heap_handle(self.cur, index, false, true, props, bound))
     }
 
     /// A handle for the descriptor `src` read at `site`.
@@ -15126,11 +15163,11 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
-                let (index, bounded) = self.listed(src, index, sampler, props);
+                let (index, bound) = self.listed(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self.heap_handle(self.cur, index, sampler, per_lane, props, bounded);
+                let h = self.heap_handle(self.cur, index, sampler, per_lane, props, bound);
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -15201,22 +15238,22 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let per_lane = self.split_join(src);
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                let (phi, bounded) = self.listed(src, phi, sampler, props);
-                Ok(self.heap_handle(self.cur, phi, sampler, per_lane, props, bounded))
+                let (phi, bound) = self.listed(src, phi, sampler, props);
+                Ok(self.heap_handle(self.cur, phi, sampler, per_lane, props, bound))
             }
             Source::Select { scc, args } => {
                 let per_lane = self.split_join(src);
                 let index = self.select_index(*scc, args, sampler)?;
-                let (index, bounded) = self.listed(src, index, sampler, props);
-                Ok(self.heap_handle(self.cur, index, sampler, per_lane, props, bounded))
+                let (index, bound) = self.listed(src, index, sampler, props);
+                Ok(self.heap_handle(self.cur, index, sampler, per_lane, props, bound))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
-                let (index, bounded) = self.listed(src, index, sampler, props);
-                Ok(self.heap_handle(self.cur, index, sampler, true, props, bounded))
+                let (index, bound) = self.listed(src, index, sampler, props);
+                Ok(self.heap_handle(self.cur, index, sampler, true, props, bound))
             }
         }
     }
@@ -15369,47 +15406,82 @@ impl<'a> Lower<'a> {
     }
 
     /// The heap slot of the view handle with `props` that `index`, the
-    /// word of `src`, makes, in the current block, together with whether the
-    /// slot is already statically bounded to `<= VIEW_LIMIT` (so
-    /// [`Self::heap_handle`] may omit `UMin(slot, VIEW_LIMIT)`): only a
-    /// `ResourceHeap` index is; a list word is whatever the title's offset
-    /// reads, and keeps the clamp to the null slot.
+    /// first dword of `src`'s entry, makes, in the current block, together with
+    /// how [`Self::heap_handle`] bounds it to `<= VIEW_LIMIT`: a `ResourceHeap`
+    /// index that stops at the end of the title's slots needs nothing
+    /// ([`Bound::Title`]); a table list's entry (the entry form,
+    /// `shader::list_entry`) holds the slot of either kind of handle already
+    /// clamped by the host, and read at a place the host's list holds
+    /// ([`Self::in_reach`]) it is taken as it is ([`Bound::List`]); anything
+    /// else, a list's dword read at a place the code computes included
+    /// (whatever the bytes there are), keeps the clamp to the null slot
+    /// ([`Bound::Clamp`]).
     ///
     /// A raw handle of a shader view (`props == (11, 0)`) read through a
-    /// table's list takes the entry's slot dword either way ([`Self::raw_slot`]:
-    /// the host wrote the heap view's slot there, with bit 31, where the bytes
-    /// lie in the heap view, `shader::list_pair`), and otherwise the slot. Every
-    /// other handle takes the word as a slot as it is (the layer writes a
-    /// slot word with nothing above its slot, larp-gpu `draw.rs`
-    /// `table_word`), bit 31 (`CONSTANTS_IN_HEAP` from `CONSTANTS_OTHER_KIND`)
-    /// included, and keeps the `VIEW_LIMIT` `UMin` clamp so bit-31 words
-    /// always map to `NULL_SLOT`.
-    fn listed(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
+    /// table takes the entry's raw slot (the heap view's slot where its bytes
+    /// lie in the heap view, `shader::list_entry`), and every other handle
+    /// its first dword.
+    fn listed(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, Bound) {
         if sampler {
-            return (index, false);
+            return (index, Bound::Clamp);
         }
         let tl = super::shader::view_title_limit();
         let vl = super::shader::view_heap_limit();
         let heap_bounded = |l: &Self| {
-            tl != 0
-                && (vl == 0 || tl <= vl)
-                && l.through_root(src, RootType::ResourceHeap, true)
+            if tl != 0 && (vl == 0 || tl <= vl) && l.through_root(src, RootType::ResourceHeap, true) {
+                Bound::Title
+            } else {
+                Bound::Clamp
+            }
         };
         if props != (11, 0) {
             self.note_slot(src);
-            // A tabled word is a slot as it is (the layer keeps a slot word's
-            // bits 28..30 clear, larp-gpu `draw.rs` `table_word`), or has bit 31
-            // (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`): unbounded, the heap
-            // handle's `UMin` to the null slot takes the latter there.
-            if self.through_tables(src, false) {
-                return (index, false);
-            }
+        }
+        if !self.through_tables(src, false) {
             return (index, heap_bounded(self));
         }
-        if self.through_tables(src, false) {
-            return (self.raw_slot(index), false);
+        let bound = if self.in_reach(src) { Bound::List } else { Bound::Clamp };
+        if props != (11, 0) {
+            return (index, bound);
         }
-        (index, heap_bounded(self))
+        (self.raw_slot(index), bound)
+    }
+
+    /// Whether every descriptor `src` picks from is read from a table's list at a place
+    /// its code fixes (a scalar load at a fixed offset of the table, not each lane's own),
+    /// at an entry below [`super::shader::LIST_REACH_MOST`]: then the host's list holds that
+    /// entry (it is in [`super::HostShader::list_reach`], noted here), an entry
+    /// `shader::list_entry` made. Elsewhere a read may find bytes no entry is made of (past
+    /// a list, or a list the host does not make), and the slots it takes are clamped.
+    fn in_reach(&mut self, src: &Source) -> bool {
+        let mut entries = Vec::new();
+        for leaf in src.leaves() {
+            let Source::Loaded { load, first } = leaf else {
+                return false;
+            };
+            let Some(a) = self.scalar.get(load) else {
+                return false;
+            };
+            let Some(rp) = self.x.native.layout.get(a.param) else {
+                return false;
+            };
+            if rp.root != RootType::Table || a.dynamic.is_some() || self.x.res.waterfall.loads.contains(load) {
+                return false;
+            }
+            let entry = (u64::from(a.offset) + 4 * u64::from(*first)) / 32;
+            if entry >= u64::from(super::shader::LIST_REACH_MOST) {
+                return false;
+            }
+            entries.push((rp.slot, entry as u32));
+        }
+        if entries.is_empty() {
+            return false;
+        }
+        for (slot, entry) in entries {
+            let reach = self.list_reach.entry(slot).or_insert(0);
+            *reach = (*reach).max(entry + 1);
+        }
+        true
     }
 
     /// Whether the dwords the descriptor load `inst` at `site` writes are
@@ -15469,30 +15541,38 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Whether the slot dword `entry` of a table list's entry (the pair form,
-    /// `shader::list_pair`) says its bytes lie in the heap view
+    /// Whether the table list's entry whose typed slot is `entry` (the entry form,
+    /// `shader::list_entry`) says its bytes lie in the heap view
     /// ([`super::shader::CONSTANTS_IN_HEAP`], [`super::shader::BYTES_IN_HEAP`]:
-    /// bit 31), in the current block.
+    /// bit 31 of its word), in the current block.
     fn in_heap(&mut self, entry: V) -> V {
+        let word = self.list_parts(entry).word;
         let zero = self.s.m.i32(0);
-        self.s.m.cmp(self.cur, pred::SLT, entry, zero)
+        self.s.m.cmp(self.cur, pred::SLT, word, zero)
     }
 
-    /// The heap slot of the raw view a table list's entry with slot dword `entry` is
-    /// read through, in the current block: its low 31 bits, the heap view's slot where
-    /// its bytes lie there (the host decoded the word, `shader::list_pair`), else the
-    /// slot. (A heap index has bit 31 clear: the same index.)
+    /// The heap slot of the raw view the table list's entry whose typed slot is `entry` is
+    /// read through: the heap view's slot where its bytes lie there, else the slot, both
+    /// clamped to the null slot by the host (`shader::list_entry`), the bits of
+    /// the entry's word the null slot takes. (A heap index: the same index.)
     fn raw_slot(&mut self, entry: V) -> V {
-        let low = self.s.m.i32(0x7fff_ffff);
-        self.s.m.bin(self.cur, Bin::And, entry, low)
+        self.list_parts(entry).raw
     }
 
-    /// Where the bytes of the table list's entry with slot dword `entry` begin in the
+    /// Where the bytes of the table list's entry whose typed slot is `entry` begin in the
     /// heap view, below 2^31 (its 16-byte units and the steps of 4 bytes of
-    /// [`super::shader::BYTES_PLACE`], decoded by the host, `shader::list_pair`): the
+    /// [`super::shader::BYTES_PLACE`], decoded by the host, `shader::list_entry`): the
     /// entry's offset dword. 0 for a slot.
     fn heap_bytes(&mut self, entry: V) -> V {
-        self.list_offset(entry)
+        self.list_parts(entry).offset
+    }
+
+    /// The word of the table list's entry whose typed slot is `entry` (the entry form,
+    /// `shader::list_entry`: the slot, or bit 31 and the heap view's slot), as the
+    /// translation took the entry before for the slot's shift and stride word. (A heap
+    /// index: the same index.)
+    fn list_slot_word(&mut self, entry: V) -> V {
+        self.list_parts(entry).word
     }
 
     /// Whether a descriptor `src` picks from is loaded through a root
@@ -15579,7 +15659,7 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let slot = self.raw_slot(entry);
-        // The 16-byte units of the entry's offset (`shader::list_pair`: the word's units,
+        // The 16-byte units of the entry's offset (`shader::list_entry`: the word's units,
         // at most `0x07ff_ffff`, and 0 for a slot): `at` stays a multiple of 16 the host
         // compiler sees (rows of the constants load as one 16-byte read), and below 2^31
         // (see `within_reach`). The same offset for every word the host writes (inside the
@@ -15587,9 +15667,10 @@ impl<'a> Lower<'a> {
         let units = self.s.m.i32(0x7fff_fff0);
         let offset = self.heap_bytes(entry);
         let at = self.s.m.bin(c, Bin::And, offset, units);
-        // (`slot` is a list slot where it is not the heap view's: clamped to the null
-        // slot like every other list slot, see `listed`.)
-        let h = self.heap_handle(c, slot, false, per_lane, (11, 0), false);
+        // (`slot` is clamped to the null slot like every other list slot where the read
+        // may find bytes no entry is made of, see `listed`.)
+        let bound = if self.in_reach(src) { Bound::List } else { Bound::Clamp };
+        let h = self.heap_handle(c, slot, false, per_lane, (11, 0), bound);
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
         }
@@ -16018,48 +16099,56 @@ impl<'a> Lower<'a> {
     }
 
     /// `select(cond, set, clear)` of two heap indices in the current block, with the
-    /// select of their list offsets ([`Self::list_offset`]) where either has one.
+    /// selects of their other list dwords ([`Self::list_parts`]) where either has them.
     fn select_listed(&mut self, cond: V, set: V, clear: V) -> V {
         let c = self.cur;
         let v = self.s.m.select(c, cond, set, clear);
-        if (self.list_offsets.contains_key(&set) || self.list_offsets.contains_key(&clear))
-            && !self.list_offsets.contains_key(&v)
+        if (self.list_parts.contains_key(&set) || self.list_parts.contains_key(&clear))
+            && !self.list_parts.contains_key(&v)
         {
-            let (a, b) = (self.list_offset(set), self.list_offset(clear));
-            let o = self.s.m.select(c, cond, a, b);
-            self.list_offsets.insert(v, o);
+            let (a, b) = (self.list_parts(set), self.list_parts(clear));
+            let raw = self.s.m.select(c, cond, a.raw, b.raw);
+            let offset = self.s.m.select(c, cond, a.offset, b.offset);
+            let word = self.s.m.select(c, cond, a.word, b.word);
+            self.list_parts.insert(v, ListParts { raw, offset, word });
         }
         v
     }
 
-    /// The second dword of the table list entry whose first dword is `index`
-    /// (`shader::list_pair`): where the entry's bytes begin in the heap view. 0 for an
-    /// index that is no list's (a heap index, a slot): it names a slot alone.
-    fn list_offset(&mut self, index: V) -> V {
-        match self.list_offsets.get(&index) {
-            Some(&o) => o,
-            None => self.s.m.i32(0),
+    /// The other dwords of the table list entry whose first dword is `index`
+    /// (`shader::list_entry`). For an index that is no list's (a heap index, a slot), what
+    /// the translation took of it before the entry form: the index itself as the raw
+    /// view's slot and as the word, and offset 0 (it names a slot alone).
+    fn list_parts(&mut self, index: V) -> ListParts {
+        match self.list_parts.get(&index) {
+            Some(&p) => p,
+            None => ListParts { raw: index, offset: self.s.m.i32(0), word: index },
         }
     }
 
-    /// A phi at `join` for a heap index, and for a sampler's none, the phi of its list
-    /// offsets ([`Self::list_offset`]), filled where the index's is
+    /// A phi at `join` for a heap index, and for a sampler's none, the phis of its other
+    /// list dwords ([`Self::list_parts`]), filled where the index's is
     /// ([`Self::fill_listed_phi`]).
     fn listed_phi(&mut self, join: usize, sampler: bool) -> V {
-        let phi = self.s.m.phi(join, self.s.t.i32);
+        let i32t = self.s.t.i32;
+        let phi = self.s.m.phi(join, i32t);
         if !sampler {
-            let o = self.s.m.phi(join, self.s.t.i32);
-            self.list_offsets.insert(phi, o);
+            let raw = self.s.m.phi(join, i32t);
+            let offset = self.s.m.phi(join, i32t);
+            let word = self.s.m.phi(join, i32t);
+            self.list_parts.insert(phi, ListParts { raw, offset, word });
         }
         phi
     }
 
-    /// Fills `phi` ([`Self::listed_phi`]) with `incoming`, and its offsets' phi with the
-    /// offsets of the same values on the same edges.
+    /// Fills `phi` ([`Self::listed_phi`]) with `incoming`, and its other dwords' phis
+    /// with those of the same values on the same edges.
     fn fill_listed_phi(&mut self, phi: V, incoming: Vec<(V, usize)>) {
-        if let Some(&o) = self.list_offsets.get(&phi) {
-            let offsets: Vec<(V, usize)> = incoming.iter().map(|&(v, at)| (self.list_offset(v), at)).collect();
-            self.s.m.set_phi(o, offsets);
+        if let Some(&p) = self.list_parts.get(&phi) {
+            let parts: Vec<(ListParts, usize)> = incoming.iter().map(|&(v, at)| (self.list_parts(v), at)).collect();
+            self.s.m.set_phi(p.raw, parts.iter().map(|&(q, at)| (q.raw, at)).collect());
+            self.s.m.set_phi(p.offset, parts.iter().map(|&(q, at)| (q.offset, at)).collect());
+            self.s.m.set_phi(p.word, parts.iter().map(|&(q, at)| (q.word, at)).collect());
         }
         self.s.m.set_phi(phi, incoming);
     }
@@ -16480,7 +16569,8 @@ impl<'a> Lower<'a> {
                 self.lane_heap_index(src, false)?
             }
         };
-        let mut v = self.load_clamped_slot_word(index);
+        let word = self.list_slot_word(index);
+        let mut v = self.load_clamped_slot_word(word);
         if self.through_tables(src, false) {
             let in_heap = self.in_heap(index);
             let zero = self.s.m.i32(0);
@@ -16597,7 +16687,8 @@ impl<'a> Lower<'a> {
         // slot's dword, which nothing sees: `in_heap` selects the offset below,
         // and the null view read in the other cases gives 0 at any offset.
         let mask = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
-        let slot = self.s.m.bin(c, Bin::And, index, mask);
+        let word = self.list_slot_word(index);
+        let slot = self.s.m.bin(c, Bin::And, word, mask);
         let shift = self.shift_in(slot);
         let res = if !allow_in_heap {
             (self.within_reach(shift), super::shader::CONSTANTS_REACH as u32)
@@ -16820,12 +16911,12 @@ impl<'a> Lower<'a> {
             // The place in the lists, whole entries on from the table's first: that is
             // worked out once for all the descriptors, and the card adds the rest in the
             // load itself.
-            // (An entry of the pair form, `shader::list_pair`, is 8 bytes: a table's
-            // 32-byte descriptor over 4.)
-            let (five, three) = (self.s.m.i32(5), self.s.m.i32(3));
+            // (An entry of the entry form, `shader::list_entry`, is 16 bytes: a table's
+            // 32-byte descriptor over 2.)
+            let (five, four) = (self.s.m.i32(5), self.s.m.i32(4));
             let entry = self.s.m.bin(c, Bin::LShr, addr, five);
-            let byte = self.s.m.bin(c, Bin::Shl, entry, three);
-            let on = self.s.m.i32(at / 4);
+            let byte = self.s.m.bin(c, Bin::Shl, entry, four);
+            let on = self.s.m.i32(at / 2);
             let byte = self.s.m.bin(c, Bin::Add, byte, on);
             return Ok(self.list_word(byte));
         }
@@ -16841,7 +16932,7 @@ impl<'a> Lower<'a> {
     /// The heap index of the descriptor at byte `addr` of what a root
     /// parameter of type `root` points at, in the current block: `addr`
     /// over the descriptor size. A view table's descriptor is the slot in
-    /// dword `addr / 32` of the stage's lists
+    /// entry `addr / 32` of the stage's lists
     /// ([`super::shader::SLOT_TABLES`]), and an index the program computes
     /// into the view heap stops at the end of the title's slots
     /// ([`super::shader::view_title_limit`], a null slot).
@@ -16855,8 +16946,8 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         match root {
             RootType::Table => {
-                let three = self.s.m.i32(3);
-                let byte = self.s.m.bin(c, Bin::Shl, index, three);
+                let four = self.s.m.i32(4);
+                let byte = self.s.m.bin(c, Bin::Shl, index, four);
                 self.list_word(byte)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
@@ -16872,17 +16963,33 @@ impl<'a> Lower<'a> {
     }
 
     /// The entry at byte `byte` of the stage's lists of view slots
-    /// ([`super::shader::SLOT_TABLES`]), in the pair form (`shader::list_pair`): its
-    /// slot dword, with its offset dword kept for [`Self::list_offset`]. `byte` is a
-    /// 32-bit address over 32 times 8, at most `0x3fff_fff8`, and at most `0x4_0000` on:
-    /// below the limit of raw offsets; a multiple of 8.
+    /// ([`super::shader::SLOT_TABLES`]), in the entry form (`shader::list_entry`):
+    /// the slot of a handle that is no raw view's (its dword 2), with the word and offset
+    /// (dwords 0 and 1) and the raw view's slot (the word's low 31 bits) kept for
+    /// [`Self::list_parts`]. `byte` is a 32-bit address over 32 times 16, at most
+    /// `0x7fff_fff0`, and at most `0x8_0000` on: below the limit of raw offsets; a
+    /// multiple of 16.
     fn list_word(&mut self, byte: V) -> V {
         let c = self.cur;
         let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-        let r = self.s.raw_buffer_load_i32(c, h, byte, 3, 8, true);
-        let slot = self.s.m.extract(c, r, 0);
+        // One read of the three dwords: the host compiler loads those a use takes (a raw
+        // view's word and offset, as the pair form read them, or the slot alone of a handle
+        // that is no raw view's) and keeps no other live.
+        let r = self.s.raw_buffer_load_i32(c, h, byte, 7, 16, true);
+        let word = self.s.m.extract(c, r, 0);
         let offset = self.s.m.extract(c, r, 1);
-        self.list_offsets.insert(slot, offset);
+        let slot = self.s.m.extract(c, r, 2);
+        // The raw view's slot, the word's bits the null slot takes: the host clamped it to
+        // the null slot, so the mask changes nothing, and it bounds the slot for the host
+        // compiler, which then folds the descriptor's place in the heap into its load's
+        // offset as it did under the clamp (a word's low 31 bits, with no null slot). The
+        // slot alone is taken as it is (a mask there changes how the host compiler places
+        // its registers, and the counts are no better for it).
+        let null = super::shader::view_heap_limit();
+        let bits = if null == 0 { 0x7fff_ffff } else { u32::MAX >> null.leading_zeros() };
+        let low = self.s.m.i32(bits);
+        let raw = self.s.m.bin(c, Bin::And, word, low);
+        self.list_parts.insert(slot, ListParts { raw, offset, word });
         slot
     }
 
