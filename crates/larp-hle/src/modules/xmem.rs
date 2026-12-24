@@ -3757,14 +3757,20 @@ mod tests {
 
     /// Blocks of every alignment, allocated and freed on several threads at
     /// once, each find their own entry in the sharded registry: all are
-    /// freed, a second free of any finds nothing, and the byte count comes
-    /// back to where it was.
+    /// freed, none is left in the registry, and the byte count comes back to
+    /// where it was. (Every thread allocates before any frees, and checks
+    /// its blocks are gone only once all have freed: a block freed on one
+    /// thread while another still allocates may be handed out again at the
+    /// same address, and registered again, which is no fault.)
     #[test]
     fn blocks_freed_on_many_threads_find_their_shard() {
         let _guard = heap_bytes_guard();
         let before = HEAP_BYTES.load(Ordering::Relaxed);
+        let allocated = std::sync::Barrier::new(8);
+        let freed = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
             for t in 0..8u64 {
+                let (allocated, freed) = (&allocated, &freed);
                 scope.spawn(move || {
                     let mut blocks = Vec::new();
                     for i in 0..500u64 {
@@ -3774,11 +3780,15 @@ mod tests {
                         assert!(!block.is_null());
                         blocks.push((block as usize, attributes));
                     }
+                    allocated.wait();
                     for &(block, attributes) in &blocks {
                         let user = block;
                         assert!(registry(user).lock().unwrap().contains_key(&user));
                         XMemFreeDefault(block as *mut c_void, attributes);
-                        assert!(!registry(user).lock().unwrap().contains_key(&user));
+                    }
+                    freed.wait();
+                    for &(user, _) in &blocks {
+                        assert!(!registry(user).lock().unwrap().contains_key(&user), "freed, not in the registry");
                     }
                 });
             }
