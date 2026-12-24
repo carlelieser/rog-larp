@@ -4318,8 +4318,15 @@ impl Module {
     /// out). A descriptor's entry in the stage's lists is then read once per
     /// run of the loop instead of once per iteration of every branch that
     /// takes it, and holds one register per dword the loop takes; the handle
-    /// made from it stays where it is used. Returns whether anything moved
-    /// and whether a block was added.
+    /// made from it stays where it is used. Where the program stores to no
+    /// buffer ([`Self::stores_to_buffers`]: a texture's store changes none),
+    /// no buffer it reads changes while it runs: every buffer read at a place
+    /// made before the loop leaves it the same way, from whichever branch it
+    /// is in, together with the handle it reads through and the tests and
+    /// choices its place is made of (a raw read faults nowhere, and a handle's
+    /// slot is clamped to the null slot or one the host's list holds), and the
+    /// branches that read the same place read it once. Returns whether
+    /// anything moved and whether a block was added.
     ///
     /// Run on the finished module, after [`Self::uniform_peak`] is taken for the choice of
     /// [`HOIST`]'s form (`lower::with_hoist_if_no_more_pressure`): a value moved here is
@@ -4366,19 +4373,42 @@ impl Module {
                 });
             }
         }
+        // Where the program stores to no buffer, every buffer read is of memory that does
+        // not change while it runs (`fixed_read`'s `every`), and faults nowhere: such a read
+        // leaves its loop as a table's does, with the handle it reads through.
+        let every = !self.stores_to_buffers();
         let table_read = |m: &Self, i: u32| {
             matches!(m.insts[i as usize].op, Op::Call(..))
                 && m.int_bits(m.insts[i as usize].ty).is_none()
-                && m.fixed_read(i, false, &ff)
+                && m.fixed_read(i, every, &ff)
+        };
+        let handle_op = |m: &Self, i: u32| match &m.insts[i as usize].op {
+            Op::Call(f, _) => matches!(
+                m.funcs[*f as usize].name.as_str(),
+                "dx.op.createHandleFromHeap" | "dx.op.annotateHandle" | "dx.op.createHandleFromBinding"
+            ),
+            _ => false,
         };
         let mut place: Vec<bool> = (0..n as u32)
             .map(|i| {
+                let inst = &self.insts[i as usize];
+                let kind = match inst.op {
+                    Op::Bin(..) | Op::Cast(..) => {
+                        self.int_bits(inst.ty).is_some_and(|bits| bits > 1) && self.hoistable_index(i)
+                    }
+                    // The parts of a place: a test of a dword, a choice between two, a dword of
+                    // a read; and the handle a read takes.
+                    Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => every,
+                    Op::Call(..) if handle_op(self, i) => every,
+                    Op::Call(..) => {
+                        every && self.int_bits(inst.ty).is_some_and(|bits| bits > 1) && self.hoistable_index(i)
+                    }
+                    _ => false,
+                };
                 def_block[i as usize] != usize::MAX
-                    && matches!(self.insts[i as usize].op, Op::Bin(..) | Op::Cast(..))
-                    && self.int_bits(self.insts[i as usize].ty).is_some_and(|bits| bits > 1)
+                    && kind
                     && uses[i as usize] > 0
                     && uses[i as usize] as usize == users[i as usize].len()
-                    && self.hoistable_index(i)
             })
             .collect();
         let reads: Vec<bool> = (0..n as u32)
@@ -4484,7 +4514,12 @@ impl Module {
                                 // A table's read (its result an aggregate of dwords).
                                 Op::Call(..) if self.int_bits(inst.ty).is_none() => movable[i as usize],
                                 // The place of one.
-                                Op::Bin(..) | Op::Cast(..) if place[i as usize] => movable[i as usize],
+                                Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Call(..)
+                                    if place[i as usize] =>
+                                {
+                                    movable[i as usize]
+                                }
+                                Op::Extract(..) if place[i as usize] => movable[i as usize] || from_table,
                                 Op::Extract(..) => from_table,
                                 // A clamp, mask or shift of one value of a table's alone.
                                 Op::Bin(..) | Op::Cast(..) | Op::Call(..) => {
@@ -11554,6 +11589,78 @@ mod tests {
         assert_eq!(home(m, handle), Some(then), "the handle stays where it is used");
         assert_eq!(home(m, title), Some(then), "a title's buffer read stays");
         assert_eq!(home(m, varying), Some(then), "a place the loop makes stays");
+        m.write();
+    }
+
+    /// [`Module::tables_out_of_loops`] where the program stores to no buffer (a texture's
+    /// store changes none): a title's buffer read at a place made before the loop leaves it
+    /// too, from the branch it was in, with the handle it reads through and that handle's
+    /// clamp; one read for one place.
+    #[test]
+    fn fixed_moves_buffer_reads_out_of_loops_where_no_buffer_is_stored_to() {
+        let mut k = kit();
+        let entry = k.b;
+        let h = heap_fns(&mut k.m);
+        let m = &mut k.m;
+        let (i8t, i32t, i1t) = (m.int(8), m.int(32), m.int(1));
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let fb = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+        m.ptr(fb);
+        let binding = m.function("dx.op.createHandleFromBinding", fb, Some(Attr::ReadNone), false);
+        let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let fl = m.func_ty(res_ret, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(fl);
+        let load = m.function("dx.op.rawBufferLoad.i32", fl, Some(Attr::ReadOnly), false);
+        let void = m.void();
+        let fs = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(fs);
+        let texture_store = m.function("dx.op.textureStore.i32", fs, Some(Attr::NoUnwind), false);
+        let (table, space, srv) = (m.i32(u32::from(SLOT_TABLES)), m.i32(ROOT_CBV_SPACE), m.i8(0));
+        let bind = m.aggregate(bind_ty, &[table, table, space, srv]);
+        let (op_bind, op_load, undef, pair, eight) =
+            (m.i32(217), m.i32(139), m.undef(i32t), m.i8(3), m.i32(8));
+        let (zero, one, at, end) = (m.i32(0), m.i32(1), m.i32(496), m.i32(999_999));
+        let x = m.call(entry, k.reads, vec![one, one]);
+        let lists = m.call(entry, binding, vec![op_bind, bind, table, h.no]);
+        let lists = m.call(entry, h.ann, vec![h.op_ann, lists, h.props]);
+        // entry -> head -> (a -> b ->) latch -> head | exit: two branches read the same.
+        let (head, a, b, latch, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        m.terminate(entry, Term::Br(head));
+        let count = m.phi(head, i32t);
+        let c = m.cmp(head, pred::IULT, count, x);
+        m.terminate(head, Term::CondBr(c, a, latch));
+        let mut title_reads = Vec::new();
+        let mut handles = Vec::new();
+        for (blk, next) in [(a, b), (b, latch)] {
+            let base = m.bin(blk, Bin::Add, x, at);
+            let entry_read = m.call(blk, load, vec![op_load, lists, base, undef, pair, eight]);
+            let slot = m.extract(blk, entry_read, 0);
+            let idx = m.call(blk, h.clamp, vec![h.op_umin, slot, end]);
+            let handle = m.call(blk, h.heap, vec![h.op_heap, idx, h.no, h.no]);
+            let ann = m.call(blk, h.ann, vec![h.op_ann, handle, h.props]);
+            let title = m.call(blk, load, vec![op_load, ann, x, undef, pair, eight]);
+            let word = m.extract(blk, title, 0);
+            m.call(blk, texture_store, vec![word, count]);
+            title_reads.push(title);
+            handles.push(handle);
+            m.terminate(blk, Term::Br(next));
+        }
+        // A title's read at a place the loop's counter makes: stays.
+        let varying = m.call(latch, load, vec![op_load, lists, count, undef, pair, eight]);
+        let vword = m.extract(latch, varying, 0);
+        m.call(latch, texture_store, vec![vword, count]);
+        let next = m.bin(latch, Bin::Add, count, one);
+        let more = m.cmp(latch, pred::IULT, next, eight);
+        m.terminate(latch, Term::CondBr(more, head, exit));
+        m.set_phi(count, vec![(zero, entry), (next, latch)]);
+        m.terminate(exit, Term::Ret);
+        m.optimise(FIXED | DEAD);
+        assert!(!m.stores_to_buffers());
+        assert_eq!(m.tables_out_of_loops(), (true, false));
+        assert_eq!(home(m, title_reads[0]), Some(entry), "the title's read leaves the loop");
+        assert_eq!(home(m, handles[0]), Some(entry), "with the handle it reads through");
+        assert_eq!(home(m, title_reads[1]), None, "the second branch's read is the first's");
+        assert_eq!(home(m, varying), Some(latch), "a place the loop makes stays");
         m.write();
     }
 
