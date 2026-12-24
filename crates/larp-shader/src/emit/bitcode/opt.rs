@@ -4332,6 +4332,17 @@ impl Module {
     /// [`HOIST`]'s form (`lower::with_hoist_if_no_more_pressure`): a value moved here is
     /// taken on every iteration of the loop it leaves, not what that choice weighs.
     pub(crate) fn tables_out_of_loops(&mut self) -> (bool, bool) {
+        self.tables_out_of_loops_in(false)
+    }
+
+    /// [`Self::tables_out_of_loops`]; with `quiet_loops`, where the program stores to a
+    /// buffer, a loop that holds no store, atomic or barrier changes no buffer while it runs
+    /// either, as far as this thread sees: no write of its own lies between the block before
+    /// the loop and a read in it, and with no barrier in the loop none of another thread's is
+    /// ordered before such a read (D3D orders no other UAV writes without one). Its reads
+    /// then leave it as in a program that stores to none. (`shader::finish_with_exits` takes
+    /// that form where [`Self::uniform_peak_of`] with the title's reads finds it no higher.)
+    pub(crate) fn tables_out_of_loops_in(&mut self, quiet_loops: bool) -> (bool, bool) {
         if self.blocks.len() <= 1 {
             return (false, false);
         }
@@ -4376,8 +4387,9 @@ impl Module {
         // Where the program stores to no buffer, every buffer read is of memory that does
         // not change while it runs (`fixed_read`'s `every`), and faults nowhere: such a read
         // leaves its loop as a table's does, with the handle it reads through.
-        let every = !self.stores_to_buffers();
-        let table_read = |m: &Self, i: u32| {
+        // (`quiet_loops`: per loop below)
+        let stores = self.stores_to_buffers();
+        let table_read = |m: &Self, i: u32, every: bool| {
             matches!(m.insts[i as usize].op, Op::Call(..))
                 && m.int_bits(m.insts[i as usize].ty).is_none()
                 && m.fixed_read(i, every, &ff)
@@ -4389,6 +4401,7 @@ impl Module {
             ),
             _ => false,
         };
+        let places = |every: bool| -> (Vec<bool>, Vec<bool>) {
         let mut place: Vec<bool> = (0..n as u32)
             .map(|i| {
                 let inst = &self.insts[i as usize];
@@ -4412,7 +4425,7 @@ impl Module {
             })
             .collect();
         let reads: Vec<bool> = (0..n as u32)
-            .map(|i| def_block[i as usize] != usize::MAX && table_read(self, i))
+            .map(|i| def_block[i as usize] != usize::MAX && table_read(self, i, every))
             .collect();
         loop {
             let mut changed = false;
@@ -4426,6 +4439,22 @@ impl Module {
                 break;
             }
         }
+        (reads, place)
+        };
+        // (the reads and places of a loop that changes no buffer, and of one that may)
+        let all = places(true);
+        let tabled = if stores { places(false) } else { all.clone() };
+        // Per function: whether a call of it writes a buffer or orders other threads' writes.
+        let writes: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                ["bufferStore", "rawBufferStore", "atomic", "bufferUpdateCounter", "barrier"]
+                    .iter()
+                    .any(|w| name.starts_with(w))
+            })
+            .collect();
         // Per instruction: moved out of a loop as a table's read or made from one.
         let mut derived = vec![false; n];
         let mut movable = vec![false; n];
@@ -4446,6 +4475,11 @@ impl Module {
             };
             let blocks: Vec<usize> =
                 tree.order.iter().copied().filter(|&b| loops[cur].in_loop[b]).collect();
+            let quiet = !stores
+                || quiet_loops && !blocks.iter().flat_map(|&b| &self.blocks[b].body).any(|&i| {
+                    matches!(self.insts[i as usize].op, Op::Call(f, _) if writes[f as usize])
+                });
+            let (reads, place) = if quiet { (&all.0, &all.1) } else { (&tabled.0, &tabled.1) };
             // The table reads and places of the loop that leave it: every operand made in
             // the loop one that leaves too, and every use of a place one's that leaves.
             let mut leaves: Vec<u32> = blocks
@@ -4593,7 +4627,7 @@ impl Module {
 
     /// Whether the program holds a store to a buffer or an atomic (texture
     /// stores change no buffer).
-    fn stores_to_buffers(&self) -> bool {
+    pub(crate) fn stores_to_buffers(&self) -> bool {
         let is_store: Vec<bool> = self
             .funcs
             .iter()
@@ -5488,6 +5522,12 @@ impl Module {
     /// telling which of two forms of one program asks more of the card's scalar registers
     /// ([`HOIST`]'s choice, `lower::with_hoist_if_no_more_pressure`).
     pub(crate) fn uniform_peak(&self) -> usize {
+        self.uniform_peak_of(false)
+    }
+
+    /// [`Self::uniform_peak`]; with `titles`, a title's raw buffer read at a uniform place is
+    /// uniform too (a scalar read on AMD's cards, as the host's tables' are).
+    pub(crate) fn uniform_peak_of(&self, titles: bool) -> usize {
         let reached = self.reached();
         let n = self.insts.len();
         let ff = self.fixed_funcs();
@@ -5543,7 +5583,8 @@ impl Module {
                     Op::Call(f, args) => match kinds[*f as usize] {
                         2 => true,
                         1 => {
-                            let table = !self.funcs[*f as usize].name.contains("rawBufferLoad")
+                            let table = titles
+                                || !self.funcs[*f as usize].name.contains("rawBufferLoad")
                                 || self.fixed_read(i as u32, false, &ff);
                             table && args.iter().all(|&v| operand_uniform(&uniform, v))
                         }
@@ -11662,6 +11703,101 @@ mod tests {
         assert_eq!(home(m, title_reads[1]), None, "the second branch's read is the first's");
         assert_eq!(home(m, varying), Some(latch), "a place the loop makes stays");
         m.write();
+    }
+
+    /// [`Module::tables_out_of_loops`] where the program stores to a buffer: a title's buffer
+    /// read that a loop holding no store, atomic or barrier takes in two branches leaves it
+    /// once, with its handle; in a loop that holds a store or a barrier it stays, and a read
+    /// of the host's own tables still leaves.
+    #[test]
+    fn fixed_moves_buffer_reads_out_of_loops_that_store_to_no_buffer() {
+        // (what the loop holds besides the reads: nothing, a buffer store, a barrier)
+        for inside in 0..3 {
+            let mut k = kit();
+            let entry = k.b;
+            let h = heap_fns(&mut k.m);
+            let m = &mut k.m;
+            let (i8t, i32t, i1t) = (m.int(8), m.int(32), m.int(1));
+            let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+            let fb = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+            m.ptr(fb);
+            let binding = m.function("dx.op.createHandleFromBinding", fb, Some(Attr::ReadNone), false);
+            let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+            let fl = m.func_ty(res_ret, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+            m.ptr(fl);
+            let load = m.function("dx.op.rawBufferLoad.i32", fl, Some(Attr::ReadOnly), false);
+            let void = m.void();
+            let fbar = m.func_ty(void, vec![i32t, i32t]);
+            m.ptr(fbar);
+            let barrier = m.function("dx.op.barrier", fbar, Some(Attr::NoUnwind), false);
+            let (table, space, srv) = (m.i32(u32::from(SLOT_TABLES)), m.i32(ROOT_CBV_SPACE), m.i8(0));
+            let bind = m.aggregate(bind_ty, &[table, table, space, srv]);
+            let (op_bind, op_load, undef, pair, eight) =
+                (m.i32(217), m.i32(139), m.undef(i32t), m.i8(3), m.i32(8));
+            let (zero, one, at, end, op_bar, group) =
+                (m.i32(0), m.i32(1), m.i32(496), m.i32(999_999), m.i32(80), m.i32(1));
+            let x = m.call(entry, k.reads, vec![one, one]);
+            let lists = m.call(entry, binding, vec![op_bind, bind, table, h.no]);
+            let lists = m.call(entry, h.ann, vec![h.op_ann, lists, h.props]);
+            // entry -> head -> (a | b) -> latch -> head | exit, the program's store in exit;
+            // both branches read one place.
+            let (head, ba, bb, latch, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+            m.terminate(entry, Term::Br(head));
+            let count = m.phi(head, i32t);
+            let sum = m.phi(head, i32t);
+            let c = m.cmp(head, pred::IULT, count, x);
+            m.terminate(head, Term::CondBr(c, ba, bb));
+            let mut got = Vec::new();
+            for blk in [ba, bb] {
+                let base = m.bin(blk, Bin::Add, x, at);
+                let entry_read = m.call(blk, load, vec![op_load, lists, base, undef, pair, eight]);
+                let slot = m.extract(blk, entry_read, 0);
+                let idx = m.call(blk, h.clamp, vec![h.op_umin, slot, end]);
+                let handle = m.call(blk, h.heap, vec![h.op_heap, idx, h.no, h.no]);
+                let ann = m.call(blk, h.ann, vec![h.op_ann, handle, h.props]);
+                let title = m.call(blk, load, vec![op_load, ann, x, undef, pair, eight]);
+                let word = m.extract(blk, title, 0);
+                m.terminate(blk, Term::Br(latch));
+                got.push((entry_read, handle, title, word, blk));
+            }
+            let (entry_read, handle, title, _, _) = got[0];
+            let word = m.phi(latch, i32t);
+            m.set_phi(word, vec![(got[0].3, ba), (got[1].3, bb)]);
+            let added = m.bin(latch, Bin::Add, sum, word);
+            match inside {
+                1 => {
+                    m.call(latch, k.writes, vec![added, count]);
+                }
+                2 => {
+                    m.call(latch, barrier, vec![op_bar, group]);
+                }
+                _ => {}
+            }
+            let next = m.bin(latch, Bin::Add, count, one);
+            let more = m.cmp(latch, pred::IULT, next, eight);
+            m.terminate(latch, Term::CondBr(more, head, exit));
+            m.set_phi(count, vec![(zero, entry), (next, latch)]);
+            m.set_phi(sum, vec![(zero, entry), (added, latch)]);
+            m.call(exit, k.writes, vec![added, zero]);
+            m.terminate(exit, Term::Ret);
+            m.optimise(FIXED | DEAD);
+            assert!(m.stores_to_buffers());
+            assert_eq!(m.tables_out_of_loops_in(true), (true, false), "{inside}");
+            // (one read for one place: the other is that one)
+            let once = |m: &Module, x: V, y: V| {
+                let (hx, hy) = (home(m, x), home(m, y));
+                hx == Some(entry) && hy.is_none() || hy == Some(entry) && hx.is_none()
+            };
+            assert!(once(m, got[0].0, got[1].0), "{inside}: the host's table is read once, before the loop");
+            if inside == 0 {
+                assert!(once(m, got[0].2, got[1].2), "{inside}: the title's read leaves the loop");
+                assert!(once(m, got[0].1, got[1].1), "{inside}: with its handle");
+            } else {
+                assert_eq!((home(m, got[0].2), home(m, got[1].2)), (Some(ba), Some(bb)), "{inside}: the title's reads stay");
+            }
+            let _ = (entry_read, handle, title);
+            m.write();
+        }
     }
 
     #[test]

@@ -308,9 +308,11 @@ fn wave32_and_wave64_dxil_parity() {
     // compute fixtures read a list entry once above their branches, so they shrink);
     // again when the entries became four dwords, one for each kind of use
     // (`emit::list_entry`), read as one load of three, its slots masked to the null
-    // slot's bits (they grow).
+    // slot's bits (they grow); again when buffer reads left loops that store nothing in
+    // programs that store elsewhere (`Module::tables_out_of_loops_in`: the loop fixture's
+    // read moves before its loop, same length).
     const EXPECTED: &[(&str, usize, &str)] = &[
-        ("cs_w32_loop", 2612, "f3726d18f123e6e67aa30e0338ea1edbab953480bd568e6eac5beace9210d1c3"),
+        ("cs_w32_loop", 2612, "aca3b3b6b1d6c8041146d3954bf9187f39726224856538a291ad1b383af6f585"),
         ("cs_w32_skip_join", 2892, "983d8aa77e5ead2dcd525f572edab26e0b4052de0b6c34b5c05c0922c65bddef"),
         ("cs_w64_skip_join_h32", 2864, "45cbc5744e7b3458ea885fec7ef17285e0c1cfef5dd44b544a019f33bded586c"),
         ("cs_w64_skip_join_h64", 2888, "3373996906e840a7618894ba2bebd603059f256cbf3ac6d7cf76d918aded6dd8"),

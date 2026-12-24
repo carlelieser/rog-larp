@@ -1103,7 +1103,20 @@ impl Shader {
             super::lower::note_mask_ops(self.m.mask_ops());
             super::lower::note_uniform_peak(self.m.uniform_peak());
             if passes & super::bitcode::opt::FIXED != 0 {
+                // Where the program stores to a buffer, the form whose quiet loops' reads leave
+                // them too where it holds no more scalar values at once (with the title's
+                // reads), else the form that moves only the host's tables' reads.
+                let quiet = self.m.stores_to_buffers().then(|| {
+                    let mut alt = self.m.clone();
+                    alt.tables_out_of_loops_in(true);
+                    alt
+                });
                 self.m.tables_out_of_loops();
+                if let Some(alt) = quiet
+                    && alt.uniform_peak_of(true) <= self.m.uniform_peak_of(true)
+                {
+                    self.m = alt;
+                }
             }
             let used = self.m.usage();
             for (flag, used) in [
