@@ -97,6 +97,12 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// ([`BYTES_IN_HEAP`]), except where the shader takes the dword as a slot
 /// alone ([`super::HostShader::slot_views`]): the host then makes no view
 /// of them.
+///
+/// A stage with [`super::HostShader::list_pairs`] (every translation) reads
+/// its lists in the entry form instead: entry `b / 32` of a list is the four
+/// dwords [`list_entry`] makes of its word, at byte `16 * (b / 32)`, and a
+/// view table's user-data dword is the byte offset of the list times 2. The
+/// word form above stays for the hand replacements' code.
 pub const SLOT_TABLES: u8 = 252;
 
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
@@ -131,6 +137,60 @@ pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
 /// there once and never again.
 pub fn heap_view_slot() -> u32 {
     view_title_limit() + 1
+}
+
+/// Bytes of one entry of a table's list in the entry form
+/// ([`super::HostShader::list_pairs`]): four dwords, [`list_entry`].
+pub const LIST_ENTRY_BYTES: u32 = 16;
+
+/// The most entries of a table a stage reads at places its code fixes
+/// without clamping the slots it finds there ([`super::HostShader::list_reach`]):
+/// past it, every read clamps.
+pub const LIST_REACH_MOST: u32 = 1 << 12;
+
+/// The entry of a table's list in the entry form
+/// ([`super::HostShader::list_pairs`]) for the list word `word` (a slot word,
+/// or a [`CONSTANTS_IN_HEAP`] / [`BYTES_IN_HEAP`] word): the word with its
+/// slot bounded where the host writes it, so that a shader reading an entry
+/// the host's list holds takes its slots as they are. With `pair` the word,
+/// or for a word with bit 31, bit 31 and the heap view's slot
+/// ([`heap_view_slot`]), and `null` the null slot ([`view_heap_limit`], none
+/// for 0):
+///
+/// - dword 0, `pair` with its slot bits clamped to `null` (bit 31 kept):
+///   bit 31 says the bytes lie in the heap view; its low 31 bits are the slot
+///   of a raw view's handle (the heap view's slot where the bytes lie there),
+///   and its slot bits pick the view's shift ([`SLOT_SHIFTS`]) and stride word
+///   ([`SLOT_STRIDES`]). A slot past `null` read those of the null slot before
+///   too, or of a slot past the heap's end, which no view is written to: kept
+///   null, the null slot's are a null view's, as theirs are.
+/// - dword 1, the byte at which the bytes begin in the heap view, below
+///   2^31: the word's 16-byte units and [`BYTES_PLACE`] steps of 4 bytes,
+///   at most `0x7fff_ffff`; 0 for a slot word. Constants (on 16 bytes) take
+///   its bits `4..30`, which drops the place and keeps the 16-byte units,
+///   at most `0x07ff_ffff` of them, as the word's decoding did.
+/// - dword 2, the slot of a handle that is no raw shader view's: `pair`
+///   clamped to `null`, as the shader's heap handle clamps it (a word with
+///   bit 31 reads the null slot).
+/// - dword 3, 0.
+///
+/// The two dwords a raw view takes come first, as the pair form had them, so a
+/// read of an entry holds as many registers as it did. A read at a place the
+/// host's list may not hold (past it, at a place the code computes) clamps the
+/// slots again, which changes nothing in an entry made here.
+///
+/// `heap_view` is [`heap_view_slot`] and `null` [`view_heap_limit`] (taken
+/// once by a caller that writes many).
+#[inline]
+pub fn list_entry(word: u32, heap_view: u32, null: u32) -> [u32; 4] {
+    let null = if null == 0 { u32::MAX } else { null };
+    if word & BYTES_IN_HEAP == 0 {
+        let slot = word.min(null);
+        return [slot, 0, slot, 0];
+    }
+    const PLACE_AT: u32 = BYTES_PLACE.trailing_zeros() - 2;
+    let bytes = word << 4 | (word >> PLACE_AT & BYTES_PLACE >> PLACE_AT);
+    [BYTES_IN_HEAP | heap_view.min(null), bytes.min(0x7fff_ffff), (BYTES_IN_HEAP | heap_view).min(null), 0]
 }
 
 /// Entries of the loop report's buffer ([`loop_report_slot`]), a power of
@@ -550,6 +610,27 @@ impl Shader {
         )
     }
 
+    /// Whether raw buffer access `args` (`rawBufferLoad`/`rawBufferStore`
+    /// overload `name`, without the opcode) needs no `UMin` clamp: the host
+    /// bounds raw offsets by the descriptor, the handle is a heap view's, and
+    /// every 32-bit component's dword index `(off >> 2) + k` stays below 2^30.
+    fn raw_offset_bounded(&self, name: &str, args: &[V]) -> bool {
+        if !super::lower::host_bounds_raw_offsets() || !(name.ends_with(".i32") || name.ends_with(".f32")) {
+            return false;
+        }
+        let mask_at = if name.starts_with("rawBufferLoad") { 3 } else { 7 };
+        let (Some(&h), Some(&off), Some(mask)) =
+            (args.first(), args.get(1), args.get(mask_at).and_then(|&m| self.m.int_value(m)))
+        else {
+            return false;
+        };
+        if !self.m.handle_from_heap(h) || !(1..=15).contains(&mask) {
+            return false;
+        }
+        let last = 7 - (mask as u8).leading_zeros();
+        last == 0 || self.m.known_u32_max(off, 12) >> 2 <= (u32::MAX >> 2) - last
+    }
+
     fn op_inner(
         &mut self,
         block: usize,
@@ -577,6 +658,13 @@ impl Shader {
         // clamp when statically proven in bounds; typed ops (68/69, cap
         // 0x07ff_ffff) and atomics (78/79) always stay clamped.
         let clamp = clamp || !matches!(opcode, 139 | 140);
+        // A host that bounds raw offsets by the view's descriptor
+        // (`lower::host_bounds_raw_offsets`) reads 0 at any offset past a heap
+        // view's end, near 2^32 too, without the clamp. Kept where the access's
+        // dwords could pass 2^32: the host splits it into dwords at
+        // `(off >> 2) + k`, and one past 2^32 wraps onto the view's first bytes,
+        // which the clamp reads as 0. Kept for root views (no descriptor bounds).
+        let clamp = clamp && !(matches!(opcode, 139 | 140) && self.raw_offset_bounded(name, args));
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
         let args = match opcode {
@@ -810,6 +898,15 @@ impl Shader {
         )
     }
 
+    /// [`Self::heap_handle`] of a view slot a table list's entry holds already clamped
+    /// ([`list_entry`]: the host took it to the null slot as this would), read from a
+    /// place the host's list is known to hold ([`super::HostShader::list_reach`]): the
+    /// same handle without the `VIEW_LIMIT` clamp.
+    pub fn listed_heap_handle(&mut self, block: usize, index: V, nonuniform: bool, props: (u32, u32)) -> V {
+        let first_lane = super::lower::heap_first_lane_enabled();
+        self.heap_handle_clamped(block, index, false, nonuniform, props, first_lane, false)
+    }
+
     fn heap_handle_with_first_lane(
         &mut self,
         block: usize,
@@ -818,6 +915,20 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
         first_lane: bool,
+    ) -> V {
+        self.heap_handle_clamped(block, index, sampler, nonuniform, props, first_lane, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn heap_handle_clamped(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        first_lane: bool,
+        clamp: bool,
     ) -> V {
         // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636): table-backed
         // descriptor indices come from `rawBufferLoad` (VGPR). Scalarizing a
@@ -839,7 +950,7 @@ impl Shader {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && limit != 0 {
+        let index = if !sampler && limit != 0 && clamp {
             let null = self.m.i32(limit);
             let i32t = self.t.i32;
             let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
@@ -986,9 +1097,27 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let passes = super::lower::module_passes(super::shader_opt()) & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise_shader(passes, self.mesh.is_some(), super::shader_d2());
+            super::lower::note_mask_ops(self.m.mask_ops());
+            super::lower::note_uniform_peak(self.m.uniform_peak());
+            if passes & super::bitcode::opt::FIXED != 0 {
+                // Where the program stores to a buffer, the form whose quiet loops' reads leave
+                // them too where it holds no more scalar values at once (with the title's
+                // reads), else the form that moves only the host's tables' reads.
+                let quiet = self.m.stores_to_buffers().then(|| {
+                    let mut alt = self.m.clone();
+                    alt.tables_out_of_loops_in(true);
+                    alt
+                });
+                self.m.tables_out_of_loops();
+                if let Some(alt) = quiet
+                    && alt.uniform_peak_of(true) <= self.m.uniform_peak_of(true)
+                {
+                    self.m = alt;
+                }
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
@@ -1617,6 +1746,66 @@ mod tests {
         assert_eq!(ps_lp.flags & flags::WAVE_OPS, 0);
     }
 
+    /// On a host that bounds raw offsets by the descriptor (AMD under Wine), a heap
+    /// view's raw access at an unproven offset has no `UMin` clamp when none of its
+    /// dwords can pass 2^32: one dword, or a wider one whose offset is known small.
+    /// A wider one at any offset, a root view's, and every access on other hosts keep it.
+    #[test]
+    fn raw_offset_clamp_left_out_only_where_the_host_bounds_it() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::emit::lower::TEST_HOST_BOUNDS_RAW_OFFSETS.set(None);
+            }
+        }
+        let _restore = Restore;
+        // (bounding host, heap view, mask, offset known below 2^16, clamps expected)
+        for (bounds, heap, mask, small, clamps) in [
+            (true, true, 1u8, false, 0),
+            (true, true, 15, false, 1),
+            (true, true, 15, true, 0),
+            (true, true, 3, false, 1),
+            (true, false, 1, false, 1),
+            (false, true, 1, false, 1),
+            (false, true, 15, true, 1),
+        ] {
+            crate::emit::lower::TEST_HOST_BOUNDS_RAW_OFFSETS.set(Some(bounds));
+            for store in [false, true] {
+                let mut s = Shader::new(false);
+                let b = s.entry;
+                let zero = s.m.i32(0);
+                let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+                let off = if small {
+                    let k = s.m.i32(0xfffc);
+                    s.m.bin(b, Bin::And, tid, k)
+                } else {
+                    tid
+                };
+                let h = if heap {
+                    s.heap_handle(b, zero, false, false, (if store { 11 | 0x1000 } else { 11 }, 0))
+                } else if store {
+                    s.root_uav_handle(1)
+                } else {
+                    s.root_srv_handle(0)
+                };
+                let (undef, m, four) = (s.m.undef(s.t.i32), s.m.i8(mask), s.m.i32(4));
+                let (_, ops) = recording(|| {
+                    if store {
+                        let void = s.t.void;
+                        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, off, undef, tid, tid, tid, tid, m, four]);
+                    } else {
+                        s.raw_buffer_load_i32(b, h, off, mask, 4, false);
+                    }
+                });
+                let got = ops.iter().filter(|o| *o == "binary.i32").count();
+                assert_eq!(
+                    got, clamps,
+                    "bounds {bounds} heap {heap} mask {mask} small {small} store {store}: {ops:?}"
+                );
+            }
+        }
+    }
+
     use crate::emit::bitcode::{Bin, Term};
 
     fn slow_op(
@@ -1949,6 +2138,66 @@ mod mesh_fold_tests {
         ] {
             assert!(!bad.try_fold_mesh_wave32(), "{label} mesh must NEVER fold to LS=32");
             assert_eq!(bad.threads, Some([128, 1, 1]), "{label} must preserve threads=[128,1,1]");
+        }
+    }
+}
+
+#[cfg(test)]
+mod list_entry_tests {
+    use super::{BYTES_IN_HEAP, BYTES_PLACE, list_entry};
+
+    /// What the translation took of a table list's word before the entry form (`lower`
+    /// `listed`, `in_heap`, `table_constants`, `heap_bytes`, `listed_shift_bounded`,
+    /// `table_slot_word`), and what it takes of the entry: the same for every word, under
+    /// any heap view slot and null slot (`VIEW_LIMIT`) above it, none (0) included; and
+    /// what a read that clamps again takes of an entry, the same.
+    #[test]
+    fn entries_decode_as_the_words_did() {
+        let mut words: Vec<u32> = vec![0, 1, 2, 0x0fff_ffff, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+        for units in [0u32, 1, 2, 0x07ff_fffe, 0x07ff_ffff, 0x0800_0000, 0x0800_0001, 0x0fff_ffff] {
+            for place in 0..4 {
+                words.push(BYTES_IN_HEAP | place << 28 | units);
+            }
+        }
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..100_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            words.push(x as u32);
+            words.push(x as u32 & !0x7000_0000);
+        }
+        for (heap_view, null) in [(14u32, 15u32), (606_783, 1_000_000), (1 << 20, (1 << 21) - 1), (606_783, 0)] {
+            let clamp = |v: u32| if null == 0 { v } else { v.min(null) };
+            for &w in &words {
+                let [word, offset, typed, zero] = list_entry(w, heap_view, null);
+                let raw = word & !BYTES_IN_HEAP;
+                assert_eq!(zero, 0, "{w:#x}: the last dword");
+                let in_heap = (w as i32) < 0;
+                // The word's dword as the pair form had it before (the slot bits and bit 31),
+                // its slot bounded by the null slot.
+                let pair = if in_heap { BYTES_IN_HEAP | heap_view } else { w };
+                assert_eq!(word, pair & BYTES_IN_HEAP | clamp(pair & !BYTES_IN_HEAP), "{w:#x}: the word");
+                assert_eq!((word as i32) < 0, in_heap, "{w:#x}: in the heap view");
+                // A handle that is no raw view's: the word, to the null slot.
+                assert_eq!(typed, clamp(pair), "{w:#x}: slot alone");
+                assert_eq!(clamp(typed), typed, "{w:#x}: slot alone, clamped again");
+                // A raw view's handle: the heap view's slot or the word, to the null slot.
+                let raw_was = if in_heap { heap_view } else { w };
+                assert_eq!(raw, clamp(raw_was), "{w:#x}: raw slot");
+                assert_eq!(clamp(raw), raw, "{w:#x}: raw slot, clamped again");
+                // Constants: their 16-byte units, at most 0x07ff_ffff.
+                let constants = if in_heap { (w & 0x0fff_ffff).min(0x07ff_ffff) << 4 } else { 0 };
+                assert_eq!(offset & 0x7fff_fff0, constants, "{w:#x}: constants");
+                // A raw view's bytes in the heap view: units and place, below 2^31.
+                if in_heap {
+                    let at = BYTES_PLACE.trailing_zeros() - 2;
+                    let bytes = (w << 4 | (w >> at & BYTES_PLACE >> at)).min(0x7fff_ffff);
+                    assert_eq!(offset.min(0x7fff_ffff), bytes, "{w:#x}: bytes");
+                } else {
+                    assert_eq!(offset, 0, "{w:#x}: a slot's offset");
+                }
+            }
         }
     }
 }

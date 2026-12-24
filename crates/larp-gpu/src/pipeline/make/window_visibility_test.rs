@@ -123,6 +123,8 @@ fn window_visibility_dispatch_records_its_wait() {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        list_pairs: false,
+        list_reach: Vec::new(),
     };
     let translated = super::super::Translated {
         code: super::super::Code::take(&mut host_shader),

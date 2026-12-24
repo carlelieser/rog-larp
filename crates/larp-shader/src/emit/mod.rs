@@ -170,7 +170,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, LIST_ENTRY_BYTES, LIST_REACH_MOST, heap_view_slot, list_entry, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -566,6 +566,18 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// It reads its tables' lists ([`SLOT_TABLES`]) in the entry form: each
+    /// entry four dwords, decoded by the host ([`list_entry`]), and a view
+    /// table's user-data dword the list's byte offset times 2. Every
+    /// translation; never a hand replacement, which reads the word form.
+    pub list_pairs: bool,
+    /// By view table (root parameter, in order), the entries its list must
+    /// hold: one past the last the program reads at a place its code fixes
+    /// and takes the slots of as they are, unclamped (at most
+    /// [`LIST_REACH_MOST`]). The host writes the null slot at any of them
+    /// past the table's end, and a list of null slots for a table it does
+    /// not list, so that every such read finds an entry [`list_entry`] made.
+    pub list_reach: Vec<(u8, u32)>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -648,6 +660,25 @@ pub fn translate_native(
         Ok((shader, diag))
     };
     let attempt = || if quad_masked { lower::with_quad_mask(run) } else { run() };
+    // A program named in [`by_hash`]: in waves of 32 where the host runs those too, if an
+    // exact form takes it there (otherwise as any other program).
+    if by_hash::wave32_on_rdna(hash)
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_runs_wave64()
+        && !host_uses_wave32()
+    {
+        let mut exact = false;
+        FORM.set("");
+        let narrow = lower::with_forced_wave32(|| {
+            let r = attempt();
+            exact = last_form_is_exact();
+            r
+        });
+        if exact && narrow.is_ok() {
+            return narrow;
+        }
+    }
     let first = attempt();
     // RDNA can retry an unsupported wave64 form without unpacking the container again.
     if matches!(first, Err(ShaderError::Unsupported { .. }))
@@ -708,6 +739,8 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        list_pairs: false,
+        list_reach: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -1028,7 +1061,23 @@ pub fn emit(
     emit_hashed(c, by_hash::hash(c), native, p, st, io, res)
 }
 
+/// [`emit_once`] with the lane-mask form of fewer DXIL bytes
+/// ([`lower::smaller_of_mask_forms`]).
 fn emit_hashed(
+    c: &Container,
+    hash: u64,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    lower::with_hoist_if_no_more_pressure(|| {
+        lower::smaller_of_mask_forms(|| emit_once(c, hash, native, p, st, io, res), |s| s.dxil.len())
+    })
+}
+
+fn emit_once(
     c: &Container,
     hash: u64,
     native: &NativeProgram,
@@ -1241,6 +1290,7 @@ fn forms(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    FORM.set("");
     if let crate::native::StageIo::Cs(compute) = native.io {
         let mut wide = lower::escaping_execz_branches(p, st);
         wide.extend(st.wide.iter().copied());
@@ -1259,7 +1309,11 @@ fn forms(
             let tracked = resource::track(p, &native.layout, native.stage, Some(&exact))?;
             #[cfg(test)]
             WIDENED.set(wide.len());
-            return emit_program(c, hash, native, p, &exact, io, &tracked).map(|(shader, _)| shader);
+            let made = emit_program(c, hash, native, p, &exact, io, &tracked);
+            if matches!(&made, Ok((_, wave)) if *wave != Some(64)) {
+                FORM.set("wide structure");
+            }
+            return made.map(|(shader, _)| shader);
         }
     }
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
@@ -1273,6 +1327,7 @@ fn forms(
     {
         let local = lower::with_local_waves(|| emit_program(c, hash, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
+            FORM.set("local waves of the idiom");
             return local.map(|(shader, _)| shader);
         }
     }
@@ -1308,6 +1363,7 @@ fn forms(
         if !wide.is_empty() && wide.iter().all(|&b| st.wave_any[b].is_some()) {
             let (shader, wave) = widen_with(c, hash, native, p, false, wide, Some((st, io, res)))?;
             if !(native.wave64 && host_uses_wave32() && wave == Some(64)) {
+                FORM.set("mode widened");
                 return Ok(shader);
             }
         }
@@ -1330,6 +1386,8 @@ fn forms(
     // retries on that refusal alone, so it must reach the program's final result rather than be
     // dropped here when the paired form does not take the program at 32 lanes.
     let mut paired_err: Option<(usize, &'static str)> = None;
+    // (the result is `original` itself unless the program is stuck at 64 lanes)
+    FORM.set(if !stuck && original.is_ok() { "plain" } else { "" });
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
@@ -1337,6 +1395,7 @@ fn forms(
         if by_hash::rule_of(hash) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, hash, native, p);
             if done(&paired) {
+                FORM.set("lane pairs");
                 return paired.map(|(shader, _)| shader);
             }
             paired_err = lane_pair_data_refusal(&paired);
@@ -1368,6 +1427,7 @@ fn forms(
         if by_hash::rule_of(hash) == Some(by_hash::Rule::WaveWide) {
             let again = widen(c, hash, native, p, false, Some((st, io, res)));
             if done(&again) {
+                FORM.set("wave-wide");
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -1379,6 +1439,7 @@ fn forms(
         if by_hash::rule_of(hash) == Some(by_hash::Rule::WaveWideMade) {
             let again = lower::with_made(|| widen(c, hash, native, p, false, Some((st, io, res))));
             if done(&again) {
+                FORM.set("wave-wide made");
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -1390,6 +1451,7 @@ fn forms(
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, hash, native, p, st, io, res);
                 if done(&again) {
+                    FORM.set("stripped");
                     return again.map(|(shader, _)| shader);
                 }
             }
@@ -1409,6 +1471,7 @@ fn forms(
                 if let Some((p, st, io, res)) = &*deep {
                     let again = emit_program(c, hash, native, p, st, io, res);
                     if done(&again) {
+                        FORM.set("stripped deep");
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -1420,6 +1483,7 @@ fn forms(
                 if by_hash::rule_of(hash) == Some(by_hash::Rule::ConsoleBranches) {
                     let again = lower::with_console_branches(|| widen(c, hash, native, p, true, None));
                     if done(&again) {
+                        FORM.set("console branches");
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -1437,6 +1501,7 @@ fn forms(
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, hash, native, p, st, io, res));
                 if done(&local) {
+                    FORM.set(if exact { "local exact" } else { "local approximate" });
                     return local.map(|(shader, _)| shader);
                 }
             }
@@ -1446,6 +1511,7 @@ fn forms(
                 {
                     let local = lower::with_local_waves(|| emit_program(c, hash, native, p, st, io, res));
                     if done(&local) {
+                        FORM.set(if exact { "local stripped exact" } else { "local stripped approximate" });
                         return local.map(|(shader, _)| shader);
                     }
                 }
@@ -1456,11 +1522,13 @@ fn forms(
             for (p, st, io, res) in forms.iter().flatten() {
                 let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
                 if done(&local) {
+                    FORM.set("local any stripped approximate");
                     return local.map(|(shader, _)| shader);
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
             if done(&local) {
+                FORM.set("local any approximate");
                 return local.map(|(shader, _)| shader);
             }
         }
@@ -1485,6 +1553,7 @@ fn forms(
             let first = std::ptr::eq(base, p).then_some((st, io, res));
             let again = widen(c, hash, native, base, false, first);
             if done(&again) {
+                FORM.set("widen last");
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -1503,6 +1572,7 @@ fn forms(
                 let (again, wide) =
                     ir::without_stall_guard(|| emit_forms(c, hash, native, p, st, io, res));
                 if again.is_ok() && !wide {
+                    FORM.set("no stall guard");
                     return again;
                 }
             }
@@ -1604,6 +1674,25 @@ thread_local! {
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many widened `emit_program` iterations the last [`widen`] on this thread ran, for tests.
     pub(super) static WIDEN_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// Which form the last [`forms`] on this thread gave a console wave64 compute program on a
+    /// host of 32-lane waves: `"plain"` (its first lowering), a later form by name (those
+    /// that are not exact end in `"approximate"`), or `""` (none of these: another stage,
+    /// a refusal, or still 64 lanes).
+    static FORM: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+/// [`FORM`].
+pub(crate) fn last_form() -> &'static str {
+    FORM.get()
+}
+
+/// Whether [`last_form`] is one of the exact forms (the plain one or a later exact one).
+pub(crate) fn last_form_is_exact() -> bool {
+    let form = FORM.get();
+    !form.is_empty() && !form.ends_with("approximate")
 }
 
 /// The refusal text of [`BARRIER_IN_WIDE`].
@@ -2117,6 +2206,8 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        list_pairs: true,
+        list_reach: l.list_reach,
     };
     Ok((shader, wave_size))
 }
@@ -2689,6 +2780,8 @@ mod tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            list_pairs: false,
+            list_reach: Vec::new(),
         }
     }
 

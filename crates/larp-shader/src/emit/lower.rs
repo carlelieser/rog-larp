@@ -18,7 +18,7 @@ use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
-use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
+use crate::structure::{Atom, Bool, LaneExit, Made as Way, Reordered, Structured};
 
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
@@ -63,6 +63,30 @@ enum Val {
     Missing(Why),
 }
 
+/// How [`Lower::heap_handle`] bounds a view slot to the null slot (`VIEW_LIMIT`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Bound {
+    /// `UMin` to the null slot ([`super::shader::Shader::heap_handle`]).
+    Clamp,
+    /// None: an index into the view heap that stops at the end of the title's slots.
+    Title,
+    /// None: a table list's slot the host clamped, read where its list holds an entry
+    /// ([`Lower::in_reach`]); otherwise as [`Bound::Clamp`].
+    List,
+}
+
+/// The dwords of a table list's entry past its first (`shader::list_entry`), as values
+/// of the translation ([`Lower::list_parts`]).
+#[derive(Clone, Copy, Debug)]
+struct ListParts {
+    /// The raw view's slot: the bits of the word the null slot takes.
+    raw: V,
+    /// The byte where its bytes begin in the heap view.
+    offset: V,
+    /// The word: bit 31 (its bytes lie in the heap view) and the slot bits.
+    word: V,
+}
+
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
@@ -92,6 +116,8 @@ pub(crate) struct Lowered {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::list_reach`].
+    pub list_reach: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     /// The two host waves can disagree on lane order across returning counters.
@@ -1667,6 +1693,9 @@ struct Lower<'a> {
     /// entry of a table ([`super::EVERY_ENTRY`]) where one was made at a
     /// place the code does not fix. ([`super::HostShader::slot_views`].)
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
+    /// [`super::HostShader::list_reach`], by root parameter: one past the last entry
+    /// read at a fixed place whose slots a handle takes unclamped ([`Self::in_reach`]).
+    list_reach: BTreeMap<u8, u32>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
@@ -1696,9 +1725,18 @@ struct Lower<'a> {
     /// View shifts (value and proven upper bound in bytes), by
     /// `(block, descriptor load, first, allow_in_heap)`.
     shifts: HashMap<(usize, Site, u8, bool), (V, u32)>,
+    /// Dwords of a later `s_buffer_load_dword*` that an earlier one of the same block read
+    /// with it as one load ([`Self::merged_scalar_reads`]), by the later one's site.
+    merged_reads: HashMap<Site, Vec<V>>,
     /// Cached [`Self::listed_shift_bounded`] results by
     /// `(block, index, allow_in_heap)`.
     listed_shifts: HashMap<(usize, V, bool), (V, u32)>,
+    /// The other dwords of a table list's entry (the entry form, `shader::list_entry`: the
+    /// raw view's slot, where its bytes begin in the heap view, and the word), by the
+    /// value of its first (the slot of a handle that is no raw view's) as
+    /// [`Self::list_word`] loads it and the choices among those values make it (selects
+    /// and phis of heap indices, [`Self::list_parts`]).
+    list_parts: HashMap<V, ListParts>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -6277,6 +6315,33 @@ pub fn host_rounds_points() -> bool {
     host_is_amd() && super::on_wine()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_bounds_raw_offsets`], whatever the host.
+    pub(crate) static TEST_HOST_BOUNDS_RAW_OFFSETS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host bounds every byte offset of a raw buffer access by the view's
+/// descriptor, so an offset near 2^32 reads 0 (and a store there is dropped) without the
+/// `UMin(off, 0x7fff_ffc0)` the translation puts in front of unproven raw offsets
+/// (`Shader::op_inner`): an AMD card under Wine. vkd3d-proton gives RADV each raw view as
+/// a storage buffer descriptor whose record count is the view's size, and the card's
+/// range check takes the whole 32-bit offset (gpu-work/oob on the Ryzen Z1's 1002:15bf:
+/// unclamped dwords at 0xffff_fff0..0xffff_fffc read 0). The clamp is for NVIDIA under
+/// vkd3d-proton, which adds the offset to the view's address unbounded. AMD's Windows
+/// driver is not measured, and keeps the clamp. The same bounds let neighbouring scalar loads of a
+/// heap view be one load ([`Lower::merged_scalar_reads`]). `LARP_RAW_OFFSET_CLAMP=1` keeps every clamp
+/// on any host (the translation as before, for comparisons).
+pub fn host_bounds_raw_offsets() -> bool {
+    #[cfg(test)]
+    if let Some(bounds) = TEST_HOST_BOUNDS_RAW_OFFSETS.get() {
+        return bounds;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let clamp_all = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_RAW_OFFSET_CLAMP"));
+    clamp_all != Some(true) && host_is_amd() && super::on_wine()
+}
+
 /// Whether the host may give a zero the other sign than the arithmetic written: under
 /// Wine, where a shader reaches the card as SPIR-V of vkd3d-proton's, which does not ask
 /// the driver to keep a zero's sign. Mesa then takes `x == 0 || y == 0 ? 0 : x * y` for
@@ -6636,6 +6701,111 @@ thread_local! {
 /// stencil). Every other translation is as before.
 pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
     crate::scope::with_cell(&QUAD_MASK, true, f)
+}
+
+thread_local! {
+    /// Whether lane booleans may be lowered by the operations they were made by
+    /// ([`Lower::boolean`]); off for the second translation of [`smaller_of_mask_forms`].
+    static MASK_WAYS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Whether a translation since this was cleared lowered a lane boolean that way.
+    static MASK_WAYS_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Lane-mask instructions of the modules finished since this was cleared
+    /// ([`note_mask_ops`]).
+    pub(super) static MASK_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The uniform values live at once of the modules finished since this was cleared
+    /// ([`note_uniform_peak`]), summed.
+    static UNIFORM_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether this thread's translation runs with [`HOIST`](super::bitcode::opt::HOIST)
+    /// ([`with_hoist_if_no_more_pressure`]).
+    static HOIST_TRIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Adds a finished module's lane-mask instructions to [`MASK_OPS`].
+pub(super) fn note_mask_ops(n: usize) {
+    MASK_OPS.set(MASK_OPS.get() + n);
+}
+
+/// Adds a finished module's [`Module::uniform_peak`](super::bitcode::Module::uniform_peak)
+/// to [`UNIFORM_PEAK`].
+pub(super) fn note_uniform_peak(n: usize) {
+    UNIFORM_PEAK.set(UNIFORM_PEAK.get() + n);
+}
+
+/// The passes over a module of this thread's translation: `asked`
+/// ([`super::shader_opt`]) with [`HOIST`](super::bitcode::opt::HOIST) while
+/// [`with_hoist_if_no_more_pressure`] tries it.
+pub(super) fn module_passes(asked: u32) -> u32 {
+    if HOIST_TRIED.get() { asked | super::bitcode::opt::HOIST } else { asked }
+}
+
+/// Runs `translate` (one program's translation) with [`HOIST`](super::bitcode::opt::HOIST)
+/// where the passes asked for leave it out but have the ones that make its copies one
+/// (`REUSE`, `FIXED`, `DEAD`), and, where it moved anything, again without it. The hoisted
+/// form stands where its finished modules hold no more uniform values live at once
+/// ([`UNIFORM_PEAK`], `Module::uniform_peak`) than the other's: a handle's index made once
+/// above the branches that use it is less code, but it stays in a scalar register over
+/// all of them, and a program at the card's limit of those spills (a53, 2fe0, 5a51) for
+/// what the copies saved. Both are the same program.
+pub(super) fn with_hoist_if_no_more_pressure<T>(
+    mut translate: impl FnMut() -> Result<T, ShaderError>,
+) -> Result<T, ShaderError> {
+    use super::bitcode::opt::{DEAD, FIXED, HOIST, HOISTED, REUSE};
+    let asked = super::shader_opt();
+    if asked & HOIST != 0 || asked & (REUSE | FIXED | DEAD) != REUSE | FIXED | DEAD || HOIST_TRIED.get() {
+        return translate();
+    }
+    let (moved, peak) = (HOISTED.replace(false), UNIFORM_PEAK.replace(0));
+    let hoisted = crate::scope::with_cell(&HOIST_TRIED, true, &mut translate);
+    let (took, hoisted_peak) = (HOISTED.replace(false), UNIFORM_PEAK.replace(0));
+    let finish = |r| {
+        HOISTED.set(moved);
+        UNIFORM_PEAK.set(peak);
+        r
+    };
+    let Ok(hoisted) = hoisted else { return finish(translate()) };
+    if !took {
+        return finish(Ok(hoisted));
+    }
+    let plain = translate();
+    let plain_peak = UNIFORM_PEAK.get();
+    finish(match plain {
+        Ok(plain) if hoisted_peak > plain_peak => Ok(plain),
+        _ => Ok(hoisted),
+    })
+}
+
+/// `emit` run with lane booleans lowered by the operations they were made by where that
+/// is smaller for each, and, if it took that form anywhere, again with every lane boolean
+/// in decision-diagram form. The made form stands only where its finished module has
+/// fewer host scalar instructions of lane masks ([`MASK_OPS`]) and no more DXIL bytes:
+/// per boolean the made form is smaller, but the diagram's nodes are shared between
+/// booleans that the made form does not share, and the code around the masks changes
+/// with it (a program at its register limit spills by its whole shape), so it is taken
+/// only where the whole program is smaller by both counts. Both are the same program.
+pub(super) fn smaller_of_mask_forms<T>(
+    mut translate: impl FnMut() -> Result<T, ShaderError>,
+    size: impl Fn(&T) -> usize,
+) -> Result<T, ShaderError> {
+    // (The uniform peak noted is the one of the form that stands.)
+    let (used, ops, peak) = (MASK_WAYS_USED.replace(false), MASK_OPS.replace(0), UNIFORM_PEAK.replace(0));
+    let made = translate();
+    let (took, made_ops, made_peak) =
+        (MASK_WAYS_USED.replace(used), MASK_OPS.replace(0), UNIFORM_PEAK.replace(0));
+    let finish = |r, form_peak| {
+        MASK_OPS.set(ops);
+        UNIFORM_PEAK.set(peak + form_peak);
+        r
+    };
+    let Ok(made) = made else { return finish(made, made_peak) };
+    if !took || !MASK_WAYS.get() {
+        return finish(Ok(made), made_peak);
+    }
+    let plain = crate::scope::with_cell(&MASK_WAYS, false, &mut translate);
+    let (plain_ops, plain_peak) = (MASK_OPS.get(), UNIFORM_PEAK.get());
+    match plain {
+        Ok(plain) if made_ops >= plain_ops || size(&made) > size(&plain) => finish(Ok(plain), plain_peak),
+        _ => finish(Ok(made), made_peak),
+    }
 }
 
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
@@ -7373,6 +7543,7 @@ impl<'a> Lower<'a> {
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
+            list_reach: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
             descriptors: &fixed.descriptors,
@@ -7390,7 +7561,9 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             slot_word_loads_emitted: 0,
             shifts: HashMap::new(),
+            merged_reads: HashMap::new(),
             listed_shifts: HashMap::new(),
+            list_parts: HashMap::new(),
             constants: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -8509,6 +8682,7 @@ impl<'a> Lower<'a> {
             cs_group_size: self.cs_group_size,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            list_reach: std::mem::take(&mut self.list_reach).into_iter().collect(),
             dxil,
             user_data,
             samplers: self.samplers,
@@ -9316,7 +9490,8 @@ impl<'a> Lower<'a> {
     /// directory lookup and CAS body. Never cross an instruction, EXEC
     /// change or a per-instruction fence. Bound the operand select chains.
     fn float_atomic_run(&self, b: usize, i: usize) -> usize {
-        let insts = &self.x.p.blocks[b].insts;
+        let p = self.x.p;
+        let insts = &p.blocks[b].insts;
         if !matches!(insts[i].name(), "global_atomic_fmin" | "global_atomic_fmax")
             || self.x.native.stage != HwStage::Cs
             || (crate::spill::is_spilled(self.x.native) && bvh_fences_enabled())
@@ -10621,41 +10796,80 @@ impl<'a> Lower<'a> {
 
     // ---- lane booleans ----
 
-    /// The code of lane boolean `b` in DXIL block `at`: compares the exact number of
-    /// uncached BDD nodes in `st.bools` vs [`Reordered`] for block `at`, choosing the
-    /// smaller DAG (preferring [`Reordered`] on ties) so exponential reversal blowups
-    /// never bloat emitted DXIL. `self.bools` stays strictly per-block `(at, reordered, b)`.
+    /// The code of lane boolean `b` in DXIL block `at`. Of the structurisation's decision
+    /// diagram and the same diagram in the [`Reordered`] variable order, the one with fewer
+    /// uncached nodes (the reordered one on ties), so exponential reversal blowups never
+    /// bloat emitted DXIL; then, where it takes less host code ([`Bools::weighted_ops`],
+    /// nodes already made in `at` free), the operations the nodes were made by instead
+    /// ([`Bools::made`]: the console's own mask code and path conditions, for which a
+    /// diagram can need many more selects). All forms are the same function, so
+    /// `self.bools` keeps one code per block and node of either table `(at, reordered, b)`.
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
         }
         let st = self.x.st;
-        let orig_ops = st
-            .bools
-            .uncached_ops(b, usize::MAX, |n| self.bools.contains_key(&(at, false, n)));
+        let made = &self.bools;
+        let orig_ops = st.bools.uncached_ops(b, usize::MAX, |n| made.contains_key(&(at, false, n)));
         if orig_ops == 0 {
-            return self.lowered(b, false, at);
+            return self.lowered(b, false, false, at);
         }
+        let mut reordered = None;
         if let Some(r) = self.reordered.import(&st.bools, b) {
-            let reordered_ops = self.reordered.uncached_ops(
-                r,
-                orig_ops.saturating_add(1),
-                |n| self.bools.contains_key(&(at, true, n)),
-            );
+            let made = &self.bools;
+            let reordered_ops =
+                self.reordered.uncached_ops(r, orig_ops.saturating_add(1), |n| made.contains_key(&(at, true, n)));
             if reordered_ops <= orig_ops {
-                return self.lowered(r, true, at);
+                reordered = Some(r);
             }
         }
-        self.lowered(b, false, at)
+        let made = &self.bools;
+        let chosen = match reordered {
+            Some(r) => self.reordered.weighted_ops(r, usize::MAX, |n| made.contains_key(&(at, true, n))),
+            None => st.bools.weighted_ops(b, usize::MAX, false, |n| made.contains_key(&(at, false, n))),
+        };
+        let made_ops = st.bools.weighted_ops(b, chosen, true, |n| made.contains_key(&(at, false, n)));
+        if made_ops < chosen && MASK_WAYS.get() {
+            MASK_WAYS_USED.set(true);
+            return self.lowered(b, false, true, at);
+        }
+        match reordered {
+            Some(r) => self.lowered(r, true, false, at),
+            None => self.lowered(b, false, false, at),
+        }
     }
 
     /// The code of `b`, a node of [`Self::reordered`] (`reordered`) or of the
-    /// structurisation's table, node by node: a node's code is made once per block.
-    fn lowered(&mut self, b: Bool, reordered: bool, at: usize) -> Result<V, Why> {
+    /// structurisation's table, node by node or (`made`, that table only) by the operation
+    /// each node was made by where it is known: a node's code is made once per block.
+    fn lowered(&mut self, b: Bool, reordered: bool, made: bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
         }
         if let Some(&v) = self.bools.get(&(at, reordered, b)) {
+            return Ok(v);
+        }
+        if made && !reordered && let Some(Way(op, x, y, z)) = self.x.st.bools.made(b) {
+            let x = self.lowered(x, false, true, at)?;
+            let t = self.s.m.bool(true);
+            let v = match op {
+                Way::NOT => self.s.m.bin(at, Bin::Xor, x, t),
+                Way::ITE => {
+                    let y = self.lowered(y, false, true, at)?;
+                    let z = self.lowered(z, false, true, at)?;
+                    self.s.m.select(at, x, y, z)
+                }
+                _ => {
+                    let y = self.lowered(y, false, true, at)?;
+                    let bin = match op {
+                        Way::AND => Bin::And,
+                        Way::OR => Bin::Or,
+                        _ => Bin::Xor,
+                    };
+                    self.s.m.bin(at, bin, x, y)
+                }
+            };
+            self.bools.insert((at, false, b), v);
             return Ok(v);
         }
         let node = if reordered {
@@ -10673,28 +10887,28 @@ impl<'a> Lower<'a> {
                 m.bin(at, Bin::Xor, a, t)
             }
             (Bool::FALSE, h) => {
-                let h = self.lowered(h, reordered, at)?;
+                let h = self.lowered(h, reordered, made, at)?;
                 self.s.m.bin(at, Bin::And, a, h)
             }
             (l, Bool::TRUE) => {
-                let l = self.lowered(l, reordered, at)?;
+                let l = self.lowered(l, reordered, made, at)?;
                 self.s.m.bin(at, Bin::Or, a, l)
             }
             (l, Bool::FALSE) => {
-                let l = self.lowered(l, reordered, at)?;
+                let l = self.lowered(l, reordered, made, at)?;
                 let t = self.s.m.bool(true);
                 let na = self.s.m.bin(at, Bin::Xor, a, t);
                 self.s.m.bin(at, Bin::And, na, l)
             }
             (Bool::TRUE, h) => {
-                let h = self.lowered(h, reordered, at)?;
+                let h = self.lowered(h, reordered, made, at)?;
                 let t = self.s.m.bool(true);
                 let na = self.s.m.bin(at, Bin::Xor, a, t);
                 self.s.m.bin(at, Bin::Or, na, h)
             }
             (l, h) => {
-                let l = self.lowered(l, reordered, at)?;
-                let h = self.lowered(h, reordered, at)?;
+                let l = self.lowered(l, reordered, made, at)?;
+                let h = self.lowered(h, reordered, made, at)?;
                 self.s.m.select(at, a, h, l)
             }
         };
@@ -12475,7 +12689,8 @@ impl<'a> Lower<'a> {
             return r;
         }
         let (first, per) = self.batch_slots.expect("checked by the caller");
-        let insts = &self.x.p.blocks[b].insts;
+        let p = self.x.p;
+        let insts = &p.blocks[b].insts;
         let at = insts.iter().position(|q| std::ptr::eq(q, inst)).unwrap_or(insts.len());
         let mut batch: Vec<(usize, V)> = vec![(inst.machine.offset, x)];
         let src0 = self.src0.take();
@@ -14082,6 +14297,15 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let name = inst.name();
+        if let Some(words) = self.merged_reads.remove(&site) {
+            let Some(Operand::Scalar { code, .. }) = *data else {
+                unreachable!("a merged read has scalar data")
+            };
+            for (k, x) in words.into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         if let Some(a) = self.scalar.get(&site).copied().filter(|a| a.param == CODE) {
             return self.code_smem(inst, a);
         }
@@ -14197,11 +14421,15 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift_bounded(src, true)?;
-            for (k, x) in self
-                .raw_buffer_load_dwords(h, addr, shift, root_bias, count)
-                .into_iter()
-                .enumerate()
-            {
+            let merged = match (shift, root_bias) {
+                (Some(shift), None) => self.merged_scalar_reads(inst, site, src, h, addr, shift, count),
+                _ => None,
+            };
+            let words = match merged {
+                Some(words) => words,
+                None => self.raw_buffer_load_dwords(h, addr, shift, root_bias, count),
+            };
+            for (k, x) in words.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -14861,11 +15089,13 @@ impl<'a> Lower<'a> {
     }
 
     /// Emits a descriptor heap handle, omitting the `VIEW_LIMIT` `UMin` clamp
-    /// when `!sampler && bounded` (the caller has proved `index <= VIEW_LIMIT`:
-    /// a `ResourceHeap` index already clamped to `view_title_limit() <= VIEW_LIMIT`).
-    /// A slot read from a table's list is never bounded: the list word is read at
-    /// an offset the title computes, and the list view spans the whole scratch
-    /// chunk, so a read past a list yields any 28-bit slot.
+    /// where `bound` says the caller has proved `index <= VIEW_LIMIT` (not for a
+    /// sampler): [`Bound::Title`], a `ResourceHeap` index already clamped to
+    /// `view_title_limit() <= VIEW_LIMIT`; [`Bound::List`], a table list's slot the host
+    /// clamped, read at a place its list holds ([`Self::in_reach`]). Any other slot read
+    /// from a table's list keeps the clamp: it is read at an offset the title computes,
+    /// and the list view spans the whole scratch chunk, so a read past a list yields any
+    /// value.
     fn heap_handle(
         &mut self,
         block: usize,
@@ -14873,10 +15103,13 @@ impl<'a> Lower<'a> {
         sampler: bool,
         nonuniform: bool,
         props: (u32, u32),
-        bounded: bool,
+        bound: Bound,
     ) -> V {
-        if sampler || !bounded {
+        if sampler || bound == Bound::Clamp {
             return self.s.heap_handle(block, index, sampler, nonuniform, props);
+        }
+        if bound == Bound::List {
+            return self.s.listed_heap_handle(block, index, nonuniform, props);
         }
         self.s.flags |= flags::RESOURCE_HEAP;
         #[cfg(test)]
@@ -14916,8 +15149,8 @@ impl<'a> Lower<'a> {
             return self.handle(site, src, false, props);
         }
         let index = self.heap_index(site, first, false)?;
-        let (index, bounded) = self.listed(src, index, false, props);
-        Ok(self.heap_handle(self.cur, index, false, true, props, bounded))
+        let (index, bound) = self.listed(src, index, false, props);
+        Ok(self.heap_handle(self.cur, index, false, true, props, bound))
     }
 
     /// A handle for the descriptor `src` read at `site`.
@@ -14935,11 +15168,11 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
-                let (index, bounded) = self.listed(src, index, sampler, props);
+                let (index, bound) = self.listed(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self.heap_handle(self.cur, index, sampler, per_lane, props, bounded);
+                let h = self.heap_handle(self.cur, index, sampler, per_lane, props, bound);
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -15010,22 +15243,22 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let per_lane = self.split_join(src);
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                let (phi, bounded) = self.listed(src, phi, sampler, props);
-                Ok(self.heap_handle(self.cur, phi, sampler, per_lane, props, bounded))
+                let (phi, bound) = self.listed(src, phi, sampler, props);
+                Ok(self.heap_handle(self.cur, phi, sampler, per_lane, props, bound))
             }
             Source::Select { scc, args } => {
                 let per_lane = self.split_join(src);
                 let index = self.select_index(*scc, args, sampler)?;
-                let (index, bounded) = self.listed(src, index, sampler, props);
-                Ok(self.heap_handle(self.cur, index, sampler, per_lane, props, bounded))
+                let (index, bound) = self.listed(src, index, sampler, props);
+                Ok(self.heap_handle(self.cur, index, sampler, per_lane, props, bound))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
-                let (index, bounded) = self.listed(src, index, sampler, props);
-                Ok(self.heap_handle(self.cur, index, sampler, true, props, bounded))
+                let (index, bound) = self.listed(src, index, sampler, props);
+                Ok(self.heap_handle(self.cur, index, sampler, true, props, bound))
             }
         }
     }
@@ -15178,46 +15411,82 @@ impl<'a> Lower<'a> {
     }
 
     /// The heap slot of the view handle with `props` that `index`, the
-    /// word of `src`, makes, in the current block, together with whether the
-    /// slot is already statically bounded to `<= VIEW_LIMIT` (so
-    /// [`Self::heap_handle`] may omit `UMin(slot, VIEW_LIMIT)`): only a
-    /// `ResourceHeap` index is; a list word is whatever the title's offset
-    /// reads, and keeps the clamp to the null slot.
+    /// first dword of `src`'s entry, makes, in the current block, together with
+    /// how [`Self::heap_handle`] bounds it to `<= VIEW_LIMIT`: a `ResourceHeap`
+    /// index that stops at the end of the title's slots needs nothing
+    /// ([`Bound::Title`]); a table list's entry (the entry form,
+    /// `shader::list_entry`) holds the slot of either kind of handle already
+    /// clamped by the host, and read at a place the host's list holds
+    /// ([`Self::in_reach`]) it is taken as it is ([`Bound::List`]); anything
+    /// else, a list's dword read at a place the code computes included
+    /// (whatever the bytes there are), keeps the clamp to the null slot
+    /// ([`Bound::Clamp`]).
     ///
     /// A raw handle of a shader view (`props == (11, 0)`) read through a
-    /// table's list takes the word either way ([`Self::in_heap`]): the heap
-    /// view's slot where bit 31 is set, and otherwise the word itself. Every
-    /// other handle takes the word as a slot as it is (the layer writes a
-    /// slot word with nothing above its slot, larp-gpu `draw.rs`
-    /// `table_word`), bit 31 (`CONSTANTS_IN_HEAP` from `CONSTANTS_OTHER_KIND`)
-    /// included, and keeps the `VIEW_LIMIT` `UMin` clamp so bit-31 words
-    /// always map to `NULL_SLOT`.
-    fn listed(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
+    /// table takes the entry's raw slot (the heap view's slot where its bytes
+    /// lie in the heap view, `shader::list_entry`), and every other handle
+    /// its first dword.
+    fn listed(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, Bound) {
         if sampler {
-            return (index, false);
+            return (index, Bound::Clamp);
         }
         let tl = super::shader::view_title_limit();
         let vl = super::shader::view_heap_limit();
         let heap_bounded = |l: &Self| {
-            tl != 0
-                && (vl == 0 || tl <= vl)
-                && l.through_root(src, RootType::ResourceHeap, true)
+            if tl != 0 && (vl == 0 || tl <= vl) && l.through_root(src, RootType::ResourceHeap, true) {
+                Bound::Title
+            } else {
+                Bound::Clamp
+            }
         };
         if props != (11, 0) {
             self.note_slot(src);
-            // A tabled word is a slot as it is (the layer keeps a slot word's
-            // bits 28..30 clear, larp-gpu `draw.rs` `table_word`), or has bit 31
-            // (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`): unbounded, the heap
-            // handle's `UMin` to the null slot takes the latter there.
-            if self.through_tables(src, false) {
-                return (index, false);
-            }
+        }
+        if !self.through_tables(src, false) {
             return (index, heap_bounded(self));
         }
-        if self.through_tables(src, false) {
-            return (self.in_heap(index).1, false);
+        let bound = if self.in_reach(src) { Bound::List } else { Bound::Clamp };
+        if props != (11, 0) {
+            return (index, bound);
         }
-        (index, heap_bounded(self))
+        (self.raw_slot(index), bound)
+    }
+
+    /// Whether every descriptor `src` picks from is read from a table's list at a place
+    /// its code fixes (a scalar load at a fixed offset of the table, not each lane's own),
+    /// at an entry below [`super::shader::LIST_REACH_MOST`]: then the host's list holds that
+    /// entry (it is in [`super::HostShader::list_reach`], noted here), an entry
+    /// `shader::list_entry` made. Elsewhere a read may find bytes no entry is made of (past
+    /// a list, or a list the host does not make), and the slots it takes are clamped.
+    fn in_reach(&mut self, src: &Source) -> bool {
+        let mut entries = Vec::new();
+        for leaf in src.leaves() {
+            let Source::Loaded { load, first } = leaf else {
+                return false;
+            };
+            let Some(a) = self.scalar.get(load) else {
+                return false;
+            };
+            let Some(rp) = self.x.native.layout.get(a.param) else {
+                return false;
+            };
+            if rp.root != RootType::Table || a.dynamic.is_some() || self.x.res.waterfall.loads.contains(load) {
+                return false;
+            }
+            let entry = (u64::from(a.offset) + 4 * u64::from(*first)) / 32;
+            if entry >= u64::from(super::shader::LIST_REACH_MOST) {
+                return false;
+            }
+            entries.push((rp.slot, entry as u32));
+        }
+        if entries.is_empty() {
+            return false;
+        }
+        for (slot, entry) in entries {
+            let reach = self.list_reach.entry(slot).or_insert(0);
+            *reach = (*reach).max(entry + 1);
+        }
+        true
     }
 
     /// Whether the dwords the descriptor load `inst` at `site` writes are
@@ -15277,41 +15546,38 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A table list's word `entry` read either way, in the current block:
-    /// whether its top bit says the bytes lie in the heap view
-    /// ([`super::shader::CONSTANTS_IN_HEAP`],
-    /// [`super::shader::BYTES_IN_HEAP`]); the heap slot of the raw view to
-    /// read them through, the heap view's then and else the word itself (a
-    /// slot word carries nothing above its slot); and the
-    /// byte at which they begin in the heap view (the low 28 bits, in units
-    /// of 16 bytes), which means nothing otherwise.
-    fn in_heap(&mut self, entry: V) -> (V, V, V) {
-        let c = self.cur;
+    /// Whether the table list's entry whose typed slot is `entry` (the entry form,
+    /// `shader::list_entry`) says its bytes lie in the heap view
+    /// ([`super::shader::CONSTANTS_IN_HEAP`], [`super::shader::BYTES_IN_HEAP`]:
+    /// bit 31 of its word), in the current block.
+    fn in_heap(&mut self, entry: V) -> V {
+        let word = self.list_parts(entry).word;
         let zero = self.s.m.i32(0);
-        let in_heap = self.s.m.cmp(c, pred::SLT, entry, zero);
-        // (A word without the flag is its slot alone: larp-gpu `draw.rs` `table_word`.)
-        let heap_view = self.s.m.i32(super::shader::heap_view_slot());
-        let slot = self.s.m.select(c, in_heap, heap_view, entry);
-        // (The shift drops the flag: offsets are below 2^32 bytes.)
-        let four = self.s.m.i32(4);
-        let offset = self.s.m.bin(c, Bin::Shl, entry, four);
-        (in_heap, slot, offset)
+        self.s.m.cmp(self.cur, pred::SLT, word, zero)
     }
 
-    /// Where the bytes of a [`super::shader::BYTES_IN_HEAP`] word `entry`
-    /// begin in the heap view, in the current block: its 16-byte units and
-    /// the steps of 4 bytes of [`super::shader::BYTES_PLACE`].
+    /// The heap slot of the raw view the table list's entry whose typed slot is `entry` is
+    /// read through: the heap view's slot where its bytes lie there, else the slot, both
+    /// clamped to the null slot by the host (`shader::list_entry`), the bits of
+    /// the entry's word the null slot takes. (A heap index: the same index.)
+    fn raw_slot(&mut self, entry: V) -> V {
+        self.list_parts(entry).raw
+    }
+
+    /// Where the bytes of the table list's entry whose typed slot is `entry` begin in the
+    /// heap view, below 2^31 (its 16-byte units and the steps of 4 bytes of
+    /// [`super::shader::BYTES_PLACE`], decoded by the host, `shader::list_entry`): the
+    /// entry's offset dword. 0 for a slot.
     fn heap_bytes(&mut self, entry: V) -> V {
-        // The place's steps land on bits 2..3; the units' shift drops the flag and the place.
-        const PLACE_AT: u32 = super::shader::BYTES_PLACE.trailing_zeros() - 2;
-        let c = self.cur;
-        let four = self.s.m.i32(4);
-        let units = self.s.m.bin(c, Bin::Shl, entry, four);
-        let at = self.s.m.i32(PLACE_AT);
-        let high = self.s.m.bin(c, Bin::LShr, entry, at);
-        let mask = self.s.m.i32(super::shader::BYTES_PLACE >> PLACE_AT);
-        let place = self.s.m.bin(c, Bin::And, high, mask);
-        self.s.m.bin(c, Bin::Or, units, place)
+        self.list_parts(entry).offset
+    }
+
+    /// The word of the table list's entry whose typed slot is `entry` (the entry form,
+    /// `shader::list_entry`: the slot, or bit 31 and the heap view's slot), as the
+    /// translation took the entry before for the slot's shift and stride word. (A heap
+    /// index: the same index.)
+    fn list_slot_word(&mut self, entry: V) -> V {
+        self.list_parts(entry).word
     }
 
     /// Whether a descriptor `src` picks from is loaded through a root
@@ -15397,24 +15663,19 @@ impl<'a> Lower<'a> {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
         };
         let c = self.cur;
-        let zero = self.s.m.i32(0);
-        let (in_heap, slot, _) = self.in_heap(entry);
-        // The 16-byte units of the word (the low 28 bits, `in_heap`'s offset), clamped
-        // before the shift: `at` stays a multiple of 16 the host compiler sees (rows of
-        // the constants load as one 16-byte read), and below 2^31 (see `within_reach`).
-        // The same offset for every word the host writes (inside the heap view); one past
-        // it stays past the view's end.
-        let low = self.s.m.i32(0x0fff_ffff);
-        let units = self.s.m.bin(c, Bin::And, entry, low);
-        let most = self.s.m.i32(0x07ff_ffff);
-        let i32t = self.s.t.i32;
-        let units = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[units, most]); // UMin
-        let four = self.s.m.i32(4);
-        let offset = self.s.m.bin(c, Bin::Shl, units, four);
-        let at = self.s.m.select(c, in_heap, offset, zero);
-        // (`slot` is a list word's low 28 bits where it is not the heap view's:
-        // clamped to the null slot like every other list word, see `listed`.)
-        let h = self.heap_handle(c, slot, false, per_lane, (11, 0), false);
+        let slot = self.raw_slot(entry);
+        // The 16-byte units of the entry's offset (`shader::list_entry`: the word's units,
+        // at most `0x07ff_ffff`, and 0 for a slot): `at` stays a multiple of 16 the host
+        // compiler sees (rows of the constants load as one 16-byte read), and below 2^31
+        // (see `within_reach`). The same offset for every word the host writes (inside the
+        // heap view); one past it stays past the view's end.
+        let units = self.s.m.i32(0x7fff_fff0);
+        let offset = self.heap_bytes(entry);
+        let at = self.s.m.bin(c, Bin::And, offset, units);
+        // (`slot` is clamped to the null slot like every other list slot where the read
+        // may find bytes no entry is made of, see `listed`.)
+        let bound = if self.in_reach(src) { Bound::List } else { Bound::Clamp };
+        let h = self.heap_handle(c, slot, false, per_lane, (11, 0), bound);
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
         }
@@ -15474,6 +15735,308 @@ impl<'a> Lower<'a> {
             k += n;
         }
         out
+    }
+
+    /// A scalar memory offset operand as a root value plus a constant: `None` for no
+    /// register (root `None`), else the value it reads followed back through
+    /// `s_mov_b32`, and `s_add`/`s_sub`/`s_addk` of a constant, in the console's own code
+    /// (two offsets of one root differ by the difference of their constants, modulo 2^32).
+    fn scalar_offset(&self, inst: &Inst, op: &Operand) -> Option<(Option<Value>, u32)> {
+        match *op {
+            Operand::Scalar { code: NULL, .. } => Some((None, 0)),
+            Operand::Scalar { code, .. } if code < 106 => Some(self.root_plus(inst.read(Reg::S(code))?, 8)),
+            Operand::Const(c) => crate::resource::inline(c).map(|k| (None, k)),
+            Operand::Literal(k) => Some((None, k)),
+            _ => None,
+        }
+    }
+
+    /// [`Self::scalar_offset`] of the value `v`, through at most `depth` instructions.
+    fn root_plus(&self, v: Value, depth: u8) -> (Option<Value>, u32) {
+        let here = (Some(v), 0);
+        if depth == 0 || self.fixed.phi_at.contains_key(&v) {
+            return here;
+        }
+        let Some(&b) = self.fixed.def_block.get(&v) else {
+            return here;
+        };
+        let p = self.x.p;
+        let Some(def) = p.blocks[b].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v)) else {
+            return here;
+        };
+        let Fields::Sop { src, imm, .. } = &def.fields else {
+            return here;
+        };
+        // (only the result's own register: an s_add also writes SCC)
+        if def.writes.iter().find(|w| w.1 == v).is_none_or(|w| !matches!(w.0, Reg::S(_))) {
+            return here;
+        }
+        let konst = |op: &Operand| match *op {
+            Operand::Const(c) => crate::resource::inline(c),
+            Operand::Literal(k) => Some(k),
+            _ => None,
+        };
+        let reg = |op: &Operand| match *op {
+            Operand::Scalar { code, .. } if code < 106 => def.read(Reg::S(code)),
+            _ => None,
+        };
+        let follow = |x: Value, k: u32| {
+            let (root, c) = self.root_plus(x, depth - 1);
+            (root, c.wrapping_add(k))
+        };
+        match (def.name(), src.len()) {
+            ("s_mov_b32", 1) => match (reg(&src[0]), konst(&src[0])) {
+                (Some(x), _) => follow(x, 0),
+                (None, Some(k)) => (None, k),
+                _ => here,
+            },
+            ("s_add_u32" | "s_add_i32", 2) => match (reg(&src[0]), konst(&src[0]), reg(&src[1]), konst(&src[1])) {
+                (Some(x), _, _, Some(k)) | (_, Some(k), Some(x), _) => follow(x, k),
+                (_, Some(a), _, Some(c)) => (None, a.wrapping_add(c)),
+                _ => here,
+            },
+            ("s_sub_u32" | "s_sub_i32", 2) => match (reg(&src[0]), konst(&src[1])) {
+                (Some(x), Some(k)) => follow(x, k.wrapping_neg()),
+                _ => here,
+            },
+            ("s_addk_i32", 1) => match (reg(&src[0]), imm) {
+                (Some(x), Some(k)) => follow(x, i32::from(*k as i16) as u32),
+                _ => here,
+            },
+            _ => here,
+        }
+    }
+
+    /// Whether descriptors `a` and `b` are one view: the same source, or dwords `first..`
+    /// of two scalar loads of the same registers at the same offset (the console loads a
+    /// descriptor again for each use; the tables do not change while a program runs).
+    fn same_view(&self, a: &Source, b: &Source) -> bool {
+        if a == b {
+            return true;
+        }
+        let (Source::Loaded { load: la, first: fa }, Source::Loaded { load: lb, first: fb }) = (a, b) else {
+            return false;
+        };
+        let p = self.x.p;
+        let (ia, ib) = (&p.blocks[la.0].insts[la.1], &p.blocks[lb.0].insts[lb.1]);
+        let (
+            Fields::Smem { base: Operand::Scalar { code: ca, .. }, offset: oa, soffset: sa, .. },
+            Fields::Smem { base: Operand::Scalar { code: cb, .. }, offset: ob, soffset: sb, .. },
+        ) = (&ia.fields, &ib.fields)
+        else {
+            return false;
+        };
+        fa == fb
+            && ia.name() == ib.name()
+            && oa == ob
+            && ia.read(Reg::S(*ca)).is_some()
+            && ia.read(Reg::S(*ca)) == ib.read(Reg::S(*cb))
+            && ia.read(Reg::S(*ca + 1)) == ib.read(Reg::S(*cb + 1))
+            && self.scalar_offset(ia, sa).is_some()
+            && self.scalar_offset(ia, sa) == self.scalar_offset(ib, sb)
+    }
+
+    /// Later `s_buffer_load_dword*` of block `site.0` that read the same raw heap view
+    /// as the one at `site` (`src`, or the same descriptor loaded again: [`Self::same_view`])
+    /// at an offset a fixed number of bytes from its own (`addr`, `count` dwords) either
+    /// way, all within [`MERGED_READ_BYTES`], read with it as one load of up to four
+    /// dwords per 16 bytes: the dwords of `site`'s load, the later ones' kept in
+    /// [`Self::merged_reads`] for their own sites. Offsets in registers are compared as a
+    /// root value plus a constant ([`Self::scalar_offset`]). `None` where no later load
+    /// qualifies, or the host does not bound raw offsets by the view
+    /// ([`host_bounds_raw_offsets`]).
+    ///
+    /// Each load on its own reads its dwords at `max(a, a + shift)`, `a` its own byte
+    /// offset ([`Self::shifted_bounded`]), and a byte offset near 2^32 wraps onto the
+    /// view's first bytes there. With `first` the lowest member's offset (`addr` less
+    /// some dwords): where the offset's known bounds show `first` does not go below 0 and
+    /// `first + shift + 4 * (last dword)` stays below 2^32, no member's offset or shifted
+    /// offset wraps, every member reads at `first + shift` plus its distance, and loads at
+    /// `first + shift` give the same dwords (the host bounds each dword of a raw load by
+    /// the view). Elsewhere (`None`) each load is read on its own: a guard choosing between
+    /// the two at run time keeps both in the code, more than the merge saves.
+    /// Loads are read early only past instructions that write no memory, in straight
+    /// code of the block (no open span, guarded code, wave section or mesh allocation),
+    /// so the values reach the later loads' places.
+    #[allow(clippy::too_many_arguments)]
+    fn merged_scalar_reads(
+        &mut self,
+        inst: &Inst,
+        site: Site,
+        src: &Source,
+        h: V,
+        addr: V,
+        shift: (V, u32),
+        count: u32,
+    ) -> Option<Vec<V>> {
+        let (b, i) = site;
+        let why = [
+            (!host_bounds_raw_offsets(), "host"),
+            (super::by_hash::current_lowering().bounded_scalar_reads, "bounded"),
+            (self.span.is_some(), "span"),
+            (self.guard_depth != 0, "guarded"),
+            (self.sections.contains_key(&b), "section"),
+            (self.mesh_alloc.as_ref().is_some_and(|plan| plan.alloc_at.0 == b), "mesh"),
+            (!self.s.m.handle_from_heap(h), "root view"),
+            (4 * count >= MERGED_READ_BYTES, "wide"),
+        ]
+        .into_iter()
+        .find(|w| w.0);
+        if let Some((_, why)) = why {
+            merge_note(why);
+            return None;
+        }
+        let Fields::Smem { offset: first, soffset, .. } = &inst.fields else {
+            return None;
+        };
+        let Some(so) = self.scalar_offset(inst, soffset) else {
+            merge_note("register offset unknown");
+            return None;
+        };
+        // (site, its first dword's distance from `addr`'s in dwords, dwords)
+        let mut members: Vec<(Site, i32, u32)> = Vec::new();
+        let p = self.x.p;
+        let insts = &p.blocks[b].insts;
+        for (j, later) in insts.iter().enumerate().skip(i + 1).take(MERGED_READ_LOOKAHEAD) {
+            let name = later.name();
+            if name.contains("store")
+                || name.contains("atomic")
+                || name.contains("_inv")
+                || name.contains("_wb")
+                || name == "s_barrier"
+                || name.starts_with("s_sendmsg")
+            {
+                break;
+            }
+            let Fields::Smem { data: Some(Operand::Scalar { .. }), offset, soffset, .. } = &later.fields else {
+                continue;
+            };
+            let n = match name.strip_prefix("s_buffer_load_dword") {
+                Some("") => 1,
+                Some("x2") => 2,
+                Some("x4") => 4,
+                _ => continue,
+            };
+            let at = (b, j);
+            if self.scalar.get(&at).is_some_and(|a| a.param == CODE || a.param == MEMORY)
+                || self.made_of.evals.contains(&at)
+                || self.merged_reads.contains_key(&at)
+            {
+                continue;
+            }
+            if self.descriptors.get(&(at, false)).is_none_or(|&d| !self.same_view(d, src)) {
+                merge_note("later: other view");
+                continue;
+            }
+            let Some(later_so) = self.scalar_offset(later, soffset).filter(|o| o.0 == so.0) else {
+                merge_note("later: other register offset");
+                continue;
+            };
+            // `addr` of the later load less this one's, modulo 2^32, in dwords either way
+            let delta = (*offset as u32).wrapping_sub(*first as u32).wrapping_add(later_so.1.wrapping_sub(so.1)) as i32;
+            if delta % 4 != 0 || delta.unsigned_abs() + 4 * n >= MERGED_READ_BYTES {
+                merge_note("later: out of reach");
+                continue;
+            }
+            members.push((at, delta / 4, n));
+        }
+        // dwords from `lo` (relative to `addr`) up to `hi`, within the reach
+        let lo = members.iter().map(|m| m.1).min().unwrap_or(0).min(0);
+        let hi = members.iter().map(|m| m.1 + m.2 as i32).max().unwrap_or(0).max(count as i32);
+        members.retain(|m| m.1 + m.2 as i32 - lo <= (MERGED_READ_BYTES / 4) as i32 && hi - m.1 <= (MERGED_READ_BYTES / 4) as i32);
+        if members.is_empty() {
+            merge_note("alone");
+            return None;
+        }
+        let lo = members.iter().map(|m| m.1).min().unwrap_or(0).min(0);
+        let hi = members.iter().map(|m| m.1 + m.2 as i32).max().unwrap_or(0).max(count as i32);
+        if hi - lo > (MERGED_READ_BYTES / 4) as i32 {
+            merge_note("span");
+            return None;
+        }
+        let dwords = (hi - lo) as u32;
+        let last_byte = 4 * (dwords - 1);
+        let (s, shift_max) = shift;
+        // Only where no member's offset can wrap: the lowest at or above 0, and the highest
+        // shifted byte below 2^32, by the offset's known bounds. (Elsewhere a guard would keep
+        // each load as before on its other way, which costs more code than the merge saves.)
+        // (`addr` is the load's offset, the view's base offset and the register: constant
+        // where the register is a constant, [`Self::scalar_offset`] with no root)
+        let addr_k = self.s.m.int_k(addr).and_then(|(bits, k)| (bits <= 32).then_some(k as u32)).or_else(|| {
+            // (as [`Self::built_offset`], which a heap view's offset takes no root bias in)
+            let base = match src {
+                Source::Built { address, .. } => address.dynamic.is_none().then_some(address.offset),
+                _ => Some(0),
+            };
+            match (so.0, base) {
+                (None, Some(base)) => Some((*first as u32).wrapping_add(base).wrapping_add(so.1)),
+                _ => None,
+            }
+        });
+        let lowest_fits = lo == 0 || addr_k.is_some_and(|k| k >= (-4 * lo) as u32);
+        let reach = u32::MAX.checked_sub(shift_max).and_then(|r| r.checked_sub(last_byte));
+        let top_fits = reach.is_some_and(|r| {
+            let first_max = match addr_k {
+                Some(k) => k.wrapping_add((4 * lo) as u32),
+                None => self.s.m.known_u32_max(addr, 12),
+            };
+            first_max <= r
+        });
+        if !lowest_fits || !top_fits {
+            merge_note("may wrap");
+            return None;
+        }
+        merge_note("merged");
+        let at_of = |d: i32| (d - lo) as u32;
+        let mut needed = vec![false; dwords as usize];
+        needed[at_of(0) as usize..(at_of(0) + count) as usize].fill(true);
+        for &(_, d, n) in &members {
+            needed[at_of(d) as usize..(at_of(d) + n) as usize].fill(true);
+        }
+        let head = self.cur;
+        // the first dword's offset (at or above 0 here)
+        let first_at = if lo == 0 {
+            addr
+        } else {
+            let k = self.s.m.i32((4 * lo) as u32);
+            self.s.m.bin(head, Bin::Add, addr, k)
+        };
+        #[cfg(test)]
+        MERGE_GROUPS.with_borrow_mut(|g| g.push((members.iter().map(|m| (m.1, m.2)).collect(), lo, hi)));
+        let fast = head;
+        // One load per 16 bytes, up to the last dword read in them.
+        let o = self.s.m.bin(fast, Bin::Add, first_at, s);
+        let mut words: Vec<Option<V>> = vec![None; dwords as usize];
+        for chunk in 0..dwords.div_ceil(4) {
+            let c0 = 4 * chunk;
+            let Some(top) = (c0..(c0 + 4).min(dwords)).rev().find(|&d| needed[d as usize]) else {
+                continue;
+            };
+            let at = if chunk == 0 {
+                o
+            } else {
+                let k = self.s.m.i32(16 * chunk);
+                self.s.m.bin(fast, Bin::Add, o, k)
+            };
+            let mask = (1u8 << (top - c0 + 1)) - 1;
+            // (the dwords' offsets do not pass 2^32 here, and the host bounds each by the view)
+            let r = self.s.raw_buffer_load_i32(fast, h, at, mask, 4, true);
+            for d in c0..=top {
+                if needed[d as usize] {
+                    words[d as usize] = Some(self.s.m.extract(fast, r, d - c0));
+                }
+            }
+        }
+        let word = |d: u32| words[d as usize].expect("a needed dword");
+        let out: Vec<V> = (at_of(0)..at_of(0) + count).map(word).collect();
+        let later: Vec<(Site, Vec<V>)> = members
+            .iter()
+            .map(|&(at, d, n)| (at, (at_of(d)..at_of(d) + n).map(word).collect()))
+            .collect();
+        for (at, xs) in later {
+            self.merged_reads.insert(at, xs);
+        }
+        Some(out)
     }
 
     /// `count` consecutive dwords starting at the computed byte `a` (taken down
@@ -15537,7 +16100,62 @@ impl<'a> Lower<'a> {
         };
         let set = self.heap_index(a, fa, sampler)?;
         let clear = self.heap_index(b, fb, sampler)?;
-        Ok(self.s.m.select(self.cur, cond, set, clear))
+        Ok(self.select_listed(cond, set, clear))
+    }
+
+    /// `select(cond, set, clear)` of two heap indices in the current block, with the
+    /// selects of their other list dwords ([`Self::list_parts`]) where either has them.
+    fn select_listed(&mut self, cond: V, set: V, clear: V) -> V {
+        let c = self.cur;
+        let v = self.s.m.select(c, cond, set, clear);
+        if (self.list_parts.contains_key(&set) || self.list_parts.contains_key(&clear))
+            && !self.list_parts.contains_key(&v)
+        {
+            let (a, b) = (self.list_parts(set), self.list_parts(clear));
+            let raw = self.s.m.select(c, cond, a.raw, b.raw);
+            let offset = self.s.m.select(c, cond, a.offset, b.offset);
+            let word = self.s.m.select(c, cond, a.word, b.word);
+            self.list_parts.insert(v, ListParts { raw, offset, word });
+        }
+        v
+    }
+
+    /// The other dwords of the table list entry whose first dword is `index`
+    /// (`shader::list_entry`). For an index that is no list's (a heap index, a slot), what
+    /// the translation took of it before the entry form: the index itself as the raw
+    /// view's slot and as the word, and offset 0 (it names a slot alone).
+    fn list_parts(&mut self, index: V) -> ListParts {
+        match self.list_parts.get(&index) {
+            Some(&p) => p,
+            None => ListParts { raw: index, offset: self.s.m.i32(0), word: index },
+        }
+    }
+
+    /// A phi at `join` for a heap index, and for a sampler's none, the phis of its other
+    /// list dwords ([`Self::list_parts`]), filled where the index's is
+    /// ([`Self::fill_listed_phi`]).
+    fn listed_phi(&mut self, join: usize, sampler: bool) -> V {
+        let i32t = self.s.t.i32;
+        let phi = self.s.m.phi(join, i32t);
+        if !sampler {
+            let raw = self.s.m.phi(join, i32t);
+            let offset = self.s.m.phi(join, i32t);
+            let word = self.s.m.phi(join, i32t);
+            self.list_parts.insert(phi, ListParts { raw, offset, word });
+        }
+        phi
+    }
+
+    /// Fills `phi` ([`Self::listed_phi`]) with `incoming`, and its other dwords' phis
+    /// with those of the same values on the same edges.
+    fn fill_listed_phi(&mut self, phi: V, incoming: Vec<(V, usize)>) {
+        if let Some(&p) = self.list_parts.get(&phi) {
+            let parts: Vec<(ListParts, usize)> = incoming.iter().map(|&(v, at)| (self.list_parts(v), at)).collect();
+            self.s.m.set_phi(p.raw, parts.iter().map(|&(q, at)| (q.raw, at)).collect());
+            self.s.m.set_phi(p.offset, parts.iter().map(|&(q, at)| (q.offset, at)).collect());
+            self.s.m.set_phi(p.word, parts.iter().map(|&(q, at)| (q.word, at)).collect());
+        }
+        self.s.m.set_phi(phi, incoming);
     }
 
     fn descriptor_phi_valid(&self, block: usize, args: &[Source], depth: u32) -> bool {
@@ -15595,7 +16213,7 @@ impl<'a> Lower<'a> {
             };
             incoming.push((index, at));
         }
-        self.s.m.set_phi(phi, incoming);
+        self.fill_listed_phi(phi, incoming);
         Ok(())
     }
 
@@ -15623,12 +16241,12 @@ impl<'a> Lower<'a> {
             if !self.descriptor_phi_valid(block, args, depth) {
                 return Err(WHY);
             }
-            let phi = self.s.m.phi(join, self.s.t.i32);
+            let phi = self.listed_phi(join, sampler);
             self.pending_descriptor_phis
                 .push((phi, block, args.to_vec(), sampler, depth));
             return Ok(phi);
         }
-        let phi = self.s.m.phi(join, self.s.t.i32);
+        let phi = self.listed_phi(join, sampler);
         self.fill_descriptor_phi(phi, block, args, sampler, depth)?;
         Ok(phi)
     }
@@ -15956,9 +16574,10 @@ impl<'a> Lower<'a> {
                 self.lane_heap_index(src, false)?
             }
         };
-        let mut v = self.load_clamped_slot_word(index);
+        let word = self.list_slot_word(index);
+        let mut v = self.load_clamped_slot_word(word);
         if self.through_tables(src, false) {
-            let (in_heap, _, _) = self.in_heap(index);
+            let in_heap = self.in_heap(index);
             let zero = self.s.m.i32(0);
             v = self.s.m.select(self.cur, in_heap, zero, v);
         }
@@ -16073,13 +16692,13 @@ impl<'a> Lower<'a> {
         // slot's dword, which nothing sees: `in_heap` selects the offset below,
         // and the null view read in the other cases gives 0 at any offset.
         let mask = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
-        let slot = self.s.m.bin(c, Bin::And, index, mask);
+        let word = self.list_slot_word(index);
+        let slot = self.s.m.bin(c, Bin::And, word, mask);
         let shift = self.shift_in(slot);
         let res = if !allow_in_heap {
             (self.within_reach(shift), super::shader::CONSTANTS_REACH as u32)
         } else {
-            let zero = self.s.m.i32(0);
-            let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
+            let in_heap = self.in_heap(index);
             let offset = self.heap_bytes(index);
             let v = self.s.m.select(c, in_heap, offset, shift);
             (self.within_reach(v), super::shader::CONSTANTS_REACH as u32)
@@ -16187,7 +16806,7 @@ impl<'a> Lower<'a> {
                 };
                 let set = self.lane_heap_index(a, sampler)?;
                 let clear = self.lane_heap_index(b, sampler)?;
-                Ok(self.s.m.select(self.cur, cond, set, clear))
+                Ok(self.select_listed(cond, set, clear))
             }
             Source::LanePhi { block, args } => {
                 // Each predecessor computes its heap index at its end (what
@@ -16215,8 +16834,8 @@ impl<'a> Lower<'a> {
                     };
                     incoming.push((index, at));
                 }
-                let phi = self.s.m.phi(join, self.s.t.i32);
-                self.s.m.set_phi(phi, incoming);
+                let phi = self.listed_phi(join, sampler);
+                self.fill_listed_phi(phi, incoming);
                 Ok(phi)
             }
             _ => Err("a per-lane descriptor from neither a heap load nor a choice of them"),
@@ -16297,10 +16916,12 @@ impl<'a> Lower<'a> {
             // The place in the lists, whole entries on from the table's first: that is
             // worked out once for all the descriptors, and the card adds the rest in the
             // load itself.
-            let (five, two) = (self.s.m.i32(5), self.s.m.i32(2));
+            // (An entry of the entry form, `shader::list_entry`, is 16 bytes: a table's
+            // 32-byte descriptor over 2.)
+            let (five, four) = (self.s.m.i32(5), self.s.m.i32(4));
             let entry = self.s.m.bin(c, Bin::LShr, addr, five);
-            let byte = self.s.m.bin(c, Bin::Shl, entry, two);
-            let on = self.s.m.i32(at / 8);
+            let byte = self.s.m.bin(c, Bin::Shl, entry, four);
+            let on = self.s.m.i32(at / 2);
             let byte = self.s.m.bin(c, Bin::Add, byte, on);
             return Ok(self.list_word(byte));
         }
@@ -16316,7 +16937,7 @@ impl<'a> Lower<'a> {
     /// The heap index of the descriptor at byte `addr` of what a root
     /// parameter of type `root` points at, in the current block: `addr`
     /// over the descriptor size. A view table's descriptor is the slot in
-    /// dword `addr / 32` of the stage's lists
+    /// entry `addr / 32` of the stage's lists
     /// ([`super::shader::SLOT_TABLES`]), and an index the program computes
     /// into the view heap stops at the end of the title's slots
     /// ([`super::shader::view_title_limit`], a null slot).
@@ -16330,8 +16951,8 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         match root {
             RootType::Table => {
-                let two = self.s.m.i32(2);
-                let byte = self.s.m.bin(c, Bin::Shl, index, two);
+                let four = self.s.m.i32(4);
+                let byte = self.s.m.bin(c, Bin::Shl, index, four);
                 self.list_word(byte)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
@@ -16346,14 +16967,35 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The dword at byte `byte` of the stage's lists of view slots
-    /// ([`super::shader::SLOT_TABLES`]). `byte` is a 32-bit address over 32 times 4, at
-    /// most `0x1fff_fffc`, and at most `0x2_0000` on: below the limit of raw offsets.
+    /// The entry at byte `byte` of the stage's lists of view slots
+    /// ([`super::shader::SLOT_TABLES`]), in the entry form (`shader::list_entry`):
+    /// the slot of a handle that is no raw view's (its dword 2), with the word and offset
+    /// (dwords 0 and 1) and the raw view's slot (the word's low 31 bits) kept for
+    /// [`Self::list_parts`]. `byte` is a 32-bit address over 32 times 16, at most
+    /// `0x7fff_fff0`, and at most `0x8_0000` on: below the limit of raw offsets; a
+    /// multiple of 16.
     fn list_word(&mut self, byte: V) -> V {
         let c = self.cur;
         let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-        let r = self.s.raw_buffer_load_i32(c, h, byte, 1, 4, true);
-        self.s.m.extract(c, r, 0)
+        // One read of the three dwords: the host compiler loads those a use takes (a raw
+        // view's word and offset, as the pair form read them, or the slot alone of a handle
+        // that is no raw view's) and keeps no other live.
+        let r = self.s.raw_buffer_load_i32(c, h, byte, 7, 16, true);
+        let word = self.s.m.extract(c, r, 0);
+        let offset = self.s.m.extract(c, r, 1);
+        let slot = self.s.m.extract(c, r, 2);
+        // The raw view's slot, the word's bits the null slot takes: the host clamped it to
+        // the null slot, so the mask changes nothing, and it bounds the slot for the host
+        // compiler, which then folds the descriptor's place in the heap into its load's
+        // offset as it did under the clamp (a word's low 31 bits, with no null slot). The
+        // slot alone is taken as it is (a mask there changes how the host compiler places
+        // its registers, and the counts are no better for it).
+        let null = super::shader::view_heap_limit();
+        let bits = if null == 0 { 0x7fff_ffff } else { u32::MAX >> null.leading_zeros() };
+        let low = self.s.m.i32(bits);
+        let raw = self.s.m.bin(c, Bin::And, word, low);
+        self.list_parts.insert(slot, ListParts { raw, offset, word });
+        slot
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -25709,6 +26351,253 @@ mod mad_mac_f16_tests {
                     "native16={native16} {op_name} must not split into f32 Mul+Add:\n{listing}"
                 );
             });
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: why each scalar buffer load of a raw heap view was or was not read with later ones.
+    pub(crate) static MERGE_NOTES: std::cell::RefCell<HashMap<&'static str, u32>> = std::cell::RefCell::new(HashMap::new());
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: each merged group's members (distance in dwords, dwords), lowest and end dword.
+    #[allow(clippy::type_complexity)]
+    pub(crate) static MERGE_GROUPS: std::cell::RefCell<Vec<(Vec<(i32, u32)>, i32, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn merge_note(_why: &'static str) {
+    #[cfg(test)]
+    MERGE_NOTES.with_borrow_mut(|m| *m.entry(_why).or_insert(0) += 1);
+}
+
+/// The bytes after a scalar buffer load's offset that later loads of the same view and
+/// register offset may lie in to be read with it ([`Lower::merged_scalar_reads`]).
+const MERGED_READ_BYTES: u32 = 128;
+/// Instructions after a scalar buffer load searched for such later loads.
+const MERGED_READ_LOOKAHEAD: usize = 96;
+
+#[cfg(test)]
+mod merged_read_tests {
+    use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    use crate::{io, ir, resource, structure};
+
+    /// SMEM `s_buffer_load_dword{,x2}` (op 0x08, 0x09) `s[sdata..]`, `s[sbase:sbase+3]`, at
+    /// byte `offset` plus `s<soffset>` (125: none).
+    fn smem_buffer(op: u32, sdata: u8, sbase: u8, offset: u32, soffset: u8) -> [u32; 2] {
+        [
+            (0x3D << 26) | (op << 18) | (u32::from(sdata) << 6) | u32::from(sbase >> 1),
+            (u32::from(soffset) << 25) | (offset & 0x1F_FFFF),
+        ]
+    }
+
+    /// A program reading a table SRV with `s_buffer_load_dword` at bytes 0, 4 and 12 and
+    /// `s_buffer_load_dwordx2` at 16 (plus `s<soffset>`), then storing their sum: its
+    /// pre-optimisation op names, and whether its DXIL has a conditional branch.
+    fn lowered(soffset: u8, bounds: bool) -> (Vec<String>, Vec<u8>) {
+        let loads = [(0x08, 8, 4, 0, soffset), (0x08, 9, 4, 4, soffset), (0x08, 10, 4, 12, soffset), (0x09, 12, 4, 16, soffset)];
+        lowered_with(&[], &loads, &[8, 9, 10, 12, 13], bounds)
+    }
+
+    /// As [`lowered`]: `prelude` after the descriptor loads (s[4:7] the SRV), then each
+    /// `(op, sdata, sbase, offset, soffset)` scalar buffer load, then the sum of `sum`'s SGPRs stored.
+    fn lowered_with(prelude: &[u32], loads: &[(u32, u8, u8, u32, u8)], sum: &[u32], bounds: bool) -> (Vec<String>, Vec<u8>) {
+        let s_mov_b32 = |sdst: u32, src0: u32| 0xBE80_0000 | sdst << 16 | 0x03 << 8 | src0;
+        let s_load_dwordx4 = |dst: u32, base: u32| [0x3D << 26 | 0x02 << 18 | dst << 6 | base >> 1, 125 << 25];
+        let mut words = vec![s_mov_b32(1, 0x80), s_mov_b32(3, 0x80)];
+        words.extend(s_load_dwordx4(4, 0));
+        words.extend(s_load_dwordx4(20, 2));
+        words.extend(prelude);
+        for &(op, sdata, sbase, offset, soffset) in loads {
+            words.extend(smem_buffer(op, sdata, sbase, offset, soffset));
+        }
+        words.push(0x7E00_0000 | 1 << 9 | sum[0]); // v_mov_b32 v0, s<sum[0]>
+        for &s in &sum[1..] {
+            words.push((0x25 << 25) | s); // v_add_nc_u32 v0, s<s>, v0
+        }
+        // buffer_store_dword v0, off, s[20:23], 0
+        words.extend([0x38 << 26 | 0x1C << 18, 0x80 << 24 | (20 >> 2) << 16]);
+        words.push(0xBF81_0000);
+        let table = |user_data, slot| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let used = |kind, user_data, slot| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data,
+            slot,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![table(0, 0), table(2, 1)],
+            used: vec![used(ResourceType::Srv, 0, 0), used(ResourceType::Uav, 2, 1)],
+            io: StageIo::Cs(ComputeIo { rsrc2: 4 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+        let stage_io = io::raise(&p, &native).expect("io");
+        let prev = super::TEST_HOST_BOUNDS_RAW_OFFSETS.replace(Some(bounds));
+        let (l, ops) = super::super::shader::recording(|| {
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        });
+        super::TEST_HOST_BOUNDS_RAW_OFFSETS.set(prev);
+        if let Ok(mut v) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            let mut copy = l.dxil.clone();
+            v.validate(&mut copy).expect("merged scalar reads must pass the DXIL validator");
+        }
+        (ops.into_iter().map(|o| o.to_string()).collect(), l.dxil)
+    }
+
+    fn raw_loads(ops: &[String]) -> usize {
+        ops.iter().filter(|o| *o == "rawBufferLoad.i32").count()
+    }
+
+    #[test]
+    fn neighbouring_scalar_reads_of_a_heap_view_are_one_load_where_the_host_bounds_them() {
+        // Without the host's bounds every load is its own: 3 dwords and one pair.
+        let (alone, _) = lowered(125, false);
+        // At fixed offsets no offset can wrap: dwords 0, 1, 3 as one load of four, 4 and 5 as one of two.
+        let (fixed, _) = lowered(125, true);
+        assert_eq!(raw_loads(&fixed) + 2, raw_loads(&alone), "fixed offsets: {fixed:?} against {alone:?}");
+        // At a register offset of unknown bound the loads could wrap: each stays its own.
+        let (register, _) = lowered(0, true);
+        let (register_alone, _) = lowered(0, false);
+        assert_eq!(raw_loads(&register), raw_loads(&register_alone), "register offset: {register:?} against {register_alone:?}");
+    }
+
+    #[test]
+    fn constant_offsets_through_registers_reloaded_descriptors_and_earlier_dwords_merge() {
+        // s29 = 16 + 8 (s_mov, s_add); s28 = 8; s[24:27] the SRV's descriptor loaded again.
+        // Reads in code order: dword at s28 (8), dword at 0 (before the first), a pair at
+        // s29 - 8 = 16 through an offset of 0 plus the register, dword at 4 through the
+        // reloaded descriptor: bytes 0..24, read as two loads with no guard.
+        let prelude = vec![
+            0xBE80_0000 | 28 << 16 | 0x03 << 8 | 0x88, // s_mov_b32 s28, 8
+            0x8000_0000 | 29 << 16 | 0x90 << 8 | 28,   // s_add_u32 s29, s28, 16
+            0x3D << 26 | 0x02 << 18 | 24 << 6,
+            125 << 25, // s_load_dwordx4 s[24:27], s[0:1]
+        ];
+        let loads = [(0x08, 8, 4, 0, 28), (0x08, 9, 4, 0, 125), (0x09, 10, 4, 0, 29), (0x08, 12, 24, 4, 125)];
+        let sum = [8, 9, 10, 11, 12];
+        let (alone, _) = lowered_with(&prelude, &loads, &sum, false);
+        super::MERGE_NOTES.with_borrow_mut(|m| m.clear());
+        super::MERGE_GROUPS.with_borrow_mut(|g| g.clear());
+        let (merged, _) = lowered_with(&prelude, &loads, &sum, true);
+        let notes = super::MERGE_NOTES.with_borrow(|m| m.clone());
+        assert_eq!(notes.get("merged"), Some(&1), "{notes:?}");
+        // From the first read (8): 0 two dwords back, the pair at 24 four on, 4 one back.
+        let groups = super::MERGE_GROUPS.with_borrow(|g| g.clone());
+        assert_eq!(groups, vec![(vec![(-2, 1), (4, 2), (-1, 1)], -2, 6)]);
+        // four loads (the reloaded view's own handle aside) as two
+        assert!(raw_loads(&merged) + 2 <= raw_loads(&alone), "{merged:?} against {alone:?}");
+        // A register of unknown value (s30) as the offset stays apart.
+        let other = [(0x08, 8, 4, 8, 125), (0x08, 9, 4, 0, 30)];
+        super::MERGE_GROUPS.with_borrow_mut(|g| g.clear());
+        let _ = lowered_with(&[], &other, &[8, 9], true);
+        assert!(super::MERGE_GROUPS.with_borrow(|g| g.is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod merged_read_survey {
+    /// `LARP_T2_CDXIL=<saved .cdxil>[,...]`: translates each as the AMD host under Wine would
+    /// and prints why its scalar raw reads were or were not merged (a survey, not a check).
+    #[test]
+    #[ignore]
+    fn survey_merged_reads() {
+        let Ok(list) = std::env::var("LARP_T2_CDXIL") else { return };
+        for path in list.split(',') {
+            let bytes = std::fs::read(path).expect("container");
+            super::TEST_HOST_BOUNDS_RAW_OFFSETS.set(Some(true));
+            super::MERGE_NOTES.with_borrow_mut(|m| m.clear());
+            let r = crate::emit::translate(&bytes);
+            let mut notes: Vec<_> = super::MERGE_NOTES.with_borrow(|m| m.iter().map(|(k, v)| (*k, *v)).collect());
+            notes.sort();
+            eprintln!("{path}: ok={} {notes:?}", r.is_ok());
+        }
+    }
+
+    /// `LARP_T2_CDXIL=<saved .cdxil>[,...]` `LARP_T2_DUMP=<folder>`: each one's native
+    /// programs as instruction text, kept there as `<file name>.<n>.s` (a survey, not a check).
+    #[test]
+    #[ignore]
+    fn dump_native_listings() {
+        let (Ok(list), Ok(dir)) = (std::env::var("LARP_T2_CDXIL"), std::env::var("LARP_T2_DUMP")) else { return };
+        for path in list.split(',') {
+            let bytes = std::fs::read(path).expect("container");
+            let c = crate::Container::parse(&bytes).expect("container");
+            let part = c.part(crate::FourCC::DXIL).expect("a DXIL part");
+            let name = std::path::Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
+            for (n, p) in crate::native::native_programs(part.data).expect("native").iter().enumerate() {
+                let mut text = format!("; {:?} {} B wave64={}\n", p.stage, p.code.len(), p.wave64);
+                for i in crate::gfx10::decode(&p.code).expect("decode") {
+                    let t = if i.name().is_some() { i.text(p.wave64) } else { format!("<{:?} {:#x}>", i.encoding, i.opcode) };
+                    text += &format!("{:06x}: {t}\n", i.offset);
+                }
+                std::fs::write(format!("{dir}/{name}.{n}.s"), text).expect("dump");
+            }
+        }
+    }
+
+    /// `LARP_T2_CDXIL=<saved .cdxil>[,...]` `LARP_T2_DUMP=<folder>`: each one's translation for
+    /// the AMD host under Wine (64-lane waves), kept there as `<file name>.dxil`.
+    #[test]
+    #[ignore]
+    fn dump_translations() {
+        let (Ok(list), Ok(dir)) = (std::env::var("LARP_T2_CDXIL"), std::env::var("LARP_T2_DUMP")) else { return };
+        for path in list.split(',') {
+            let bytes = std::fs::read(path).expect("container");
+            super::TEST_HOST_BOUNDS_RAW_OFFSETS.set(Some(true));
+            let wave = std::env::var("LARP_T2_WAVE32").is_ok();
+            super::TEST_HOST_WAVE32.set(Some(wave));
+            // `LARP_T2_FLOAT=<bits>`: the host's float fast-paths (29 for AMD under Wine).
+            super::TEST_HOST_FLOAT_BITS.set(std::env::var("LARP_T2_FLOAT").ok().and_then(|v| v.parse().ok()));
+            let r = crate::emit::translate(&bytes).expect("translation");
+            let name = std::path::Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
+            std::fs::write(format!("{dir}/{name}.dxil"), &r.dxil).expect("dump");
+            super::TEST_HOST_WAVE32.set(None);
+        }
+    }
+
+    /// `LARP_T2_CDXIL=<saved .cdxil>[,...]`: whether each translates for a host of 32-lane
+    /// waves in its first form (the plain lowering) or needed the later ones (a survey).
+    #[test]
+    #[ignore]
+    fn survey_wave32_forms() {
+        let Ok(list) = std::env::var("LARP_T2_CDXIL") else { return };
+        for path in list.split(',') {
+            let bytes = std::fs::read(path).expect("container");
+            super::TEST_HOST_BOUNDS_RAW_OFFSETS.set(Some(true));
+            super::TEST_HOST_WAVE32.set(Some(true));
+            let r = crate::emit::translate(&bytes);
+            eprintln!("{path}: ok={} form={:?} dxil={}", r.is_ok(), crate::emit::last_form(), r.map(|s| s.dxil.len()).unwrap_or(0));
+            super::TEST_HOST_WAVE32.set(None);
         }
     }
 }

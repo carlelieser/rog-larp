@@ -557,6 +557,8 @@ pub(super) mod gpu {
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
+            list_pairs: true,
+            list_reach: l.list_reach,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -695,6 +697,27 @@ pub(super) mod gpu {
                 return Err(format!("SM {:#x} only", sm.HighestShaderModel.0));
             }
             Ok(Host { device })
+        }
+    }
+
+    /// Writes the table list `words` (one word an entry) at `p` in the form `shader` reads
+    /// it: the entry form of a translation (`HostShader::list_pairs`, `emit::list_entry`, as
+    /// larp-gpu `draw.rs` `write_entries` writes it) or the word form.
+    ///
+    /// # Safety
+    ///
+    /// Room at `p` for the list in that form.
+    unsafe fn write_list(p: *mut u32, words: &[u32], shader: &HostShader) {
+        if !shader.list_pairs {
+            // SAFETY: the caller's room.
+            unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), p, words.len()) };
+            return;
+        }
+        let (heap_view, null) = (crate::emit::heap_view_slot(), crate::emit::view_heap_limit());
+        for (k, &w) in words.iter().enumerate() {
+            let entry = crate::emit::list_entry(w, heap_view, null);
+            // SAFETY: the caller's room.
+            unsafe { std::ptr::copy_nonoverlapping(entry.as_ptr(), p.add(4 * k), 4) };
         }
     }
 
@@ -2886,6 +2909,8 @@ pub(super) mod gpu {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                list_pairs: true,
+                list_reach: l.list_reach,
             };
             if let Ok(mut v) =
                 validator::Validator::load(validator::Validator::default_path().as_deref())
@@ -5197,7 +5222,7 @@ pub(super) mod gpu {
             let mut p = std::ptr::null_mut();
             lists.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
-            p.cast::<u32>().add(1).write(1);
+            write_list(p.cast::<u32>(), &[0, 1], shader);
             lists.Unmap(0, None);
             list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(&root);
@@ -6991,6 +7016,8 @@ pub(super) mod gpu {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                list_pairs: true,
+                list_reach: l.list_reach,
             };
             if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
                 let mut copy = shader.dxil.clone();
@@ -7075,9 +7102,10 @@ pub(super) mod gpu {
         let nolim_umins = nolim_ops.iter().filter(|o| *o == "binary.i32").count();
 
         // At VIEW_LIMIT = 15, TITLE_LIMIT = 13 (heap_view_slot() = 14, NULL_SLOT = 15),
-        // both list words clamp to the null slot, UMin(15): the raw SRV's
-        // (`props == (11, 0)`, pure table) as well as the raw UAV's. A list word is read
-        // at an offset the title computes, so neither is known to be in the heap.
+        // both list entries are read at places the code fixes (entry 0 of each table):
+        // the host clamped their slots to the null slot (`list_entry`) and its lists hold
+        // those entries (`list_reach`), so neither the raw SRV's slot (`props == (11, 0)`,
+        // pure table) nor the raw UAV's takes a UMin(15) here.
         super::super::set_view_heap_limit(15);
         super::super::set_view_title_limit(13);
         let (pure_shader, lim_ops) = lower_program(&pure_native);
@@ -7088,10 +7116,10 @@ pub(super) mod gpu {
         );
         let lim_umins = lim_ops.iter().filter(|o| *o == "binary.i32").count();
         assert_eq!(
-            lim_umins,
-            nolim_umins + 2,
-            "pure-table raw SRV and raw UAV must both keep the VIEW_LIMIT UMin (nolim={nolim_umins}, lim={lim_umins})"
+            lim_umins, nolim_umins,
+            "pure-table raw SRV and raw UAV at fixed places take the host's clamped slots (nolim={nolim_umins}, lim={lim_umins})"
         );
+        assert_eq!(pure_shader.list_reach, vec![(0, 1), (1, 1)], "each table's list holds the entry read");
 
         // Reads of the pure-table raw SRV wider or narrower than one dword, each
         // stored to the UAV from byte 0: `s_buffer_load_dwordx4`, `buffer_load_dwordx4`,
@@ -7217,6 +7245,13 @@ pub(super) mod gpu {
             "mixed Table + ResourceHeap Phi must fall back to SLOT_SHIFTS (t253): {:?}",
             mixed_shader.root_srvs
         );
+        // The phi's table entry is chosen against a heap index: its slot keeps the clamp,
+        // and the host is asked to hold no entry of its table for it.
+        assert!(
+            !mixed_shader.list_reach.iter().any(|r| r.0 == 0),
+            "a table entry chosen against a heap index is clamped, not reached: {:?}",
+            mixed_shader.list_reach
+        );
 
         // 3. End-to-end GPU execution (hardware & WARP):
         //    - t253 shifts 0, 4, 8, 12 under a stale packed shift + BYTES_IN_HEAP on pure-table raw SRV
@@ -7290,7 +7325,7 @@ pub(super) mod gpu {
                 let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
                 lists.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
                 std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
-                std::ptr::copy_nonoverlapping(t252_words.as_ptr(), p.cast::<u32>(), t252_words.len());
+                write_list(p.cast::<u32>(), t252_words, shader);
                 lists.Unmap(0, None);
 
                 let shifts_bytes = (t253_words.len() * 4).max(256);
@@ -8025,6 +8060,8 @@ pub(super) mod gpu {
             lds_meetings: pl.lds_meetings,
             constant_reads: pl.constant_reads,
             slot_views: pl.slot_views,
+            list_pairs: true,
+            list_reach: pl.list_reach,
         };
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())
@@ -8568,6 +8605,8 @@ pub(super) mod gpu {
             lds_meetings: lowered.lds_meetings,
             constant_reads: lowered.constant_reads,
             slot_views: lowered.slot_views,
+            list_pairs: true,
+            list_reach: lowered.list_reach,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -9334,7 +9373,7 @@ pub(super) mod gpu {
             let mut p = std::ptr::null_mut();
             lists.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
-            p.cast::<u32>().add(1).write(table_slot);
+            write_list(p.cast::<u32>(), &[0, table_slot], shader);
             lists.Unmap(0, None);
 
             list.SetDescriptorHeaps(&[Some(heap.clone())]);

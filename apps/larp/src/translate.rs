@@ -533,7 +533,14 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                // The translation the game makes (`emit::translate_native`, as the shader
+                // cache asks for it: by-hash forms, wave32 retries, killed lanes), so what is
+                // listed and checked here is what the game runs; the structure, resources
+                // and I/O above are only tallied.
+                let _ = (&s, &i, &r);
+                match emit::translate_native(container, emit::container_hash(container), p, false, false)
+                    .map(|(shader, _)| shader)
+                {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;

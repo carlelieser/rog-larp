@@ -112,6 +112,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[derive(Clone)]
 struct Global {
     name: String,
     ty: Ty,
@@ -269,6 +270,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[derive(Clone)]
 struct Func {
     name: String,
     ty: Ty,
@@ -280,13 +282,14 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[derive(Clone)]
 enum MdDef {
     Str(String),
     Value(Ty, V),
     Node(Vec<Option<Md>>),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: FxHashMap<TypeDef, u32>,
@@ -437,6 +440,24 @@ impl Module {
             })
             .collect();
         self.constant(ty, Const::Aggregate(ids))
+    }
+
+    /// Whether handle `h` is `dx.op.annotateHandle` of `dx.op.createHandleFromHeap`: a view
+    /// the program takes from the view heap, which vkd3d-proton gives the host as a
+    /// descriptor of the heap (with the view's bounds), never as a root descriptor's bare
+    /// address.
+    pub fn handle_from_heap(&self, h: V) -> bool {
+        let call = |v: V, name: &str| -> Option<&[V]> {
+            let V::Inst(i) = v else { return None };
+            let Op::Call(f, args) = &self.insts[i as usize].op else {
+                return None;
+            };
+            (self.funcs[*f as usize].name == name).then_some(&args[..])
+        };
+        call(h, "dx.op.annotateHandle")
+            .and_then(|a| a.get(1).copied())
+            .and_then(|inner| call(inner, "dx.op.createHandleFromHeap"))
+            .is_some()
     }
 
     /// The value of an integer constant; `None` for anything else.

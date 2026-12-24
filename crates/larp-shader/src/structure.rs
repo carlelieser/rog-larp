@@ -104,6 +104,25 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// How a node was first asked for, where that was a newer node than its operands: the
+    /// operation the console code (or a path condition) made it by ([`Made`]), which its
+    /// lowering can follow instead of the decision diagram ([`Self::made`]).
+    made: Map<u32, Made>,
+}
+
+/// An operation of [`Bools`] whose result was a new node: `(op, a, b, c)`, `op` one of
+/// [`Made::AND`] (`a & b`), [`Made::OR`] (`a | b`), [`Made::XOR`] (`a ^ b`), [`Made::NOT`]
+/// (`!a`) and [`Made::ITE`] (`a ? b : c`). Every operand is an older node than the
+/// result, so following these never comes back to a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Made(pub u8, pub Bool, pub Bool, pub Bool);
+
+impl Made {
+    pub const AND: u8 = 0;
+    pub const OR: u8 = 1;
+    pub const XOR: u8 = 2;
+    pub const NOT: u8 = 3;
+    pub const ITE: u8 = 4;
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -242,6 +261,7 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            made: Map::default(),
         }
     }
 
@@ -256,6 +276,7 @@ impl Bools {
         self.born.clear();
         self.ids.clear();
         self.overflow = false;
+        self.made.clear();
     }
 
     /// An empty table that has a variable for each atom of `self`, a later atom nearer
@@ -279,6 +300,7 @@ impl Bools {
             born: self.born.clone(),
             ids: self.ids.clone(),
             overflow: self.overflow,
+            made: self.made.clone(),
         }
     }
 
@@ -526,7 +548,84 @@ impl Bools {
     }
 
     fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
-        self.ite_bounded(f, g, h, MAX_NODES).unwrap_or(Bool::FALSE)
+        let r = self.ite_bounded(f, g, h, MAX_NODES).unwrap_or(Bool::FALSE);
+        self.note(r, Made(Made::ITE, f, g, h));
+        r
+    }
+
+    /// Keeps `how` as the way `r` was made, if `r` is newer than its operands and has no
+    /// way yet: the first such operation, so a node's way never changes once known.
+    fn note(&mut self, r: Bool, how: Made) {
+        let Made(_, a, b, c) = how;
+        if r.0 > a.0.max(b.0).max(c.0) && !self.overflow {
+            self.made.entry(r.0).or_insert(how);
+        }
+    }
+
+    /// Host scalar instructions of a select of masks on the condition `node`: one where it
+    /// is an SCC value, the same in every lane (`s_cselect`), three where it is a lane's.
+    fn select_ops(&self, node: (u32, Bool, Bool)) -> usize {
+        match node {
+            (v, Bool::FALSE, Bool::TRUE) if matches!(self.atoms[v as usize], Atom::Uniform(_)) => 1,
+            _ => 3,
+        }
+    }
+
+    /// How `b` was made ([`Made`]), where it was made by an operation of the table on
+    /// older nodes.
+    pub(crate) fn made(&self, b: Bool) -> Option<Made> {
+        self.made.get(&b.0).copied()
+    }
+
+    /// Code size of `b` lowered node by node ([`Self::node`]), or with `made` by the way
+    /// each node was made where one is known ([`Self::made`]), stopping at the nodes for
+    /// which `is_cached` holds; capped at `cap`. A scalar instruction a mask operation
+    /// takes on the host (a select of masks on a lane's condition takes three, a negation
+    /// folded into an `and` or `or` none).
+    pub(crate) fn weighted_ops(
+        &self,
+        b: Bool,
+        cap: usize,
+        made: bool,
+        mut is_cached: impl FnMut(Bool) -> bool,
+    ) -> usize {
+        let mut seen: Set<Bool> = Set::default();
+        let mut stack = vec![b];
+        let mut count = 0usize;
+        while let Some(cur) = stack.pop() {
+            if cur == Bool::FALSE || cur == Bool::TRUE || is_cached(cur) || !seen.insert(cur) {
+                continue;
+            }
+            if made && let Some(Made(op, x, y, z)) = self.made(cur) {
+                count += match op {
+                    Made::ITE => self.select_ops(self.nodes[x.0 as usize]),
+                    _ => 1,
+                };
+                stack.push(x);
+                if op != Made::NOT {
+                    stack.push(y);
+                }
+                if op == Made::ITE {
+                    stack.push(z);
+                }
+            } else {
+                let (v, lo, hi) = self.nodes[cur.0 as usize];
+                if v == TERMINAL {
+                    continue;
+                }
+                count += match (lo, hi) {
+                    (Bool::FALSE, Bool::TRUE) => 0,
+                    (Bool::TRUE | Bool::FALSE, _) | (_, Bool::TRUE | Bool::FALSE) => 1,
+                    _ => self.select_ops((v, Bool::FALSE, Bool::TRUE)),
+                };
+                stack.push(lo);
+                stack.push(hi);
+            }
+            if count >= cap {
+                return cap;
+            }
+        }
+        count
     }
 
     /// [`Self::ite`] that gives up (`None`) once building it would grow `self.nodes`
@@ -567,7 +666,13 @@ impl Bools {
         Some(r)
     }
 
-    pub(crate) fn and(&mut self, mut a: Bool, mut b: Bool) -> Bool {
+    pub(crate) fn and(&mut self, a: Bool, b: Bool) -> Bool {
+        let r = self.and_in(a, b);
+        self.note(r, Made(Made::AND, a, b, Bool::FALSE));
+        r
+    }
+
+    fn and_in(&mut self, mut a: Bool, mut b: Bool) -> Bool {
         if a == Bool::FALSE || b == Bool::FALSE {
             return Bool::FALSE;
         }
@@ -588,16 +693,22 @@ impl Bools {
         let (va, a0, a1) = self.nodes[a.0 as usize];
         let (vb, b0, b1) = self.nodes[b.0 as usize];
         let (v, lo, hi) = match va.cmp(&vb) {
-            std::cmp::Ordering::Less => (va, self.and(a0, b), self.and(a1, b)),
-            std::cmp::Ordering::Greater => (vb, self.and(a, b0), self.and(a, b1)),
-            std::cmp::Ordering::Equal => (va, self.and(a0, b0), self.and(a1, b1)),
+            std::cmp::Ordering::Less => (va, self.and_in(a0, b), self.and_in(a1, b)),
+            std::cmp::Ordering::Greater => (vb, self.and_in(a, b0), self.and_in(a, b1)),
+            std::cmp::Ordering::Equal => (va, self.and_in(a0, b0), self.and_in(a1, b1)),
         };
         let r = self.mk(v, lo, hi);
         self.memo_put(a, b, Bool::FALSE, r);
         r
     }
 
-    pub(crate) fn or(&mut self, mut a: Bool, mut b: Bool) -> Bool {
+    pub(crate) fn or(&mut self, a: Bool, b: Bool) -> Bool {
+        let r = self.or_in(a, b);
+        self.note(r, Made(Made::OR, a, b, Bool::FALSE));
+        r
+    }
+
+    fn or_in(&mut self, mut a: Bool, mut b: Bool) -> Bool {
         if a == Bool::TRUE || b == Bool::TRUE {
             return Bool::TRUE;
         }
@@ -618,9 +729,9 @@ impl Bools {
         let (va, a0, a1) = self.nodes[a.0 as usize];
         let (vb, b0, b1) = self.nodes[b.0 as usize];
         let (v, lo, hi) = match va.cmp(&vb) {
-            std::cmp::Ordering::Less => (va, self.or(a0, b), self.or(a1, b)),
-            std::cmp::Ordering::Greater => (vb, self.or(a, b0), self.or(a, b1)),
-            std::cmp::Ordering::Equal => (va, self.or(a0, b0), self.or(a1, b1)),
+            std::cmp::Ordering::Less => (va, self.or_in(a0, b), self.or_in(a1, b)),
+            std::cmp::Ordering::Greater => (vb, self.or_in(a, b0), self.or_in(a, b1)),
+            std::cmp::Ordering::Equal => (va, self.or_in(a0, b0), self.or_in(a1, b1)),
         };
         let r = self.mk(v, lo, hi);
         self.memo_put(a, Bool::TRUE, b, r);
@@ -628,6 +739,12 @@ impl Bools {
     }
 
     pub(crate) fn not(&mut self, a: Bool) -> Bool {
+        let r = self.not_in(a);
+        self.note(r, Made(Made::NOT, a, Bool::FALSE, Bool::FALSE));
+        r
+    }
+
+    fn not_in(&mut self, a: Bool) -> Bool {
         if a == Bool::FALSE {
             return Bool::TRUE;
         }
@@ -640,8 +757,8 @@ impl Bools {
             return Bool(e[3]);
         }
         let (va, a0, a1) = self.nodes[a.0 as usize];
-        let lo = self.not(a0);
-        let hi = self.not(a1);
+        let lo = self.not_in(a0);
+        let hi = self.not_in(a1);
         let r = self.mk(va, lo, hi);
         self.memo_put(a, Bool::FALSE, Bool::TRUE, r);
         r
@@ -666,8 +783,10 @@ impl Bools {
     }
 
     pub(crate) fn xor(&mut self, a: Bool, b: Bool) -> Bool {
-        let nb = self.not(b);
-        self.ite(a, nb, b)
+        let nb = self.not_in(b);
+        let r = self.ite_bounded(a, nb, b, MAX_NODES).unwrap_or(Bool::FALSE);
+        self.note(r, Made(Made::XOR, a, b, Bool::FALSE));
+        r
     }
 
     /// Whether some lane can satisfy every `(b, holds)` of `all` at once:
@@ -1174,6 +1293,11 @@ impl Reordered {
     /// [`Bools::node`] of a node of this table.
     pub(crate) fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
         self.b.node(b)
+    }
+
+    /// [`Bools::weighted_ops`] of a node of this table, node by node.
+    pub(crate) fn weighted_ops(&self, b: Bool, cap: usize, is_cached: impl FnMut(Bool) -> bool) -> usize {
+        self.b.weighted_ops(b, cap, false, is_cached)
     }
 
     /// [`Bools::uncached_ops`] of a node of this table.
@@ -2589,6 +2713,58 @@ mod tests {
         assert!(held[2..].iter().all(|&h| h), "a node not held");
         let (used, slots) = (count - 2, b.unique.len());
         assert!(2 * used <= slots, "{used} nodes in {slots} slots");
+    }
+
+    /// The value of `b` for the variables set in `bits`, by its diagram, or with `made` by
+    /// the operations its nodes were made by where they are known.
+    fn eval(b: &Bools, x: Bool, bits: u32, made: bool) -> bool {
+        if x == Bool::FALSE || x == Bool::TRUE {
+            return x == Bool::TRUE;
+        }
+        if made && let Some(Made(op, p, q, r)) = b.made(x) {
+            let (p, q) = (eval(b, p, bits, true), eval(b, q, bits, true));
+            return match op {
+                Made::AND => p && q,
+                Made::OR => p || q,
+                Made::XOR => p ^ q,
+                Made::NOT => !p,
+                _ => if p { q } else { eval(b, r, bits, true) },
+            };
+        }
+        let (v, lo, hi) = b.nodes[x.0 as usize];
+        eval(b, if bits >> v & 1 != 0 { hi } else { lo }, bits, made)
+    }
+
+    #[test]
+    fn the_ways_nodes_were_made_are_their_functions() {
+        let mut b = Bools::new();
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut pool: Vec<Bool> = vec![Bool::FALSE, Bool::TRUE];
+        const ATOMS: u32 = 8;
+        for a in 0..ATOMS {
+            pool.push(b.atom(Atom::Lane(Value(a)), a as usize));
+        }
+        for _ in 0..3000 {
+            let mut pick = || pool[next(&mut state) as usize % pool.len()];
+            let (f, g, h) = (pick(), pick(), pick());
+            let r = match next(&mut state) % 5 {
+                0 => b.and(f, g),
+                1 => b.or(f, g),
+                2 => b.xor(f, g),
+                3 => b.not(f),
+                _ => b.ite(f, g, h),
+            };
+            pool.push(r);
+        }
+        assert!(b.made.len() > 500, "{} ways", b.made.len());
+        for (&n, &Made(_, p, q, r)) in &b.made {
+            assert!(n > p.0.max(q.0).max(r.0), "a way back to a newer node");
+        }
+        for &x in &pool {
+            for bits in 0..1u32 << ATOMS {
+                assert_eq!(eval(&b, x, bits, true), eval(&b, x, bits, false));
+            }
+        }
     }
 
     #[test]
