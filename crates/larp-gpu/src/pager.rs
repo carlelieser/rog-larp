@@ -1957,7 +1957,8 @@ fn adapt_on() -> bool {
 }
 
 /// Steps the adaptive budget ([`Adapt`]) at most once every [`ADAPT_EVERY`];
-/// called as each frame begins (`crate::frame`).
+/// called as each frame begins (`crate::frame`), and by a refused hand-out
+/// ([`backoff_refusal`]) for when no frame begins.
 pub(crate) fn adapt_tick() {
     if ADAPT_ON.load(Relaxed) == 1 || !adapt_on() {
         return;
@@ -3485,7 +3486,20 @@ fn refusal_park() -> bool {
 /// else is ready to run, and hands the core to the threads that free memory
 /// when something is, so the threshold still eases the core and the lock
 /// without the title's thread ever sleeping out a timer tick.
+///
+/// A refusal also steps the adaptive budget ([`adapt_tick`]), at most once
+/// every [`ADAPT_EVERY`] as from a frame: the title's main loop can stand
+/// waiting on a hand-out the full pool refuses, so no frame begins and a
+/// budget stepped only from frames never rises for it. Three runs of the
+/// test scene's world load stood so (12-23, 00:54, 00:59 and 11:04 UTC):
+/// the pool full at the 2400-2484 MB floor, textures thinned to the last
+/// level, the title's streaming thread refusing in here and its workers
+/// waiting, until the title's 30-second watchdog ended the run, while the
+/// runs that went on raised the budget to 2592-2720 MB within the minute.
+/// The title's lock is not held here (both callers give it back first),
+/// as [`rebase`] takes it.
 fn backoff_refusal(kind: RefusalKind) {
+    adapt_tick();
     if refusal_park() {
         backoff_refusal_with(kind, REFUSAL_BACKOFF);
     } else if note_refusal(kind, kind.epoch()) {
@@ -5986,6 +6000,45 @@ mod tests {
         TEST_USED.store(2000 * MIB, Relaxed);
         assert!(!t.lend(4 * MIB));
         assert_eq!(TEST_BUDGET.load(Relaxed), 2000 * MIB);
+    }
+
+    /// With no frame begun, a refused hand-out still steps the adaptive
+    /// budget once its interval has passed, and gives the title's lock back
+    /// (a step takes it): the main loop standing on a refused hand-out must
+    /// not hold the budget where it refuses.
+    #[test]
+    fn a_refusal_steps_the_adaptive_budget_without_a_frame() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                *ADAPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                ADAPT_ON.store(0, Relaxed);
+            }
+        }
+        let _serial = title_of_statics(2400 * MIB, AUTO_FLOOR);
+        let _off = Off;
+        ADAPT_ON.store(2, Relaxed);
+        let now = std::time::Instant::now();
+        let long_ago = now.checked_sub(2 * ADAPT_EVERY).expect("an instant past the interval");
+        let refused = REFUSED_TOTAL.load(Relaxed);
+        *ADAPT.lock().unwrap() = Some(Adapt {
+            at: long_ago,
+            refused,
+            stalled: None,
+            low: AUTO_FLOOR,
+            high: AUTO_FLOOR,
+            said: now,
+        });
+        refuse(Refusal::Budget, 64 << 10);
+        backoff_refusal(RefusalKind::Budget);
+        let looked = ADAPT.lock().unwrap().as_ref().expect("the look's state").at;
+        assert!(looked >= now, "the refusal stepped the budget");
+        assert_eq!(ADAPT.lock().unwrap().as_ref().unwrap().refused, refused + 1, "the refusal was seen as wanted");
+        // Within the interval a refusal does not look again.
+        backoff_refusal(RefusalKind::Budget);
+        assert_eq!(ADAPT.lock().unwrap().as_ref().unwrap().at, looked);
+        // The title's lock is free: a hand-out after the step can take it.
+        Locked::take().settle();
     }
 
     /// On a host whose budget adapts (the ROG Ally), with the card past its

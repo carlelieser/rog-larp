@@ -1177,7 +1177,7 @@ pub(super) fn record(
     // (`super::place`).
     unsafe {
         reserved.record(
-            &list.list,
+            &list.list(),
             Some((pass.reads, brackets)),
             |global, textures| crate::barriers::record_global(list, global, textures),
         );

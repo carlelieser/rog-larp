@@ -165,7 +165,7 @@ fn window_visibility_dispatch_records_its_wait() {
         slots: 0,
         inputs: Vec::new(),
         rects: false,
-        name: "stand-in CS_DistanceWindowEmissivesCulling".to_owned(),
+        name: "stand-in CS_DistanceWindowEmissivesCulling".into(),
         state: String::new(),
         samples: 1,
         sample_mask: u32::MAX,

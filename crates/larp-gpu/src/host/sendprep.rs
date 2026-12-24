@@ -27,9 +27,12 @@ use std::time::{Duration, Instant};
 
 use crate::object::This;
 
-/// Number of target groups for a large submission (2 groups -> single cut at 50%
-/// weight, balancing CPU/GPU overlap against per-group pre-submission overhead).
-const PARTS: usize = 2;
+/// Number of target groups for a large submission: cuts at a quarter and at
+/// half of its weight. The card starts on the first quarter once that much is
+/// prepared (with one cut at half it stood idle for the whole first half), and
+/// runs it while the second quarter is prepared; the last half goes in one
+/// group, so a submission costs one host call more than with a single cut.
+const PARTS: usize = 3;
 /// Minimum total submission weight before splitting is worthwhile on `> 16T` CPUs.
 const MIN_WEIGHT: u64 = 96;
 /// Minimum total submission weight on `<= 16T` CPUs to avoid over-splitting
@@ -325,7 +328,7 @@ fn plan_bounds(sums: &[Summary], min_weight: u64) -> Vec<usize> {
     if total < min_weight {
         return vec![0, n];
     }
-    let targets: [u64; PARTS - 1] = [total >> 1];
+    let targets: [u64; PARTS - 1] = [total >> 2, total >> 1];
     let mut bounds = vec![0];
     let mut t = 0;
     let mut weight = 0u64;
@@ -374,6 +377,25 @@ pub(super) fn take_sent_whole() -> u64 {
 
 /// Whether planning a cut is worth it with `in_flight` host lists ahead of
 /// the submission: not asked when the card has plenty to run.
+/// Whether a list other than null is named more than once in `lists`.
+fn named_twice(lists: &[This]) -> bool {
+    super::with_seen(lists.len(), |seen| lists.iter().any(|&l| !l.is_null() && !seen.insert(l as usize)))
+}
+
+#[cfg(test)]
+#[test]
+fn a_list_named_twice_is_found_and_nulls_are_not() {
+    let l = |n: usize| (n * 0x100) as This;
+    let null: This = std::ptr::null();
+    assert!(!named_twice(&[]));
+    assert!(!named_twice(&[l(1), l(2), l(3)]));
+    assert!(!named_twice(&[null, l(1), null, l(2), null]));
+    assert!(named_twice(&[l(1), l(2), l(1)]));
+    assert!(named_twice(&[l(3), null, l(4), l(5), l(4)]));
+    // The kept set starts empty again on the next call.
+    assert!(!named_twice(&[l(4), l(5)]));
+}
+
 fn worth_planning(in_flight: usize) -> bool {
     if in_flight >= SPLIT_IN_FLIGHT_MAX {
         #[cfg(feature = "diagnostics")]
@@ -406,7 +428,8 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     host.send_late(queue, &mut evicted, |submitted, evicted| {
         execute_locked(host, submitted, evicted, lists, queue)
     });
-    drop(evicted);
+    // Off the title's thread, once the card is done with them.
+    evicted.release_later();
 }
 
 fn execute_locked(
@@ -418,12 +441,13 @@ fn execute_locked(
 ) -> usize {
     let n = lists.len();
     if n < 2
-        || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i]))
+        || named_twice(lists)
         || !worth_planning(super::in_flight_lists())
     {
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
     }
+    let weighing = crate::submitzones::enter(crate::submitzones::Place::Weigh);
     let threshold = min_weight();
     let pace = || PACE[queue].lock().unwrap_or_else(|e| e.into_inner());
     let began = Instant::now();
@@ -438,6 +462,7 @@ fn execute_locked(
     let weight = weight_of(&hosts);
     let covered = weight >= threshold && pace().covers(signalled.saturating_sub(done), weight);
     if weight < threshold || covered {
+        drop(weighing);
         drop(hosts);
         if covered {
             super::ahead::count(super::ahead::Count::Whole, 1);
@@ -460,6 +485,7 @@ fn execute_locked(
     // Drop borrowed host lists before any group is detached.
     drop(hosts);
     let bounds = plan_bounds(&sums, threshold);
+    drop(weighing);
     let total_lists = execute_groups(
         submitted,
         &bounds,
@@ -607,17 +633,18 @@ mod tests {
         }
     }
 
-    /// A cut is the first safe place with half of the weight before it,
-    /// whatever follows it; a cut refused there is tried again behind the
-    /// next list.
+    /// Each cut is the first safe place with a quarter, then half, of the
+    /// weight before it, whatever follows it; a cut refused there is tried
+    /// again behind the next list, and one list past both marks makes one cut.
     #[test]
-    fn the_cut_is_the_first_safe_place_past_half_the_weight() {
+    fn the_cuts_are_the_first_safe_places_past_a_quarter_and_half_the_weight() {
         let of = |weights: &[u64]| -> Vec<Summary> {
             weights.iter().map(|&weight| Summary { weight, ..Default::default() }).collect()
         };
         assert_eq!(plan_bounds(&of(&[100, 1, 1, 1]), MIN_WEIGHT), [0, 1, 4]);
         assert_eq!(plan_bounds(&of(&[1, 1, 1, 100]), MIN_WEIGHT), [0, 4]);
-        assert_eq!(plan_bounds(&of(&[60, 60, 1, 1, 1, 1]), MIN_WEIGHT), [0, 2, 6]);
+        assert_eq!(plan_bounds(&of(&[60, 60, 1, 1, 1, 1]), MIN_WEIGHT), [0, 1, 2, 6]);
+        assert_eq!(plan_bounds(&of(&[30, 30, 30, 30, 30]), MIN_WEIGHT), [0, 2, 3, 5]);
         assert_eq!(plan_bounds(&of(&[40, 40, 10]), MIN_WEIGHT), [0, 3]);
         // The first place with enough before it is refused: the second list
         // may write anywhere. The next one is taken.
@@ -632,7 +659,7 @@ mod tests {
             .map(|_| Summary { weight: 20, ..Default::default() })
             .collect();
         let bounds = plan_bounds(&sums, MIN_WEIGHT);
-        assert_eq!(bounds, vec![0, 4, 8]);
+        assert_eq!(bounds, vec![0, 2, 4, 8]);
     }
 
     #[test]
@@ -728,11 +755,11 @@ mod tests {
             .map(|_| Summary { weight: 20, ..Default::default() })
             .collect();
         assert_eq!(plan_bounds(&medium, min_weight_for_cpus(16)), vec![0, 8]);
-        assert_eq!(plan_bounds(&medium, min_weight_for_cpus(24)), vec![0, 4, 8]);
+        assert_eq!(plan_bounds(&medium, min_weight_for_cpus(24)), vec![0, 2, 4, 8]);
 
         let heavy: Vec<Summary> = (0..8)
             .map(|_| Summary { weight: 64, ..Default::default() })
             .collect();
-        assert_eq!(plan_bounds(&heavy, min_weight_for_cpus(16)), vec![0, 4, 8]);
+        assert_eq!(plan_bounds(&heavy, min_weight_for_cpus(16)), vec![0, 2, 4, 8]);
     }
 }

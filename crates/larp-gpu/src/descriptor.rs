@@ -738,7 +738,7 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 
 /// Gives back a batch of dynamic slot ranges under a single `SHADER_HEAPS` read
 /// lock (when `LARP_OPT_DRAW_BIND` is enabled), retiring displaced host
-/// resources strictly after dropping `SHADER_HEAPS`.
+/// resources strictly after dropping `SHADER_HEAPS`, together.
 pub(crate) fn release_dynamic_batch(slots: &[(usize, u32, u32)]) {
     if slots.is_empty() {
         return;
@@ -748,7 +748,7 @@ pub(crate) fn release_dynamic_batch(slots: &[(usize, u32, u32)]) {
             ranges,
             |heap| heap.host.get()?.as_deref(),
             host::HostHeap::release_collecting,
-            crate::host::retire_reference,
+            crate::host::retire_references,
         );
     };
     if crate::perf_flags::opt_draw_bind() {
@@ -766,7 +766,7 @@ fn release_dynamic_ranges<H, T>(
     slots: &[(usize, u32, u32)],
     mut resolve: impl FnMut(&Heap) -> Option<&H>,
     mut collect: impl FnMut(&H, u32, u32, &mut Vec<T>),
-    mut retire: impl FnMut(T),
+    retire: impl FnOnce(Vec<T>),
 ) {
     let mut retired = Vec::new();
     {
@@ -792,8 +792,8 @@ fn release_dynamic_ranges<H, T>(
             }
         }
     }
-    for old in retired {
-        retire(old);
+    if !retired.is_empty() {
+        retire(retired);
     }
 }
 
@@ -897,6 +897,12 @@ pub(crate) extern "system" fn create_rtv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
+    if crate::cardzones::cpu_times() {
+        // SAFETY: the title passes its description (or null).
+        let words: &[u32] = unsafe { desc.as_ref() }.map_or(&[], |w| &w[..]);
+        crate::descwrites::note(crate::descwrites::Kind::Rtv, handle, resource as usize, words);
+    }
     if handle == 0 {
         return;
     }
@@ -919,6 +925,12 @@ pub(crate) extern "system" fn create_dsv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
+    if crate::cardzones::cpu_times() {
+        // SAFETY: the title passes its description (or null).
+        let words: &[u32] = unsafe { desc.as_ref() }.map_or(&[], |w| &w[..]);
+        crate::descwrites::note(crate::descwrites::Kind::Dsv, handle, resource as usize, words);
+    }
     create_rtv(this, resource, desc, handle);
     if handle != 0 {
         // SAFETY: just written by `create_rtv`.
@@ -1012,7 +1024,12 @@ struct Views {
     shapes: usize,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+/// Read-locked to find a view's entry and to read one back (every
+/// descriptor write of the title and every slot the host makes asks), write-
+/// locked only to add, free or mark entries: a mutex here made the title's
+/// recording threads, writing some 20,000 descriptors a frame, wait on each
+/// other for lookups that change nothing.
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -1150,7 +1167,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -1520,7 +1537,17 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    // A view with an entry already, that is not one of the entries without
+    // a resource (whose asking again is marked, [`Views::entry_kept`]): its
+    // words under the read lock, as `entry` would give them.
+    let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+    if !ownerless {
+        let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&i) = views.index.get(&view) {
+            return [i, views.list[i as usize].1];
+        }
+    }
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1534,7 +1561,7 @@ fn words_for(view: View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1706,11 +1733,15 @@ pub(crate) fn make_waiting() {
         crate::resource::host_copy_stated(resource as This);
     }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in made {
-        let handles = WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&resource);
+    if made.is_empty() {
+        return;
+    }
+    // The slots waiting for each, taken out under one lock for all.
+    let waited: Vec<(usize, Option<_>)> = {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        made.into_iter().map(|resource| (resource, waiting.remove(&resource))).collect()
+    };
+    for (resource, handles) in waited {
         for handle in handles.into_iter().flatten() {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
@@ -1978,7 +2009,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -2022,7 +2053,7 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
@@ -2144,6 +2175,41 @@ pub(crate) fn read_slot(handle: u64) -> SlotRead {
     decode_slot(read_record::<8>(handle))
 }
 
+/// Asks the processor to bring the cache line at `at` in, ahead of a read:
+/// a hint only (it neither faults nor reads, whatever `at` is).
+#[inline]
+pub(crate) fn prefetch_line(at: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch is a hint; no address makes it fault.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(at.cast());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = at;
+}
+
+/// Brings in, ahead of their reads, the record at `handle` and the
+/// [`stage`] table entry of the record now at `ahead` (read here once:
+/// a record the title rewrites meanwhile only hints at another entry).
+/// And the kept view the stage entry of the record at `nearest` names
+/// ([`stage::prefetch_kept`]): the three links of a look-up brought in at
+/// three distances, each after the one before it.
+pub(crate) fn prefetch_chain(handle: Option<u64>, ahead: Option<u64>, nearest: Option<u64>) {
+    if let Some(handle) = handle {
+        prefetch_line(handle as *const u8);
+    }
+    if let Some(ahead) = ahead
+        && let Some(r) = staged_record(ahead)
+    {
+        stage::prefetch(&r);
+    }
+    if let Some(nearest) = nearest
+        && let Some(r) = staged_record(nearest)
+    {
+        stage::prefetch_kept(&r);
+    }
+}
+
 /// The view named by a previously read [`Record`], without re-reading
 /// descriptor memory.
 pub(crate) fn record_view(record: Record) -> Option<View> {
@@ -2168,6 +2234,12 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
+    if crate::cardzones::cpu_times() {
+        // SAFETY: the title passes its description (or null).
+        let words: &[u32] = unsafe { desc.as_ref() }.map_or(&[], |w| &w[..]);
+        crate::descwrites::note(crate::descwrites::Kind::Cbv, handle, 0, words);
+    }
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
@@ -2182,6 +2254,12 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
+    if crate::cardzones::cpu_times() {
+        // SAFETY: the title passes its description (or null).
+        let words: &[u32] = unsafe { desc.as_ref() }.map_or(&[], |w| &w[..]);
+        crate::descwrites::note(crate::descwrites::Kind::Srv, handle, resource as usize, words);
+    }
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     record(handle, View::Shader(resource as usize, words(desc)));
 }
@@ -2194,6 +2272,12 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
+    if crate::cardzones::cpu_times() {
+        // SAFETY: the title passes its description (or null).
+        let words: &[u32] = unsafe { desc.as_ref() }.map_or(&[], |w| &w[..]);
+        crate::descwrites::note(crate::descwrites::Kind::Uav, handle, resource as usize, words);
+    }
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
@@ -2208,6 +2292,14 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
+    if crate::cardzones::cpu_times() {
+        // SAFETY: the title passes its descriptions (or null).
+        let words: Vec<u32> = unsafe { desc.as_ref() }.map(|w| w.to_vec()).unwrap_or_default();
+        let res: Vec<u32> = unsafe { resource.as_ref() }.map(|w| w.to_vec()).unwrap_or_default();
+        let both: Vec<u32> = res.into_iter().chain(words).collect();
+        crate::descwrites::note(crate::descwrites::Kind::PlacedSrv, handle, 0, &both);
+    }
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
@@ -2221,14 +2313,13 @@ pub(crate) extern "system" fn create_placed_srv(
         let view = View::Placed(false, resource, desc);
         // A texture of `crate::texevents`: its levels go up now, and the
         // slot is made after their copy, at the next submission.
-        if crate::texevents::takes(&view) {
+        if crate::texevents::takes_else_left(&view) {
             crate::texevents::placed(&view);
             if handle != 0 {
                 event_record(handle, view);
             }
             return;
         }
-        crate::texevents::left(&view);
         placed_record(handle, view);
     }
 }
@@ -2305,6 +2396,14 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
+    if crate::cardzones::cpu_times() {
+        // SAFETY: the title passes its descriptions (or null).
+        let words: Vec<u32> = unsafe { desc.as_ref() }.map(|w| w.to_vec()).unwrap_or_default();
+        let res: Vec<u32> = unsafe { resource.as_ref() }.map(|w| w.to_vec()).unwrap_or_default();
+        let both: Vec<u32> = res.into_iter().chain(words).collect();
+        crate::descwrites::note(crate::descwrites::Kind::PlacedUav, handle, 0, &both);
+    }
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
@@ -2343,6 +2442,12 @@ fn placed_record(handle: u64, view: View) {
 
 /// Device method.
 pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
+    if crate::cardzones::cpu_times() {
+        // SAFETY: the title passes its description (or null).
+        let words: &[u32] = unsafe { desc.as_ref() }.map_or(&[], |w| &w[..]);
+        crate::descwrites::note(crate::descwrites::Kind::Sampler, handle, 0, words);
+    }
     if let Some(desc) = words(desc) {
         record(handle, View::Sampler(desc));
     }
@@ -2350,6 +2455,12 @@ pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], ha
 
 /// Device method 0x1e8.
 pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
+    if crate::cardzones::cpu_times() {
+        // SAFETY: the title passes its description (or null).
+        let words: &[u32] = unsafe { desc.as_ref() }.map_or(&[], |w| &w[..]);
+        crate::descwrites::note(crate::descwrites::Kind::Sampler, handle, 0, words);
+    }
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
     }
@@ -2357,6 +2468,8 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
+    crate::descwrites::note(crate::descwrites::Kind::Copy, 0, 0, &[]);
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
@@ -2394,30 +2507,25 @@ pub(crate) extern "system" fn copy(
     src_sizes: *const u32,
     kind: u32,
 ) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Descriptors);
+    crate::descwrites::note(crate::descwrites::Kind::Copy, 0, 0, &[]);
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
+    // Each range as (start, count), read where the title passes them (no
+    // copy of the arrays); a null size array means one descriptor per range.
+    let ranges = |n: u32, starts: *const u64, sizes: *const u32| {
+        (0..n as usize).map(move |i| {
+            // SAFETY: the title passes `n` starts and sizes (or null sizes).
+            unsafe { (*starts.add(i), if sizes.is_null() { 1 } else { *sizes.add(i) }) }
+        })
     };
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
     let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
+    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes);
     let (mut to, mut room) = dst.next().unwrap_or((0, 0));
     for (mut from, mut left) in src {
         while left > 0 {

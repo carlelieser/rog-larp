@@ -1320,6 +1320,7 @@ pub(crate) extern "system" fn create_heap(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Creates);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -1425,6 +1426,10 @@ pub(crate) struct HostTexture {
     /// The host texture's DXGI format, as made (a description never changes):
     /// read in place of asking the texture (`GetDesc`) on every texture copy.
     format: u32,
+    /// The host texture's description, as made (it never changes): read in
+    /// place of asking the texture (`GetDesc`, a call into the runtime) at
+    /// each view made of it and each copy or pass that sizes by it.
+    desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
     /// Whether its contents come from title memory ([`fills`]), for the
     /// memory line ([`census`]).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1480,7 +1485,41 @@ impl Layouts {
         }
     }
 
+    /// [`Layouts::stated`] of each of `entries` in order, with the one
+    /// layout for every subresource taken back once, at the end (a
+    /// subresource's write before the end is the same whether the layouts
+    /// were taken back to one between the entries or not).
+    fn stated_each(&mut self, shape: [u32; 3], entries: impl IntoIterator<Item = ([u32; 6], u32)>) {
+        for (sub, layout) in entries {
+            self.set(shape, sub, layout);
+        }
+        self.collapse();
+    }
+
     fn stated(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
+        self.set(shape, sub, layout);
+        self.collapse();
+    }
+
+    /// Every subresource in one layout: kept as that one ([`Layouts::all`]).
+    fn collapse(&mut self) {
+        if let Some(&first) = self.each.first()
+            && self.each.iter().all(|&l| l == first)
+        {
+            self.all = first;
+            self.each.clear();
+        }
+    }
+
+    /// The layouts each subresource is in, from the one for all: in the
+    /// room `each` had (kept across the takings back to one).
+    fn spread(&mut self, total: usize) {
+        self.each.clear();
+        self.each.resize(total, self.all);
+    }
+
+    /// [`Layouts::stated`] without taking the layouts back to one.
+    fn set(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
         if sub[1] == 0 && sub[0] == u32::MAX {
             self.all = layout;
             self.each.clear();
@@ -1505,7 +1544,7 @@ impl Layouts {
                 if self.all == layout {
                     return;
                 }
-                self.each = vec![self.all; total];
+                self.spread(total);
             }
             if let Some(l) = self.each.get_mut(index) {
                 *l = layout;
@@ -1528,7 +1567,7 @@ impl Layouts {
                 if self.all == layout {
                     return;
                 }
-                self.each = vec![self.all; total];
+                self.spread(total);
             }
             let mips_len = mips as usize;
             let plane_stride = mips_len * (slices as usize);
@@ -1543,9 +1582,48 @@ impl Layouts {
                 }
             }
         }
-        if self.each.iter().all(|&l| l == layout) {
-            self.all = layout;
-            self.each.clear();
+    }
+}
+
+#[cfg(test)]
+mod layouts_batch_tests {
+    use super::Layouts;
+
+    /// A list's entries applied at once leave each subresource where the
+    /// entries applied one at a time do, the layouts taken back to one
+    /// wherever those are.
+    #[test]
+    fn entries_at_once_leave_what_entries_one_by_one_do() {
+        let shape = [4u32, 3, 2];
+        let whole = [u32::MAX, 0, 0, 0, 0, 0];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(n)) as u32
+        };
+        for _ in 0..2000 {
+            let entries: Vec<([u32; 6], u32)> = (0..next(9))
+                .map(|_| {
+                    let layout = next(3);
+                    let sub = match next(4) {
+                        0 => whole,
+                        1 => [next(26), 0, 0, 0, 0, 0],
+                        _ => [next(4), next(4) + 1, next(3), next(3) + 1, next(2), next(2) + 1],
+                    };
+                    (sub, layout)
+                })
+                .collect();
+            let start = next(3);
+            let (mut one, mut all) = (Layouts::new(start), Layouts::new(start));
+            for &(sub, layout) in &entries {
+                one.stated(shape, sub, layout);
+            }
+            all.stated_each(shape, entries.iter().copied());
+            // (`all` is read only while `each` is empty.)
+            let seen = |l: &Layouts| if l.each.is_empty() { (true, vec![l.all; 24]) } else { (false, l.each.clone()) };
+            assert_eq!(seen(&one), seen(&all), "{entries:?}");
         }
     }
 }
@@ -1719,7 +1797,7 @@ fn list_texture(this: This) {
     textures().insert(this as usize);
     let r = resource(this);
     if !fills(&r.desc) {
-        TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).insert(r.data() as u64, this as usize);
+        TARGETS_AT.write().unwrap_or_else(|e| e.into_inner()).insert(r.data() as u64, this as usize);
         object_changed(r.data() as u64);
     }
 }
@@ -1747,7 +1825,7 @@ fn unlist(this: This) {
     textures().remove(&object);
     crate::texevents::object_released(this);
     if !fills(&r.desc) {
-        let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
         let at = r.data() as u64;
         if targets.get(&at) == Some(&object) {
             targets.remove(&at);
@@ -1759,7 +1837,7 @@ fn unlist(this: This) {
     if let Backing::Address(at) = r.backing
         && !r.host.placed.load(std::sync::atomic::Ordering::Relaxed)
     {
-        let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut addressed = ADDRESSED.write().unwrap_or_else(|e| e.into_inner());
         if let Some(objects) = addressed.get_mut(&(at as u64)) {
             objects.retain(|&o| o != object);
             if objects.is_empty() {
@@ -1778,8 +1856,8 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: std::sync::RwLock<std::collections::BTreeMap<u64, usize>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1812,7 +1890,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         return None;
     }
     // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
     let other = *targets.get(&(r.data() as u64))? as This;
     same_shape(&resource(other).desc, &r.desc).then_some(other)
 }
@@ -1870,7 +1948,7 @@ pub(crate) fn cast_at(
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
         let written = *targets.get(&address)? as This;
         let w = &resource(written).desc;
         if !crate::formatviews::pair(w.format, format) {
@@ -1896,7 +1974,7 @@ pub(crate) fn cast_at(
 pub(crate) fn written_is(address: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
     // Under the table's lock to the end: a texture leaves it before it is
     // freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
     let Some(&at) = targets.get(&address) else { return false };
     // (Not waited for: the lock is held over a copy's making, which takes
     // the table's.)
@@ -2336,6 +2414,7 @@ impl HostTexture {
             bytes,
             flags: desc.Flags.0 as u32,
             format: u32::try_from(desc.Format.0).unwrap_or(0),
+            desc,
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -2391,6 +2470,12 @@ impl HostTexture {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated(self.shape, sub, layout);
     }
 
+    /// [`HostTexture::stated`] of each of `entries` in order, under one
+    /// taking of the layouts' lock.
+    pub(crate) fn stated_each(&self, entries: impl IntoIterator<Item = ([u32; 6], u32)>) {
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated_each(self.shape, entries);
+    }
+
     /// The layout of flattened subresource `subresource` after the lists
     /// submitted so far, or `None` if out of range for `self.shape`.
     pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
@@ -2433,6 +2518,12 @@ impl HostTexture {
     /// The host texture's DXGI format ([`HostTexture::format`]).
     pub(crate) fn format(&self) -> u32 {
         self.format
+    }
+
+    /// The host texture's description ([`HostTexture::desc`]), as
+    /// `GetDesc` gives it.
+    pub(crate) fn desc(&self) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC {
+        self.desc
     }
 
     /// Whether its contents come from title memory: the host GPU neither
@@ -2542,6 +2633,16 @@ pub(crate) fn host_resource<'a>(
     host_resource_and_format(this).map(|(texture, _)| texture)
 }
 
+/// The description of a title resource's host copy, as [`host_resource`]
+/// finds it (asking is a use), as made ([`HostTexture::desc`]): no call
+/// into the runtime.
+pub(crate) fn host_copy_desc(this: This) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, true).map(|(host, _)| host.desc())
+}
+
 /// A title texture's host copy, shared, for a list to hold.
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
@@ -2644,8 +2745,7 @@ pub(crate) fn held_texture(address: usize) -> Option<HeldTexture> {
     // The table's lock is let go: the reference keeps the object, and the
     // object its host copy.
     let (host, _) = hosted(title.0, false)?;
-    // SAFETY: a plain query on a live resource.
-    let desc = unsafe { host.texture.GetDesc() };
+    let desc = host.desc();
     let deny = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
     Some(HeldTexture {
         resource: host.texture.clone(),
@@ -3244,6 +3344,7 @@ pub(crate) extern "system" fn create_committed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Creates);
     committed(heap, heap_flags, desc, crate::barriers::state_layout(state), clear, &[], iid, out)
 }
 
@@ -3318,6 +3419,7 @@ pub(crate) extern "system" fn create_committed3(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Creates);
     let desc = if desc.is_null() {
         None
     } else {
@@ -3373,6 +3475,7 @@ pub(crate) extern "system" fn create_at_address(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Creates);
     if desc.is_null() {
         return E_INVALIDARG;
     }
@@ -3464,7 +3567,7 @@ pub(crate) extern "system" fn create_at_address(
     if made == S_OK && !this.is_null() && desc.dimension != BUFFER {
         // SAFETY: on success the title's out pointer holds the resource.
         let object = unsafe { out.read() } as usize;
-        ADDRESSED.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_default().push(object);
+        ADDRESSED.write().unwrap_or_else(|e| e.into_inner()).entry(address).or_default().push(object);
         object_changed(address);
         evented_from_creation(object as This, Creation::Address);
     }
@@ -3527,8 +3630,8 @@ fn at_handle(
 /// Texture objects the title created at an address of its own
 /// ([`create_at_address`]), by address while they live. A texture leaves
 /// the table before it is freed.
-static ADDRESSED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static ADDRESSED: std::sync::RwLock<std::collections::BTreeMap<u64, Vec<usize>>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// A title texture whose memory starts at an address ([`textures_at`]).
 pub(crate) struct AtAddress {
@@ -3563,7 +3666,7 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
         .collect();
     let mut found: Vec<AtAddress> = placed.into_iter().map(|r| at(r as This, true)).collect();
     // Under the table's lock: a texture leaves it before it is freed.
-    let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+    let addressed = ADDRESSED.read().unwrap_or_else(|e| e.into_inner());
     found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
     drop(addressed);
     found.retain(|t| fills(&t.desc));
@@ -3576,11 +3679,11 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
 /// of such memory shows that object's contents, whose events are the
 /// object's (`crate::texevents`).
 pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
-    if TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address) {
+    if TARGETS_AT.read().unwrap_or_else(|e| e.into_inner()).contains_key(&address) {
         return Some(ObjectAt::HostWritten);
     }
     ADDRESSED
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .contains_key(&address)
         .then_some(ObjectAt::Created)
@@ -3641,7 +3744,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         }
     }
     {
-        let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        let addressed = ADDRESSED.read().unwrap_or_else(|e| e.into_inner());
         for &o in addressed.get(&address).into_iter().flatten().filter(|&&o| Some(o as This) != viewed) {
             let _ = write!(out, "; object {}", one(o as This));
         }
@@ -3959,7 +4062,7 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
     // that object's events put there: so does this texture's host copy.
     if fills(&d) {
         let covered = ADDRESSED
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&address)
             .into_iter()
@@ -3983,6 +4086,7 @@ pub(crate) extern "system" fn create_placed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Creates);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -4043,6 +4147,7 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Maps);
     // An object at a loaded handle has no memory: the title's use of the
     // pointer faults at the instruction that names the reader (said here
     // first, counted).
@@ -4083,6 +4188,7 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
 /// statement that its memory holds new contents (`crate::texevents`); the
 /// written range is not used (the title passes none for textures).
 extern "system" fn unmap(this: This, _sub: u32, _written: *const c_void) {
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Maps);
     if resource(this).desc.dimension != BUFFER && !matches!(resource(this).backing, Backing::Handle(_)) {
         crate::texevents::object_unmapped(this);
     }
@@ -4194,6 +4300,48 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     Table(f)
 };
 
+/// Title resources made as the title's calls make them, for tests of what
+/// the layer does with them, with no host side.
+#[cfg(test)]
+pub(crate) mod title_test_support {
+    use super::*;
+
+    /// A title resource, dropped with the test.
+    pub(crate) struct TitleResource(Box<Resource>);
+
+    impl TitleResource {
+        /// The resource as the title names it.
+        pub(crate) fn this(&self) -> This {
+            std::ptr::from_ref::<Resource>(&self.0).cast()
+        }
+    }
+
+    /// A title buffer of `len` bytes in memory the title mapped at `data`.
+    pub(crate) fn title_buffer(data: *mut u8, len: u64) -> TitleResource {
+        let desc = ResourceDesc {
+            dimension: BUFFER,
+            alignment: 0,
+            width: len,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            flags: 0,
+        };
+        let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        TitleResource(new_resource(desc, heap, 0, Backing::Address(data), 0, std::ptr::null(), &[]))
+    }
+    /// A 2D title texture, as the title makes one (no memory behind it).
+    pub(crate) fn title_texture() -> TitleResource {
+        let desc = copyable_footprints_tests::tex2d_desc(28, 16, 16, 1, 1);
+        let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        TitleResource(new_resource(desc, heap, 0, Backing::Address(std::ptr::null_mut()), 0, std::ptr::null(), &[]))
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod copyback_tests {
     use super::*;
@@ -4231,6 +4379,7 @@ pub(crate) mod copyback_tests {
             bytes: 0,
             flags: 0,
             format: 0,
+            desc: Default::default(),
             filled: false,
             fed: false.into(),
             #[cfg(feature = "diagnostics")]
@@ -5061,6 +5210,28 @@ mod layout_tests {
         assert_eq!(ranges[16].1, 10);
     }
 
+    /// The entries of one texture applied under one lock, in order, leave
+    /// what applying them one by one leaves.
+    #[test]
+    fn stated_in_one_go_leaves_what_one_by_one_does() {
+        let shape = [3, 2, 2];
+        let entries = [
+            ([2, 0, 0, 0, 0, 0], 8),
+            ([0, 1, 1, u32::MAX, 0, 1], 30),
+            ([0, 3, 0, 2, 0, 2], 7),
+            ([5, 0, 0, 0, 0, 0], 9),
+            ([0, 1, 0, 1, 1, u32::MAX], 40),
+        ];
+        let mut one_by_one = Layouts::new(1);
+        for &(sub, layout) in &entries {
+            one_by_one.stated(shape, sub, layout);
+        }
+        let mut together = Layouts::new(1);
+        together.stated_each(shape, entries);
+        assert_eq!(together.ranges(), one_by_one.ranges());
+        assert_ne!(together.ranges(), vec![(crate::barriers::WHOLE, 1)]);
+    }
+
     #[test]
     fn stated_collapses_full_ranges_and_whole_barrier() {
         let shape = [3, 2, 2];
@@ -5647,7 +5818,7 @@ mod held_texture_tests {
 
     fn target_at(this: This) -> Option<usize> {
         let at = resource(this).data() as u64;
-        TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).get(&at).copied()
+        TARGETS_AT.read().unwrap_or_else(|e| e.into_inner()).get(&at).copied()
     }
 
     /// A listed live texture is held, and given back at drop; one the title

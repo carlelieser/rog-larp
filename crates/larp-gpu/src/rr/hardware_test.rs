@@ -107,7 +107,7 @@ impl TitleTarget {
             .unwrap()
             .rtv(0, Some(&self.1.texture), Some(&view));
         // SAFETY: an open list and a view of a live texture in its layout.
-        unsafe { list.list.ClearRenderTargetView(rtv, &colour, None) };
+        unsafe { list.list().ClearRenderTargetView(rtv, &colour, None) };
         self.move_to(list, TARGET, then);
     }
 }
@@ -205,7 +205,7 @@ fn read_back(host: &crate::host::Host, list: &HostList, guides: &Guides) -> [Vec
     ]
     .map(|guide| {
         let (buffer, placed) =
-            crate::capture::read_back(&host.device, &list.list, guide).expect("a read back");
+            crate::capture::read_back(&host.device, &list.list(), guide).expect("a read back");
         let (row, rows) = (
             placed.Footprint.Width as usize * 8,
             placed.Footprint.Height as usize,

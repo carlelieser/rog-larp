@@ -104,6 +104,21 @@ impl Event {
     }
 }
 
+impl Event {
+    /// Whether the announced bytes are final until a submission that reads
+    /// them has run, so that taking them a little after the announcement
+    /// takes the same bytes ([`behind`]): the transient pool's pages, as
+    /// `larp`'s `heap_events` states them. A released or retired page is
+    /// written by no one until the card has run the submission that
+    /// released it, and a kick's bytes lie above the context's cursor,
+    /// which only moves down; the title reuses neither before the card is
+    /// past lists that are sent only after [`settle`] has seen the copy
+    /// land. Every other announcement is taken at once, as before.
+    fn behind(self) -> bool {
+        matches!(self, Event::TransientRelease | Event::TransientKick | Event::TransientRetired)
+    }
+}
+
 /// How many [`Event`]s there are.
 const EVENTS: usize = 9;
 
@@ -728,12 +743,34 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is `len` bytes of upload memory or of the card buffer
+    // written in place, written by one copy at a time: under the feed's
+    // lock, or on the heapfeed thread for a copy handed to it, which the
+    // feed's other copies there wait for (`direct_copy`).
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
     }
+}
+
+/// A copy of `len` bytes of title memory at `src` into the card buffer at
+/// `dst`, written in place ([`Feed::direct`]). Without the check, handed
+/// to [`behind`] when `hand_off`, else taken now behind every copy handed
+/// off before it (they land first, so that copies land in their
+/// announcements' order): true. With the check (`checked`, the feed's
+/// model) nothing is handed off: after the same settle, false, and the
+/// caller takes it through the model.
+fn direct_copy(hand_off: bool, checked: bool, src: usize, dst: *mut u8, len: usize) -> bool {
+    if hand_off && !checked {
+        behind::push(src, dst as usize, len);
+        return true;
+    }
+    behind::settle();
+    if checked {
+        return false;
+    }
+    take(src, dst, len);
+    true
 }
 
 /// Whether a consecutive queued copy `(arena, offset, at, len)` from the same
@@ -913,14 +950,23 @@ impl Feed {
     /// memory made for this range's [`Want`] with the lock let go, taken
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
-    /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    /// made, and nothing was taken or queued. `hand_off`: the bytes are
+    /// final ([`Event::behind`]), so that a copy written in place may go to
+    /// the card buffer behind the caller's back ([`behind`]).
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>, hand_off: bool) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         if self.direct != 0 {
             // Taken in one section of the lock, so a later announcement's
             // bytes land later. (With the check: into the model, from there.)
             let into = (self.direct + (from - start)) as *mut u8;
+            #[cfg(feature = "diagnostics")]
+            let checked = self.model.is_some();
+            #[cfg(not(feature = "diagnostics"))]
+            let checked = false;
+            if direct_copy(hand_off, checked, from, into, byte_len) {
+                return Ok(());
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 let beside = &mut model[from - start..to - start];
@@ -930,6 +976,7 @@ impl Feed {
                 unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), into, byte_len) };
                 return Ok(());
             }
+            // (Not reached: `direct_copy` returns false only with the model.)
             take(from, into, byte_len);
             return Ok(());
         }
@@ -1026,7 +1073,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             feed.model = Some(vec![0; end - start]);
         }
         feed.direct = shadow.direct().map_or(0, |p| p as usize);
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        // The whole heap, taken now: nothing is in hand before it.
+        if let Err(want) = feed.queue(start, start, end, &mut made, false) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -1255,7 +1303,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                match feed.queue(start, a, b, &mut made, event.behind()) {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -1329,7 +1377,13 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut feed = feed();
+    // What went behind the caller's back lands before the card's own
+    // ranges move, so no copy lands in a range the card writes from now on;
+    // under the feed's lock, so none is handed off meanwhile (copies are
+    // handed off only under it). The heapfeed thread never takes the lock.
+    behind::settle();
+    feed.cards_own = joined;
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -3330,3 +3384,146 @@ mod tests {
         );
     }
 }
+
+/// Waits until every copy into the card buffer that went behind its
+/// announcer's back ([`behind`]) has landed. Called before anything goes
+/// to a host queue that could read the fed heap, before a copy taken at
+/// once (so that copies land in their announcements' order) and before
+/// the card's own ranges move ([`cards_own`]). No lock, nothing to do,
+/// when none is in hand.
+pub(crate) fn settle() {
+    behind::settle();
+}
+
+/// Copies of the fed heap's transient pages into its card buffer (on a
+/// card sharing the PC's memory, where the CPU writes it in place) taken
+/// off the announcing thread: the title's render thread announces them as
+/// it enqueues lists, about 20 MB a frame, and waited for each copy (1.8 ms
+/// a frame) before it went on. One thread of ours takes them in the order
+/// announced; their bytes are the ones taken at once would be
+/// ([`Event::behind`]); everything that could read them waits for them
+/// first ([`settle`]).
+mod behind {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex};
+
+    /// A copy handed off: source, destination, bytes.
+    pub(super) type Job = (usize, usize, usize);
+
+    struct Line {
+        /// The copies handed off and not yet taken, in the order announced.
+        jobs: VecDeque<Job>,
+        /// Copies handed off, copies landed: a settle waits for `done` to
+        /// reach the `pushed` it read.
+        pushed: u64,
+        done: u64,
+        /// Threads in [`settle`] waiting for [`LANDED`].
+        waiting: u32,
+    }
+
+    static LINE: Mutex<Line> = Mutex::new(Line { jobs: VecDeque::new(), pushed: 0, done: 0, waiting: 0 });
+    /// Signalled when a copy is handed off (the worker waits on it).
+    static MORE: Condvar = Condvar::new();
+    /// Signalled when a copy lands while a settle waits.
+    static LANDED: Condvar = Condvar::new();
+    /// Copies handed off and not landed. A settle that reads 0 has nothing
+    /// to wait for: every copy handed off before it (in the order of the
+    /// handing thread, or behind the title's own ordering of announcement
+    /// and submission) is counted here before it is queued, and uncounted
+    /// only after it landed.
+    static IN_HAND: AtomicU64 = AtomicU64::new(0);
+
+    fn line() -> std::sync::MutexGuard<'static, Line> {
+        LINE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The one thread that takes the copies, in the order handed off: two
+    /// copies to the same bytes land in their announcements' order.
+    fn worker(copy: fn(Job)) {
+        crate::host::frame_thread();
+        loop {
+            let job = {
+                let mut line = line();
+                loop {
+                    if let Some(job) = line.jobs.pop_front() {
+                        break job;
+                    }
+                    let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+                    line = MORE.wait(line).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            {
+                #[cfg(test)]
+                let _held = GATE.lock().unwrap_or_else(|e| e.into_inner());
+                copy(job);
+            }
+            let mut line = line();
+            line.done += 1;
+            IN_HAND.fetch_sub(1, Ordering::AcqRel);
+            if line.waiting > 0 {
+                LANDED.notify_all();
+            }
+        }
+    }
+
+    fn take(job: Job) {
+        super::take(job.0, job.1 as *mut u8, job.2);
+    }
+
+    /// Whether the thread runs; started at the first copy handed off.
+    fn started() -> bool {
+        static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *STARTED.get_or_init(|| {
+            std::thread::Builder::new().name("larp-heapfeed".into()).spawn(|| worker(take)).is_ok()
+        })
+    }
+
+    /// `len` bytes of title memory at `src` to the card buffer at `dst`,
+    /// behind every copy handed off before (called under the feed's lock,
+    /// so in the announcements' order). Without the thread, taken now.
+    pub(super) fn push(src: usize, dst: usize, len: usize) {
+        if !started() {
+            take((src, dst, len));
+            return;
+        }
+        IN_HAND.fetch_add(1, Ordering::AcqRel);
+        let mut line = line();
+        line.jobs.push_back((src, dst, len));
+        line.pushed += 1;
+        drop(line);
+        MORE.notify_one();
+    }
+
+    /// Returns once every copy handed off before the call has landed.
+    pub(super) fn settle() {
+        if IN_HAND.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut line = line();
+        let target = line.pushed;
+        if line.done >= target {
+            return;
+        }
+        let _noted = crate::stall::doing(crate::stall::Doing::WideWait, 0);
+        line.waiting += 1;
+        while line.done < target {
+            line = LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
+        line.waiting -= 1;
+    }
+
+    /// Held by a test, the thread takes no copy: those handed off stay in
+    /// hand until it is let go (a test that holds it must not settle).
+    #[cfg(test)]
+    pub(super) static GATE: Mutex<()> = Mutex::new(());
+
+    /// Copies handed off and not landed (tests).
+    #[cfg(test)]
+    pub(super) fn in_hand() -> u64 {
+        IN_HAND.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod behind_tests;

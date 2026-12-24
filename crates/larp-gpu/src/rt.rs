@@ -589,7 +589,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     };
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
-    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+    let l4 = list.list().cast::<ID3D12GraphicsCommandList4>().ok()?;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -600,7 +600,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
         if intel {
-            list.list.ResourceBarrier(&[uav_barrier()]);
+            list.list().ResourceBarrier(&[uav_barrier()]);
         }
     }
     list.keep(&scratch);
@@ -2915,7 +2915,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let from_indices = from.indices.clone();
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
-        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
+        let Ok(l4) = l.list().cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
             return false;
         };
@@ -2994,9 +2994,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             // the list holds them.
             unsafe {
                 let constants = [f.at as u32, r.at as u32, quads, groups * 64];
-                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
-                l.list.Dispatch(groups, 1, 1);
+                l.list().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                l.list().SetComputeRootUnorderedAccessView(1, copies.gpu);
+                l.list().Dispatch(groups, 1, 1);
             }
             l.hold(Box::new([f.clone(), r.clone()]));
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
@@ -3795,10 +3795,10 @@ fn record_indices(
         // SAFETY: geometry() supplied this triangle and its live input. The output has
         // decoded_indices(triangles) bytes reserved, and both buffers are kept by the list.
         unsafe {
-            l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
-            l.list.SetComputeRootShaderResourceView(1, source);
-            l.list.SetComputeRootUnorderedAccessView(2, to);
-            l.list.Dispatch(constants[0].div_ceil(2).div_ceil(64), 1, 1);
+            l.list().SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+            l.list().SetComputeRootShaderResourceView(1, source);
+            l.list().SetComputeRootUnorderedAccessView(2, to);
+            l.list().Dispatch(constants[0].div_ceil(2).div_ceil(64), 1, 1);
         }
         C[C_DECODED].fetch_add(1, Ordering::Relaxed);
     })
@@ -3861,7 +3861,7 @@ fn pool_interval(copies: &Copies, range: &Range) -> (u64, u64) {
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
+    let Ok(l4) = l.list().cast::<ID3D12GraphicsCommandList4>() else {
         clear_refusals(jobs);
         return false;
     };
@@ -3949,10 +3949,10 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
                     let constants = [vertices, stride, bias as u32, 0];
-                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                    l.list.SetComputeRootShaderResourceView(1, source);
-                    l.list.SetComputeRootUnorderedAccessView(2, *base + *at);
-                    l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                    l.list().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    l.list().SetComputeRootShaderResourceView(1, source);
+                    l.list().SetComputeRootUnorderedAccessView(2, *base + *at);
+                    l.list().Dispatch(vertices.div_ceil(64).max(1), 1, 1);
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = *base + *at;
                 }
                 *at += (u64::from(vertices) * 12).next_multiple_of(256);
@@ -4006,16 +4006,16 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
         // SAFETY: an open list, live buffers.
         unsafe {
             let constants = [job.count, (table.len() / 2) as u32, bias, 0];
-            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
-            l.list.SetComputeRootShaderResourceView(2, table_gpu);
-            l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
-            l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
-            l.list.SetComputeRootUnorderedAccessView(
+            l.list().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            l.list().SetComputeRootShaderResourceView(1, source - u64::from(bias));
+            l.list().SetComputeRootShaderResourceView(2, table_gpu);
+            l.list().SetComputeRootShaderResourceView(3, offsets_gpu);
+            l.list().SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
+            l.list().SetComputeRootUnorderedAccessView(
                 5,
                 ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
-            l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
+            l.list().SetComputeRootUnorderedAccessView(6, array_gpu);
             record_instance_pre_barrier(
                 l,
                 tables.iter().map(|(_, t)| t.array),
@@ -4023,7 +4023,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                 &ready.copies.pool,
                 &ready.counts,
             );
-            l.list.Dispatch(job.count.div_ceil(64), 1, 1);
+            l.list().Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
@@ -4041,7 +4041,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
         // SAFETY: an open list, live buffers in unordered access.
-        unsafe { l.list.ResourceBarrier(&barriers) };
+        unsafe { l.list().ResourceBarrier(&barriers) };
         for w in &written {
             l.keep(w);
         }
@@ -4168,7 +4168,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                             &out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         );
                         // SAFETY: the decode pass wrote out on this open list. The build reads it after this transition.
-                        unsafe { l.list.ResourceBarrier(&[barrier]) };
+                        unsafe { l.list().ResourceBarrier(&[barrier]) };
                         l.keep(&out);
                         passes = true;
                         continue;
@@ -4410,7 +4410,8 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
         ranges.chain(positions),
     );
     l.note_rt_write();
-    l.used_pipeline("[layer: host ray-tracing builds]");
+    static NAME: std::sync::LazyLock<std::sync::Arc<str>> = std::sync::LazyLock::new(|| "[layer: host ray-tracing builds]".into());
+    l.used_pipeline(&NAME);
     // The copies of the positions, from what the builds read.
     let copied = !writes.is_empty();
     if copied {
@@ -4647,7 +4648,7 @@ fn give_sizes(
         // SAFETY: the build writes are ordered on this open list and the
         // post-build resource is still in unordered access.
         unsafe {
-            l.list.ResourceBarrier(&[transition(
+            l.list().ResourceBarrier(&[transition(
                 &post.resource,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -4694,7 +4695,7 @@ fn give_sizes(
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
-            unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            unsafe { l.list().CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
             post_barriers.push(
                 copy.buffer.as_raw() as usize,
                 || uav_barrier_for(&copy.buffer),
@@ -4708,7 +4709,7 @@ fn give_sizes(
         // SAFETY: an open list; every destination buffer is kept alive for the command list's
         // lifetime via its `Arc<Shadow>` in `copy.refresh` / `copy.gpu_writes`, and
         // `uav_barrier_for` borrows its raw pointer without taking ownership.
-        unsafe { l.list.ResourceBarrier(barriers) };
+        unsafe { l.list().ResourceBarrier(barriers) };
     }
 }
 
@@ -4848,7 +4849,8 @@ fn copy_view(address: u64) -> (u64, u32) {
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
-    l.used_pipeline("[layer: position copies]");
+    static NAME: std::sync::LazyLock<std::sync::Arc<str>> = std::sync::LazyLock::new(|| "[layer: position copies]".into());
+    l.used_pipeline(&NAME);
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
     for (k, range) in writes {
@@ -4892,12 +4894,12 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             // SAFETY: an open list; the inputs live while the list holds them (their copies, the
             // call's decode buffer), the pool as long as the process.
             unsafe {
-                l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootShaderResourceView(1, vb);
-                l.list.SetComputeRootShaderResourceView(2, ib);
-                l.list.SetComputeRootShaderResourceView(3, tf);
-                l.list.SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
-                l.list.Dispatch(groups, 1, 1);
+                l.list().SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                l.list().SetComputeRootShaderResourceView(1, vb);
+                l.list().SetComputeRootShaderResourceView(2, ib);
+                l.list().SetComputeRootShaderResourceView(3, tf);
+                l.list().SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
+                l.list().Dispatch(groups, 1, 1);
             }
             first += triangles;
         }
@@ -5194,7 +5196,7 @@ fn record_structure_copy_before_with_wine(
             let pre_barriers = pre_targets.map(uav_barrier_for);
             // SAFETY: an open list; both structures (and the process-lifetime positions pool)
             // live while the list holds them.
-            unsafe { l.list.ResourceBarrier(&pre_barriers[..pre_len]) };
+            unsafe { l.list().ResourceBarrier(&pre_barriers[..pre_len]) };
         }
         RtBarrierMode::Deferred => {
             crate::barriers::begin_rt(l, top, ranges);
@@ -5214,9 +5216,9 @@ fn record_structure_copy_after_with_wine(
             // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
             unsafe {
                 if copy_positions {
-                    l.list.ResourceBarrier(&[uav_barrier_for(dest_resource), uav_barrier_for(pool)]);
+                    l.list().ResourceBarrier(&[uav_barrier_for(dest_resource), uav_barrier_for(pool)]);
                 } else {
-                    l.list.ResourceBarrier(&[uav_barrier_for(dest_resource)]);
+                    l.list().ResourceBarrier(&[uav_barrier_for(dest_resource)]);
                 }
             }
             structure_copy_wait_if(l, crate::barriers::Wait::StructureCopyAfter, on_wine);
@@ -5244,7 +5246,7 @@ fn record_instance_pre_barrier(
             // `ready.copies.pool` and `ready.counts` without a global UAV barrier.
             // SAFETY: an open list and live process-lifetime pool and counts buffers.
             unsafe {
-                l.list.ResourceBarrier(&[uav_barrier_for(pool), uav_barrier_for(counts)]);
+                l.list().ResourceBarrier(&[uav_barrier_for(pool), uav_barrier_for(counts)]);
             }
         }
         RtBarrierMode::Deferred => {
@@ -5276,7 +5278,7 @@ fn record_build_pre_barriers(
                 ));
             }
             // SAFETY: an open list; any post-build buffer is new, in the common state.
-            unsafe { l.list.ResourceBarrier(&before) };
+            unsafe { l.list().ResourceBarrier(&before) };
         }
         RtBarrierMode::Deferred => {
             if let Some(res) = post_resource {
@@ -5287,7 +5289,7 @@ fn record_build_pre_barriers(
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 );
                 // SAFETY: the post-build buffer is new, in the common state.
-                unsafe { l.list.ResourceBarrier(&[barrier]) };
+                unsafe { l.list().ResourceBarrier(&[barrier]) };
             }
             crate::barriers::begin_rt(l, top, ranges);
         }
@@ -5298,7 +5300,7 @@ fn record_build_overlap_barrier(l: &HostList) {
     match RtBarrierMode::for_list(l) {
         RtBarrierMode::Legacy => {
             // SAFETY: an open list.
-            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+            unsafe { l.list().ResourceBarrier(&[uav_barrier()]) };
         }
         RtBarrierMode::Deferred => {
             crate::barriers::rt_before(l);
@@ -5309,7 +5311,7 @@ fn record_build_overlap_barrier(l: &HostList) {
 fn record_build_post_barrier(l: &HostList) {
     if RtBarrierMode::for_list(l) == RtBarrierMode::Legacy {
         // SAFETY: an open list.
-        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        unsafe { l.list().ResourceBarrier(&[uav_barrier()]) };
     }
 }
 
@@ -5370,8 +5372,8 @@ impl Pass {
     fn bind(&self, l: &HostList) {
         // SAFETY: an open list; the objects live as long as the process.
         unsafe {
-            l.list.SetComputeRootSignature(&self.root);
-            l.list.SetPipelineState(&self.pso);
+            l.list().SetComputeRootSignature(&self.root);
+            l.list().SetPipelineState(&self.pso);
         }
     }
 }
@@ -6998,6 +7000,7 @@ mod helper_shader_gpu_tests {
                 list.Close().unwrap();
 
                 let cmd: ID3D12CommandList = windows::core::Interface::cast(&list).unwrap();
+                crate::heapfeed::settle();
                 queue.ExecuteCommandLists(&[Some(cmd)]);
                 fence_val += 1;
                 queue.Signal(&fence, fence_val).unwrap();
@@ -7171,6 +7174,7 @@ mod helper_shader_gpu_tests {
                 }
                 multi_list.Close().unwrap();
                 let cmd: ID3D12CommandList = windows::core::Interface::cast(&multi_list).unwrap();
+                crate::heapfeed::settle();
                 multi_queue.ExecuteCommandLists(&[Some(cmd)]);
                 multi_fence_val += 1;
                 multi_queue.Signal(&multi_fence, multi_fence_val).unwrap();

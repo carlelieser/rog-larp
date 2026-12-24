@@ -1029,6 +1029,70 @@ impl Bools {
         let forced = self.forced_vars(known);
         self.given_with(b, forced.as_deref())
     }
+
+    /// `f` where `care` holds (Coudert and Madre's restrict): a function equal to `f`
+    /// on every assignment that satisfies `care`, over no atom `f` does not depend on.
+    /// Where `care` is what holds in every lane that gets somewhere, the lanes there
+    /// cannot tell the two apart. A `care` that nothing satisfies gives `f`.
+    pub(crate) fn within(&mut self, f: Bool, care: Bool) -> Bool {
+        fn go(s: &mut Bools, f: Bool, c: Bool, memo: &mut Map<(Bool, Bool), Bool>) -> Bool {
+            if c == Bool::TRUE || f == Bool::TRUE || f == Bool::FALSE {
+                return f;
+            }
+            if let Some(&r) = memo.get(&(f, c)) {
+                return r;
+            }
+            let (fv, f0, f1) = s.nodes[f.0 as usize];
+            let (cv, c0, c1) = s.nodes[c.0 as usize];
+            let r = if cv < fv {
+                // `f` does not test `cv` here: what `care` allows for either value of it.
+                let either = s.or(c0, c1);
+                go(s, f, either, memo)
+            } else if cv == fv {
+                if c0 == Bool::FALSE {
+                    go(s, f1, c1, memo)
+                } else if c1 == Bool::FALSE {
+                    go(s, f0, c0, memo)
+                } else {
+                    let lo = go(s, f0, c0, memo);
+                    let hi = go(s, f1, c1, memo);
+                    s.mk(fv, lo, hi)
+                }
+            } else {
+                let lo = go(s, f0, c, memo);
+                let hi = go(s, f1, c, memo);
+                s.mk(fv, lo, hi)
+            };
+            memo.insert((f, c), r);
+            r
+        }
+        if care == Bool::FALSE {
+            return f;
+        }
+        go(self, f, care, &mut Map::default())
+    }
+
+    /// The nodes of `b` (constants not counted).
+    pub(crate) fn size(&self, b: Bool) -> usize {
+        let mut seen: Set<Bool> = Set::default();
+        let mut stack = vec![b];
+        while let Some(n) = stack.pop() {
+            let (v, lo, hi) = self.nodes[n.0 as usize];
+            if v == TERMINAL || !seen.insert(n) {
+                continue;
+            }
+            stack.extend([lo, hi]);
+        }
+        seen.len()
+    }
+
+    /// The smaller of `f` with what `care` forces substituted ([`Self::given`]) and
+    /// `f` restricted to `care` ([`Self::within`]): both are `f` wherever `care` holds.
+    fn simplest_within(&mut self, f: Bool, care: Bool, forced: Option<&[u8]>) -> Bool {
+        let given = self.given_with(f, forced);
+        let within = self.within(given, care);
+        if self.size(within) <= self.size(given) { within } else { given }
+    }
 }
 
 /// The lane booleans of a [`Bools`] in the opposite variable order, the latest atom at
@@ -1187,6 +1251,11 @@ pub struct Structured {
     /// in EXEC at the branch: after the region a wave the console took past it would have
     /// lanes it does not have on the console.
     pub leaks: HashSet<usize>,
+    /// Per `v_cndmask_b32` (block, index) whose mask is a tracked lane mask: that mask
+    /// where the instruction runs (what holds in every lane reaching its block, and its
+    /// guard), where that is simpler ([`Bools::within`]). A lane that runs the select reads
+    /// the same bit of either; a lane that does not keeps its old value.
+    pub selects: HashMap<(usize, usize), Bool>,
 }
 
 impl Structured {
@@ -1607,7 +1676,7 @@ impl<'a> Lanes<'a> {
         let mut forced_cache: Map<Bool, Option<Vec<u8>>> = Map::default();
         let mut gcache: Map<(Bool, Bool), Option<Bool>> = Map::default();
         let mut bdd_seen: Set<(Bool, Bool)> = Set::default();
-        let guards = blocks
+        let guards: Vec<Vec<Option<Bool>>> = blocks
             .iter()
             .enumerate()
             .map(|(n, block)| {
@@ -1626,7 +1695,7 @@ impl<'a> Lanes<'a> {
                                 None
                             } else {
                                 let f = forced_cache.entry(cn).or_insert_with(|| b.forced_vars(cn));
-                                Some(b.given_with(e, f.as_deref()))
+                                Some(b.simplest_within(e, cn, f.as_deref()))
                             }
                         }),
                     })
@@ -1646,7 +1715,7 @@ impl<'a> Lanes<'a> {
                     let cn = cond[n];
                     let when = *when_cache.entry((w, cn)).or_insert_with(|| {
                         let f = forced_cache.entry(cn).or_insert_with(|| b.forced_vars(cn));
-                        b.given_with(w, f.as_deref())
+                        b.simplest_within(w, cn, f.as_deref())
                     });
                     LaneExit::Branch {
                         when,
@@ -1754,7 +1823,32 @@ impl<'a> Lanes<'a> {
         if !sites.is_empty() && self.b.overflow {
             return Err(TOO_LARGE);
         }
+        let mut selects = HashMap::new();
+        let mut cache: Map<(Bool, Bool), Bool> = Map::default();
+        for (n, block) in self.p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                let Fields::Valu(v) = &inst.fields else { continue };
+                if inst.name() != "v_cndmask_b32" {
+                    continue;
+                }
+                let Some(&Operand::Scalar { code, .. }) = v.src.get(2) else { continue };
+                let Some(key) = self.key(|r| inst.read(r), code) else { continue };
+                let Some(&m) = self.masks.get(&key) else { continue };
+                let care = match guards[n][i] {
+                    Some(g) => self.b.and(cond[n], g),
+                    None => cond[n],
+                };
+                let r = *cache.entry((m, care)).or_insert_with(|| self.b.within(m, care));
+                if r != m && self.b.size(r) <= self.b.size(m) {
+                    selects.insert((n, i), r);
+                }
+            }
+        }
+        if self.b.overflow {
+            return Err(TOO_LARGE);
+        }
         Ok(Structured {
+            selects,
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self
                 .masks
@@ -2653,6 +2747,62 @@ mod tests {
                 assert_eq!(b.given(f, known), want, "given wrapper({f:?}, {known:?})");
             }
         }
+    }
+
+    /// `within` is `f` wherever the care set holds, over no new atom, and no larger
+    /// than `given` where `simplest_within` picks it; on a care set that decides every
+    /// atom of `f`, `within` is a constant.
+    #[test]
+    fn within_agrees_with_f_wherever_care_holds() {
+        let mut b = Bools::new();
+        let mut state = 0x1F83_D9AB_FB41_BD6Bu64;
+        let mut pool = vec![Bool::FALSE, Bool::TRUE];
+        for i in 0..7u32 {
+            pool.push(b.atom(Atom::Uniform(Value(i)), i as usize));
+        }
+        for _ in 0..120 {
+            let pick = |s: &mut u64, pool: &[Bool]| pool[next(s) as usize % pool.len()];
+            let (x, y) = (pick(&mut state, &pool), pick(&mut state, &pool));
+            let r = match next(&mut state) % 4 {
+                0 => b.and(x, y),
+                1 => b.or(x, y),
+                2 => b.not(x),
+                _ => b.xor(x, y),
+            };
+            pool.push(r);
+        }
+        let sample: Vec<Bool> = pool.iter().copied().rev().take(60).collect();
+        let mut shrank = 0;
+        for &care in &sample {
+            let forced = b.forced_vars(care);
+            for &f in &sample {
+                for got in [b.within(f, care), b.simplest_within(f, care, forced.as_deref())] {
+                    let differ = b.xor(got, f);
+                    if care != Bool::FALSE {
+                        assert_eq!(b.and(differ, care), Bool::FALSE, "within({f:?}, {care:?}) differs from f where care holds");
+                    }
+                    let atoms = b.vars(f);
+                    assert!(b.vars(got).iter().all(|v| atoms.contains(v)), "no new atom");
+                }
+                let given = b.given_with(f, forced.as_deref());
+                let picked = b.simplest_within(f, care, forced.as_deref());
+                assert!(b.size(picked) <= b.size(given));
+                shrank += usize::from(b.size(picked) < b.size(given));
+            }
+        }
+        assert!(shrank > 0, "some care set leaves less than what it forces");
+        // A care set that decides f: x where x holds is true, where it does not, false.
+        let x = pool[2];
+        let y = pool[3];
+        let f = b.and(x, y);
+        assert_eq!(b.within(f, f), Bool::TRUE);
+        let nf = b.not(f);
+        assert_eq!(b.within(f, nf), Bool::FALSE);
+        // Under x, x & y is y: forced substitution gets that too, but under x | y, x & y
+        // is not decided and stays x & y; under (x & y) | (!x & !y) it is x.
+        let xy = b.xor(x, y);
+        let same = b.not(xy);
+        assert_eq!(b.within(f, same), b.within(x, same));
     }
 
     /// The bounded `ite` keeps the operand canonicalisation the specialised `and`, `or`

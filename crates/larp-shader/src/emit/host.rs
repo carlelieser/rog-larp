@@ -519,7 +519,10 @@ impl Host {
     }
 }
 
-/// A vertex shader that feeds `ps`'s inputs (zeros) and a position.
+/// A vertex shader that feeds `ps`'s inputs and a position, each channel a
+/// value of the vertex's id: none is known when the pipeline is made, so
+/// the host compiles `ps` as it does in a draw (inputs it could see as
+/// constants would fold away what reads them).
 pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
     let inputs = sig(&ps.dxil, FourCC::ISG1)?;
     let mut outputs: Vec<SigElement> = inputs
@@ -546,12 +549,29 @@ pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
             half: false,
         });
     }
-    Ok(stub(false, outputs))
+    Ok(stub_with(false, vec![vertex_id()], outputs))
 }
 
-/// A pixel shader that reads nothing and writes target 0.
-pub fn stub_ps() -> HostShader {
-    let target = SigElement {
+/// A pixel shader that reads every value `vs` (a vertex or mesh shader)
+/// passes on and writes them, combined, to target 0: the host keeps all of
+/// `vs`'s work for its outputs, as in a draw whose pixel shader reads them
+/// (outputs nothing reads would be left out with the work behind them).
+pub fn stub_ps_for(vs: &HostShader) -> Result<HostShader, String> {
+    let inputs: Vec<SigElement> = sig(&vs.dxil, FourCC::OSG1)?
+        .into_iter()
+        .filter(|e| e.kind == 0)
+        .map(|mut e| {
+            // Linear for floats; integers are not interpolated.
+            e.interp = if e.comp == 9 { 2 } else { 1 };
+            e.usage = 0;
+            e
+        })
+        .collect();
+    Ok(stub_with(true, inputs, vec![target_zero()]))
+}
+
+fn target_zero() -> SigElement {
+    SigElement {
         name: "SV_Target".into(),
         index: 0,
         kind: 16,
@@ -562,22 +582,80 @@ pub fn stub_ps() -> HostShader {
         cols: 4,
         usage: 0,
         half: false,
-    };
-    stub(true, vec![target])
+    }
 }
 
-fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
-    use super::bitcode::{Attr, Term};
+/// The vertex id, a vertex shader stub's one input ([`stub_vs`]).
+fn vertex_id() -> SigElement {
+    SigElement {
+        name: "SV_VertexID".into(),
+        index: 0,
+        kind: 1,
+        comp: 5,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 1,
+        usage: 0,
+        half: false,
+    }
+}
+
+/// A shader that reads `inputs` and writes `outputs`. A vertex shader reads
+/// one, the vertex id, and writes each output channel a value of it; a
+/// pixel shader writes each channel of its target the bits of every input
+/// channel combined; with no inputs, every channel is written zero.
+fn stub_with(pixel: bool, inputs: Vec<SigElement>, outputs: Vec<SigElement>) -> HostShader {
+    use super::bitcode::{Attr, Bin, Cast, Term};
     let mut s = super::shader::Shader::new(pixel);
     let b = s.entry;
+    // What the inputs give: the vertex id, or every pixel input's bits.
+    let mut seed = None;
+    for (id, e) in inputs.iter().enumerate() {
+        for col in 0..e.cols {
+            let float = e.comp == 9;
+            let (suffix, ty) = if float { (".f32", s.t.f32) } else { (".i32", s.t.i32) };
+            let undef = s.m.undef(s.t.i32);
+            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), undef];
+            let v = s.op(b, &format!("loadInput{suffix}"), Attr::ReadNone, ty, 4, &args);
+            let bits = if float { s.m.cast(b, Cast::Bitcast, v, s.t.i32) } else { v };
+            seed = Some(match seed {
+                Some(acc) => s.m.bin(b, Bin::Xor, acc, bits),
+                None => bits,
+            });
+        }
+    }
+    s.inputs = inputs
+        .into_iter()
+        .map(|mut e| {
+            e.usage = (1 << e.cols) - 1;
+            e
+        })
+        .collect();
     for (id, e) in outputs.iter().enumerate() {
         for col in 0..e.cols {
-            let (suffix, zero) = if e.comp == 9 {
-                (".f32", s.m.f32(0))
-            } else {
-                (".i32", s.m.i32(0))
+            let float = e.comp == 9;
+            let value = match seed {
+                // A vertex: a value of its id for each channel; a pixel:
+                // the inputs' bits.
+                Some(seed) if !pixel => {
+                    let k = s.m.i32(id as u32 * 4 + u32::from(col) + 1);
+                    s.m.bin(b, Bin::Add, seed, k)
+                }
+                Some(seed) => seed,
+                None => s.m.i32(0),
             };
-            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), zero];
+            let (suffix, value) = if float {
+                let f = if pixel {
+                    s.m.cast(b, Cast::Bitcast, value, s.t.f32)
+                } else {
+                    s.m.cast(b, Cast::UiToFp, value, s.t.f32)
+                };
+                (".f32", f)
+            } else {
+                (".i32", value)
+            };
+            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), value];
             s.op(
                 b,
                 &format!("storeOutput{suffix}"),
@@ -616,6 +694,43 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
     }
+}
+
+/// The stubs the translation check pairs a stage with: the vertex stub
+/// reads its vertex id (each value it passes on is made from it, none is a
+/// constant), the pixel stub for a vertex shader reads every channel it
+/// passes on. (Before, both read nothing: the host folded what a pixel
+/// shader computed from constant inputs, and left out a vertex shader's
+/// work for outputs nothing read.)
+#[cfg(test)]
+#[test]
+fn stubs_read_what_the_stage_they_pair_with_passes_on() {
+    let element = |name: &str, comp, row| SigElement {
+        name: name.into(),
+        index: 0,
+        kind: 0,
+        comp,
+        interp: if comp == 9 { 2 } else { 1 },
+        row: Some(row),
+        col: 0,
+        cols: 4,
+        usage: 0,
+        half: false,
+    };
+    let ps = stub_with(true, vec![element("TEXCOORD", 9, 0), element("BLENDINDICES", 5, 1)], vec![target_zero()]);
+    let vs = stub_vs(&ps).unwrap();
+    let read = sig(&vs.dxil, FourCC::ISG1).unwrap();
+    assert_eq!(read.iter().map(|e| (e.name.as_str(), e.kind)).collect::<Vec<_>>(), [("SV_VertexID", 1)]);
+    let passed = sig(&vs.dxil, FourCC::OSG1).unwrap();
+    assert_eq!(passed.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["TEXCOORD", "BLENDINDICES", "SV_Position"]);
+    let back = stub_ps_for(&vs).unwrap();
+    let read = sig(&back.dxil, FourCC::ISG1).unwrap();
+    assert_eq!(
+        read.iter().map(|e| (e.name.as_str(), e.comp, e.interp, e.usage)).collect::<Vec<_>>(),
+        [("TEXCOORD", 9, 2, 0b1111), ("BLENDINDICES", 5, 1, 0b1111)],
+        "every channel the vertex stage writes, read; floats interpolated, integers not"
+    );
+    assert_eq!(sig(&back.dxil, FourCC::OSG1).unwrap().len(), 1, "one target");
 }
 
 #[cfg(test)]

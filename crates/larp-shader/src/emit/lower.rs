@@ -1838,6 +1838,9 @@ struct Lower<'a> {
     /// The instruction being lowered is one of `scalars`: its VGPR operands are read as what
     /// the scalars make ([`Self::get`]).
     free_on: bool,
+    /// The (block, index) of the vector instruction being lowered: where a select's
+    /// mask is read as it is in the lanes that run it ([`Structured::selects`]).
+    valu_at: (usize, usize),
     /// The joins of `free` values, filled like the other joins: (phi, IR block, phi index).
     free_phis: Vec<(V, usize, usize)>,
     /// Lane masks (low dwords) written by a compare of `scalars.compares` lowered that way:
@@ -1857,8 +1860,6 @@ struct Lower<'a> {
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
-    /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
-    abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
     /// IR blocks in which the lowering put a group barrier.
@@ -6288,6 +6289,24 @@ pub fn zero_sign_dropped() -> bool {
     super::on_wine()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`least_size_zero_tests`], whatever the host.
+    pub(super) static TEST_LEAST_SIZE_ZERO_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a legacy product's `a == 0 || b == 0` is better written `min(|a|, |b|) == 0`
+/// (`bitcode::Module::zero_tests_as_least_size`): under Wine, where Mesa makes one
+/// `v_mul_dx9_zero_f32` of the select of that form, but of the two compares only where
+/// no other product reads either.
+pub fn least_size_zero_tests() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEAST_SIZE_ZERO_TESTS.get() {
+        return on;
+    }
+    super::on_wine()
+}
+
 /// What an instruction under a guard made ([`Lower::plains`]).
 #[derive(Clone, Copy)]
 struct Plain {
@@ -7439,6 +7458,7 @@ impl<'a> Lower<'a> {
             scalars,
             free: FxHashMap::default(),
             free_on: false,
+            valu_at: (usize::MAX, usize::MAX),
             free_phis: Vec::new(),
             free_bits: HashSet::new(),
             sections: HashMap::new(),
@@ -7446,7 +7466,6 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             latch_next: HashMap::new(),
-            abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: &fixed.every,
@@ -8232,13 +8251,17 @@ impl<'a> Lower<'a> {
             });
         }
         // Loop headers count iterations (`LOOP_LIMIT`), but those of loops
-        // that count to a literal (`super::counted`): they end by what
-        // the code states.
+        // that count to a literal or walk the set bits of a word
+        // (`super::counted`): they end by what the code states.
         let mut counted = None;
         for &b in &order {
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
-            let header = p.blocks[b].preds.iter().any(|&q| back(q))
-                && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();
+            let header = p.blocks[b].preds.iter().any(|&q| back(q)) && {
+                let c = counted.get_or_insert_with(|| super::counted::Counted::new(p));
+                let guards = &self.x.st.guards;
+                c.passes(b, back).is_none()
+                    && c.walks_set_bits(b, back, |q, i| guards[q][i].is_none()).is_none()
+            };
             if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
@@ -12387,10 +12410,8 @@ impl<'a> Lower<'a> {
         let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
         let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
         let lane = self.s.m.select(c, in_lo, flo, fhi);
-        // no lane in EXEC: read this lane (one that is here); the read is not used
-        // (lane pairs: lane 0, which is here as every lane is, so that the lane read is one
-        // value for the wave)
-        let me = if LANE_PAIRS.get() { z } else { self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]) };
+        // no lane in EXEC: read a lane that is here; the read is not used
+        let me = self.a_lane_here();
         let lane = self.s.m.select(c, any, lane, me);
         let at = self.read_lane(x, lane);
         (self.s.m.select(c, any, at, first), any, Some(lo))
@@ -12406,14 +12427,28 @@ impl<'a> Lower<'a> {
         let z = self.s.m.i32(0);
         let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[half_ballot]);
         let any = self.s.m.cmp(c, pred::NE, half_ballot, z);
-        let me = if LANE_PAIRS.get() {
-            z
-        } else {
-            self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[])
-        };
+        let me = self.a_lane_here();
         let lane = self.s.m.select(c, any, flo, me);
         let at = self.read_lane(x, lane);
         self.s.m.select(c, any, at, first)
+    }
+
+    /// A lane of this host wave that is here, the same for every lane: the
+    /// lane [`Self::first_lane`] reads where its guard holds in no lane, whose
+    /// read is not used. One number for the wave keeps that read, and all
+    /// that is computed from it, one value for the wave: with each lane's own
+    /// index (`WaveGetLaneIndex`) the host compiler takes the read, and every
+    /// load at an offset made from it, as differing between lanes (a vector
+    /// register and a vector load each, where the console has a scalar one).
+    /// (Lane pairs: lane 0, which is here as every lane is.)
+    fn a_lane_here(&mut self) -> V {
+        if LANE_PAIRS.get() {
+            return self.s.m.i32(0);
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let me = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[me])
     }
 
     fn read_lane(&mut self, x: V, lane: V) -> V {
@@ -15151,11 +15186,12 @@ impl<'a> Lower<'a> {
     ///
     /// A raw handle of a shader view (`props == (11, 0)`) read through a
     /// table's list takes the word either way ([`Self::in_heap`]): the heap
-    /// view's slot where bit 31 is set, and otherwise the word with bits
-    /// `28..29` (packed shift) stripped. Every other handle takes the word as
-    /// a slot, masking ONLY bits `28..29` (`0xCFFF_FFFF`) while preserving bit
-    /// 31 (`CONSTANTS_IN_HEAP` from `CONSTANTS_OTHER_KIND`) and keeping the
-    /// `VIEW_LIMIT` `UMin` clamp so bit-31 words always map to `NULL_SLOT`.
+    /// view's slot where bit 31 is set, and otherwise the word itself. Every
+    /// other handle takes the word as a slot as it is (the layer writes a
+    /// slot word with nothing above its slot, larp-gpu `draw.rs`
+    /// `table_word`), bit 31 (`CONSTANTS_IN_HEAP` from `CONSTANTS_OTHER_KIND`)
+    /// included, and keeps the `VIEW_LIMIT` `UMin` clamp so bit-31 words
+    /// always map to `NULL_SLOT`.
     fn listed(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
         if sampler {
             return (index, false);
@@ -15169,9 +15205,11 @@ impl<'a> Lower<'a> {
         };
         if props != (11, 0) {
             self.note_slot(src);
+            // A tabled word is a slot as it is (the layer keeps a slot word's
+            // bits 28..30 clear, larp-gpu `draw.rs` `table_word`), or has bit 31
+            // (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`): unbounded, the heap
+            // handle's `UMin` to the null slot takes the latter there.
             if self.through_tables(src, false) {
-                let mask = self.s.m.i32(0xcfff_ffff);
-                let index = self.s.m.bin(self.cur, Bin::And, index, mask);
                 return (index, false);
             }
             return (index, heap_bounded(self));
@@ -15243,18 +15281,17 @@ impl<'a> Lower<'a> {
     /// whether its top bit says the bytes lie in the heap view
     /// ([`super::shader::CONSTANTS_IN_HEAP`],
     /// [`super::shader::BYTES_IN_HEAP`]); the heap slot of the raw view to
-    /// read them through, the heap view's then and else the word with bits
-    /// `28..29` (packed raw-view shift) stripped (`& 0x0FFF_FFFF`); and the
+    /// read them through, the heap view's then and else the word itself (a
+    /// slot word carries nothing above its slot); and the
     /// byte at which they begin in the heap view (the low 28 bits, in units
     /// of 16 bytes), which means nothing otherwise.
     fn in_heap(&mut self, entry: V) -> (V, V, V) {
         let c = self.cur;
         let zero = self.s.m.i32(0);
         let in_heap = self.s.m.cmp(c, pred::SLT, entry, zero);
-        let mask = self.s.m.i32(0x0fff_ffff);
-        let clean = self.s.m.bin(c, Bin::And, entry, mask);
+        // (A word without the flag is its slot alone: larp-gpu `draw.rs` `table_word`.)
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
-        let slot = self.s.m.select(c, in_heap, heap_view, clean);
+        let slot = self.s.m.select(c, in_heap, heap_view, entry);
         // (The shift drops the flag: offsets are below 2^32 bytes.)
         let four = self.s.m.i32(4);
         let offset = self.s.m.bin(c, Bin::Shl, entry, four);
@@ -15361,7 +15398,19 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let zero = self.s.m.i32(0);
-        let (in_heap, slot, offset) = self.in_heap(entry);
+        let (in_heap, slot, _) = self.in_heap(entry);
+        // The 16-byte units of the word (the low 28 bits, `in_heap`'s offset), clamped
+        // before the shift: `at` stays a multiple of 16 the host compiler sees (rows of
+        // the constants load as one 16-byte read), and below 2^31 (see `within_reach`).
+        // The same offset for every word the host writes (inside the heap view); one past
+        // it stays past the view's end.
+        let low = self.s.m.i32(0x0fff_ffff);
+        let units = self.s.m.bin(c, Bin::And, entry, low);
+        let most = self.s.m.i32(0x07ff_ffff);
+        let i32t = self.s.t.i32;
+        let units = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[units, most]); // UMin
+        let four = self.s.m.i32(4);
+        let offset = self.s.m.bin(c, Bin::Shl, units, four);
         let at = self.s.m.select(c, in_heap, offset, zero);
         // (`slot` is a list word's low 28 bits where it is not the heap view's:
         // clamped to the null slot like every other list word, see `listed`.)
@@ -15995,17 +16044,16 @@ impl<'a> Lower<'a> {
     /// (`SLOT_SHIFTS`) dword of the word's slot (`shift_at`), or on raw SRVs
     /// (`allow_in_heap == true`) where its bytes begin in the heap view
     /// ([`Self::heap_bytes`]) when bit 31 (`BYTES_IN_HEAP`) is set. A tabled
-    /// word is masked to the table's slots first, which clears bits `28..29`
-    /// (the shift the layer packed into it) and bit 31.
+    /// word is masked to the table's slots first, which clears bit 31 and
+    /// keeps a slot word as it is.
     ///
-    /// The packed bits are not read. They hold the slot's shift as it was
-    /// when the layer built the table word, while the heap slot and its
-    /// `t253` dword are rewritten in place when the slot takes another view;
-    /// a word built before that rewrite and read after it gives the old
-    /// shift for the new view.
+    /// The shift is read by slot, never from the word: the heap slot and its
+    /// `t253` dword are rewritten in place when the slot takes another view,
+    /// while a table word built before that rewrite still stands.
     fn listed_shift_bounded(&mut self, src: &Source, index: V, allow_in_heap: bool) -> (V, u32) {
         if !self.through_tables(src, false) {
-            return (self.shift_at(index), super::shader::CONSTANTS_REACH as u32);
+            let shift = self.shift_at(index);
+            return (self.within_reach(shift), super::shader::CONSTANTS_REACH as u32);
         }
         let key = (self.cur, index, allow_in_heap);
         if let Some(&v) = self.listed_shifts.get(&key) {
@@ -16028,16 +16076,32 @@ impl<'a> Lower<'a> {
         let slot = self.s.m.bin(c, Bin::And, index, mask);
         let shift = self.shift_in(slot);
         let res = if !allow_in_heap {
-            (shift, super::shader::CONSTANTS_REACH as u32)
+            (self.within_reach(shift), super::shader::CONSTANTS_REACH as u32)
         } else {
             let zero = self.s.m.i32(0);
             let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
             let offset = self.heap_bytes(index);
             let v = self.s.m.select(c, in_heap, offset, shift);
-            (v, super::shader::CONSTANTS_REACH as u32)
+            (self.within_reach(v), super::shader::CONSTANTS_REACH as u32)
         };
         self.listed_shifts.insert(key, res);
         res
+    }
+
+    /// `shift`, a raw view's shift or the byte where constants begin in the heap view,
+    /// clamped to `2^31 - 1`, in the current block. The host keeps every such value
+    /// below [`super::shader::CONSTANTS_REACH`] (shifts are 0 to 12 bytes; the heap view
+    /// is at most that long and a list word names bytes inside it), and every bound taken
+    /// here rests on that, so the clamp changes nothing there; it is for the host
+    /// compiler, which cannot bound a loaded value: under it, `shift + k` provably does
+    /// not wrap for any `k < 2^31`, and Mesa folds such a constant into the load's
+    /// immediate offset instead of adding it at each load. A word read past a list (any
+    /// value) stays past the view's end, as it was: a clamp, not a mask.
+    fn within_reach(&mut self, shift: V) -> V {
+        let c = self.cur;
+        let below = self.s.m.i32(0x7fff_ffff);
+        let i32t = self.s.t.i32;
+        self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[shift, below]) // UMin
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -16074,8 +16138,11 @@ impl<'a> Lower<'a> {
         if self.s.m.known_u32_max(off, 12) <= u32::MAX - shift_max {
             return biased;
         }
-        let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
-        self.s.m.select(c, wrapped, off, biased)
+        // The sum wrapped exactly where it lies below `off` (`shift < 2^32`), so the larger
+        // of the two is `off` there and the sum elsewhere: one instruction, where a compare
+        // of the sum and a select are two (Mesa makes them a carry-out add and a select).
+        let i32t = self.s.t.i32;
+        self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[biased, off]) // UMax
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
@@ -16348,6 +16415,7 @@ impl<'a> Lower<'a> {
                 .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x))),
             _ => false,
         };
+        self.valu_at = (b, i);
         let r = self.valu_op(inst, guard);
         self.free_on = false;
         self.src0 = None;
@@ -17184,7 +17252,10 @@ impl<'a> Lower<'a> {
                 if answer.is_none() {
                     self.free_on = false;
                 }
-                let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
+                // The mask as the lanes that run the select see it, where that is known.
+                let at = self.valu_at;
+                let restricted = self.x.st.selects.get(&at).copied();
+                let cond = match mask.and_then(|m| restricted.or_else(|| self.x.st.masks.get(&m).copied())) {
                     _ if answer.is_some() => answer.expect("checked"),
                     Some(m) => self.boolean(m, c)?,
                     // A mask the code holds as a number (a constant bit
@@ -21610,11 +21681,14 @@ impl<'a> Lower<'a> {
         self.s.m.i32(limit)
     }
 
-    /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
+    /// A block a lane stopped by [`LOOP_LIMIT`] leaves the program through: one of its own
+    /// for each back edge that counts, so a loop's second exit is a return of that loop's,
+    /// not a branch to a block every loop shares. Behind a translation to SPIR-V
+    /// (vkd3d-proton's dxil-spirv) a shared return block is a join outside every loop that
+    /// reaches it: each loop around it then carries a flag and a copy of every value it
+    /// keeps live out to it (a53a7977fe762268: 284 boolean phis and 4,300 phis, against 57
+    /// and 3,202 with a return per loop). The lanes do the same either way.
     fn abort_block(&mut self) -> usize {
-        if let Some(a) = self.abort {
-            return a;
-        }
         let a = self.s.m.new_block();
         if self.s.pixel {
             let t = self.s.m.bool(true);
@@ -21622,7 +21696,6 @@ impl<'a> Lower<'a> {
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
         self.s.m.terminate(a, Term::Ret);
-        self.abort = Some(a);
         a
     }
 

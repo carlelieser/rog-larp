@@ -50,7 +50,7 @@
 //! a replacement with none ready waits for the next reset.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -131,11 +131,13 @@ fn home_keeps(kept: usize, keep_all: bool) -> bool {
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
     by_kind: Mutex<[Vec<T>; 2]>,
+    /// Let go and waiting for their reset ([`free_later`]).
+    pending: Mutex<Vec<T>>,
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
+        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]), pending: Mutex::new(Vec::new()) }
     }
 
     /// Keeps `item` for a later [`Home::pop`] if [`home_keeps`] lets it, else
@@ -176,7 +178,7 @@ impl Home<Arc<Pooled>> {
     fn let_go_idle(&self, kind: usize, frame: u64, free_count: &AtomicUsize) {
         let gone = {
             let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = by_kind[kind].first().is_some_and(|p| lock(p).frame + IDLE_FRAMES < frame);
+            let idle = by_kind[kind].first().is_some_and(|p| p.state.frame.load(Relaxed) + IDLE_FRAMES < frame);
             if !idle {
                 return;
             }
@@ -196,35 +198,188 @@ struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
     home: Weak<Home<Arc<Pooled>>>,
-    state: Mutex<State>,
+    state: State,
     /// Its resets since it was made ([`REFRESH_AFTER`]).
     resets: AtomicU64,
+    /// Lists opened on it since its last reset, and the command buffers the
+    /// host driver has recycled for it ([`Buffers`]).
+    buffers: Buffers,
+    /// A replacement was asked for ([`spares::replace`]).
+    replacement_asked: AtomicBool,
+    /// The replacement made for it, warmed to its count, once there: only
+    /// it takes it, so each allocator due is replaced by its own.
+    replacement: Mutex<Option<spares::Spare>>,
+}
+
+/// What vkd3d-proton keeps of an allocator's command buffers: each list
+/// opened on it takes a recycled one if there is one, and allocates one
+/// otherwise (`vkAllocateCommandBuffers`); a reset recycles every one taken
+/// since, with those not taken (at most 256 kept). So after a reset it has
+/// `max(recycled, opened)` of them, and the `n`-th list opened after one
+/// allocates if `n` is over the recycled count. (Lists with timestamps take
+/// a second buffer at their close, which this does not count: it is for the
+/// runs without them, `crate::cardzones::cpu_only`.)
+#[derive(Default)]
+struct Buffers {
+    opened: std::sync::atomic::AtomicU32,
+    recycled: std::sync::atomic::AtomicU32,
+    /// The most lists opened on it between two of its resets: what it used
+    /// itself, apart from what it was warmed with. A replacement is warmed
+    /// to this ([`spares::replace`]), not to `recycled`: taken from
+    /// `recycled`, a count once reached (a burst of lists, as at a load)
+    /// passed from each allocator to its replacement for good, every
+    /// allocator keeping the command buffers of its most busy frame ever
+    /// (draws15-p, 1878 MB of the PC's memory in use by the card against
+    /// 1549).
+    used_most: std::sync::atomic::AtomicU32,
+}
+
+/// The command buffers vkd3d-proton keeps for the allocators alive, as
+/// [`Buffers`] counts them (each an empty one being RADV's 80 KB command
+/// stream and 16 KB upload buffer at the least, in the PC's memory on a card
+/// that shares it), and those in replacements made and not yet swapped in
+/// ([`spares::Spare`]): for the report line.
+static BUFFERS_HELD: AtomicU64 = AtomicU64::new(0);
+static BUFFERS_WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// vkd3d-proton's most recycled command buffers an allocator keeps.
+const RECYCLED_MOST: u32 = 256;
+
+impl Buffers {
+    /// For a new allocator whose host driver keeps `recycled` command
+    /// buffers ([`spares::warm`]).
+    fn warmed(recycled: u32) -> Self {
+        BUFFERS_HELD.fetch_add(u64::from(recycled), Relaxed);
+        Self {
+            opened: std::sync::atomic::AtomicU32::new(0),
+            recycled: std::sync::atomic::AtomicU32::new(recycled),
+            used_most: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// A list is opened on it: whether it allocates a command buffer.
+    fn opening(&self) -> bool {
+        let allocates = self.opened.fetch_add(1, Relaxed) + 1 > self.recycled.load(Relaxed);
+        if allocates {
+            BUFFERS_HELD.fetch_add(1, Relaxed);
+        }
+        allocates
+    }
+
+    /// How many command buffers its replacement is warmed with: the most it
+    /// used itself between two resets, at most vkd3d's most.
+    fn for_replacement(&self) -> u32 {
+        self.used_most.load(Relaxed).min(RECYCLED_MOST)
+    }
+
+    /// The command buffers the host driver has for it.
+    fn held(&self) -> u32 {
+        self.recycled.load(Relaxed).max(self.opened.load(Relaxed))
+    }
+
+    /// The allocator was reset.
+    fn reset(&self) {
+        let held = self.held();
+        let opened = self.opened.swap(0, Relaxed);
+        self.used_most.fetch_max(opened, Relaxed);
+        let recycled = self.recycled.load(Relaxed).max(opened).min(RECYCLED_MOST);
+        self.recycled.store(recycled, Relaxed);
+        // (Past vkd3d's most, the rest are freed.)
+        BUFFERS_HELD.fetch_sub(u64::from(held - recycled), Relaxed);
+    }
+}
+
+impl Drop for Buffers {
+    fn drop(&mut self) {
+        BUFFERS_HELD.fetch_sub(u64::from(self.held()), Relaxed);
+    }
 }
 
 // SAFETY: D3D12 allocators may be used from any thread; every use of this
-// one (a list opened on it, its reset) is claimed under `state` first, so
-// two threads never use it at once.
+// one (a list opened on it, its reset) is claimed in `state` first (one
+// atomic update, acquiring what the last let go released), so two threads
+// never use it at once.
 unsafe impl Send for Pooled {}
 // SAFETY: as above.
 unsafe impl Sync for Pooled {}
 
+/// Who holds an allocator: its leases, whether one of their lists is
+/// recording, whether a thread has it; one word, each change one atomic
+/// update (the leases of every list reset take and give it back, so a lock
+/// per change was a lock per list), and the last frame a list was opened on
+/// it, for the counts.
 #[derive(Default)]
 struct State {
-    /// Leases out: lists recorded from it since its reset whose recording
-    /// is not done with.
-    leases: u32,
-    /// One of those lists is recording.
-    recording: bool,
-    /// In a thread's allocators for the frame ([`Taken`]): lists may still
-    /// be opened on it.
-    taken: bool,
+    /// [`LEASES`]: leases out: lists recorded from it since its reset whose
+    /// recording is not done with. [`RECORDING`]: one of those lists is
+    /// recording. [`BY_THREAD`]: in a thread's allocators for the frame
+    /// ([`Taken`]): lists may still be opened on it.
+    word: AtomicU64,
     /// The last frame a list was opened on it, for the counts.
-    frame: u64,
+    frame: AtomicU64,
+}
+
+/// [`State::word`]'s lease count.
+const LEASES: u64 = u32::MAX as u64;
+/// [`State::word`]: a list on it is recording.
+const RECORDING: u64 = 1 << 32;
+/// [`State::word`]: a thread holds it.
+const BY_THREAD: u64 = 1 << 33;
+
+impl State {
+    fn new(taken: bool, frame: u64) -> State {
+        State { word: AtomicU64::new(if taken { BY_THREAD } else { 0 }), frame: AtomicU64::new(frame) }
+    }
+
+    /// The word now.
+    fn now(&self) -> u64 {
+        self.word.load(Acquire)
+    }
+
+    fn set_taken(&self, taken: bool) {
+        if taken {
+            self.word.fetch_or(BY_THREAD, AcqRel);
+        } else {
+            self.word.fetch_and(!BY_THREAD, AcqRel);
+        }
+    }
+
+    /// No longer taken: whether no lease is out either (to be let go).
+    fn let_go(&self) -> bool {
+        self.word.fetch_and(!BY_THREAD, AcqRel) & LEASES == 0
+    }
+
+    /// The recording list was closed.
+    fn closed(&self) {
+        self.word.fetch_and(!RECORDING, AcqRel);
+    }
+
+    /// A lease comes back (`recording`: its list had not been closed):
+    /// whether that leaves none out and no thread holding it.
+    fn returned(&self, recording: bool) -> bool {
+        let drop_bits = 1 + if recording { RECORDING } else { 0 };
+        let before = self.word.fetch_sub(drop_bits, AcqRel);
+        debug_assert!(before & LEASES != 0, "a lease came back that was not out");
+        debug_assert!(!recording || before & RECORDING != 0);
+        let after = before - drop_bits;
+        after & LEASES == 0 && after & BY_THREAD == 0
+    }
+
+    /// A list claims it to record on: none other is recording.
+    fn claim(&self) -> bool {
+        self.word
+            .fetch_update(AcqRel, Acquire, |w| (w & RECORDING == 0).then(|| (w | RECORDING) + 1))
+            .is_ok()
+    }
 }
 
 impl Drop for Pooled {
     fn drop(&mut self) {
         COUNTS[ALIVE].fetch_sub(1, Relaxed);
+        // A replacement made for it and never swapped in goes with it.
+        if let Some(spare) = self.replacement.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            BUFFERS_WAITING.fetch_sub(u64::from(spare.recycled), Relaxed);
+        }
     }
 }
 
@@ -240,28 +395,98 @@ impl Lease {
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
-            lock(&self.pooled).recording = false;
+            self.pooled.state.closed();
         }
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = lock(&self.pooled);
-        if *self.recording.get_mut() {
-            state.recording = false;
-        }
-        state.leases -= 1;
-        if state.leases == 0 && !state.taken {
-            drop(state);
-            free(self.pooled.clone());
+        if self.pooled.state.returned(*self.recording.get_mut()) {
+            free_later(self.pooled.clone());
         }
     }
 }
 
-fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
-    pooled.state.lock().unwrap_or_else(|e| e.into_inner())
+/// [`free`] on the jobs thread (`crate::releaser::run_soon`), not this one:
+/// the reset resets every command buffer recorded from it in the host
+/// driver, and this thread is often the title's, in a list's reset (a frame
+/// turn lets go of all a thread's allocators at once). Until it is done the
+/// allocator is in no thread's [`Taken`] and in no [`Home`] pool, only in its
+/// home's pending ones, so no list can be opened on it: a list opened
+/// meanwhile takes another kept allocator, or, with none kept, has the
+/// pending ones reset on its own thread first ([`kept`]). Called with no
+/// lease out and no thread holding it, which [`free`] checks again before
+/// the reset.
+fn free_later(pooled: Arc<Pooled>) {
+    if !resets_on_jobs() {
+        // As before the jobs thread: here.
+        free(pooled);
+        return;
+    }
+    let Some(home) = pooled.home.upgrade() else {
+        // Its thread has ended: not kept, so not reset ([`free`]).
+        return;
+    };
+    // One job for the pending ones: a job empties the pending ones, under
+    // their lock, so an allocator added while some wait is reset by the job
+    // that will take those; only one added to none needs a job of its own.
+    // (A frame turn lets go of many allocators of a thread at once: a job,
+    // boxed and queued, and a wake for each.)
+    {
+        let mut pending = lock_pending(&home);
+        let first = pending.is_empty();
+        pending.push(pooled);
+        if !first {
+            return;
+        }
+    }
+    let home = Arc::downgrade(&home);
+    crate::releaser::run_soon(move || {
+        if let Some(home) = home.upgrade() {
+            free_pending(&home);
+        }
+    });
 }
+
+/// Whether [`free_later`] resets on the jobs thread (`LARP_ALLOCATOR_RESET_JOBS`,
+/// on unless set off): off, on the thread that lets the allocator go, as
+/// before, to tell the two apart in one build.
+fn resets_on_jobs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_ALLOCATOR_RESET_JOBS").unwrap_or(true))
+}
+
+fn lock_pending(home: &Home<Arc<Pooled>>) -> std::sync::MutexGuard<'_, Vec<Arc<Pooled>>> {
+    home.pending.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Resets and pools `home`'s allocators waiting for their reset, here.
+fn free_pending(home: &Home<Arc<Pooled>>) {
+    loop {
+        let Some(pooled) = lock_pending(home).pop() else { return };
+        free(pooled);
+    }
+}
+
+/// A reset allocator of `kind` from `home`'s pool: with none there, the ones
+/// waiting for their reset are reset here first (as they were before resets
+/// went to the jobs thread), so a list is not opened on a new allocator
+/// (milliseconds to make, on a card sharing the PC's memory) while one of
+/// the thread's own is a reset away.
+fn kept(kind: usize, home: &Home<Arc<Pooled>>) -> Option<Arc<Pooled>> {
+    home.pop(kind, &FREE_COUNT).or_else(|| {
+        if lock_pending(home).is_empty() {
+            return None;
+        }
+        free_pending(home);
+        home.pop(kind, &FREE_COUNT)
+    })
+}
+
+/// Allocators [`free`] was given while a lease or a thread still held them
+/// (none should be): not reset, not pooled.
+static HELD_AT_FREE: AtomicU64 = AtomicU64::new(0);
 
 /// Resets an allocator no lease and no thread holds and returns it to its
 /// owning thread's [`Home`] pool, or drops it if that thread has ended or
@@ -269,29 +494,46 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// it: no thread takes it, no list is on it; so the card runs nothing
 /// recorded from it, which is what both its reset and its release need.)
 fn free(pooled: Arc<Pooled>) {
+    {
+        if pooled.state.now() & (LEASES | RECORDING | BY_THREAD) != 0 {
+            HELD_AT_FREE.fetch_add(1, Relaxed);
+            tracing::error!("a command allocator was let go while a list or a thread still held it: not reset");
+            return;
+        }
+    }
     let Some(home) = pooled.home.upgrade() else {
         return;
     };
     // SAFETY: every list recorded from it since its reset gave its lease
-    // back: none is recording, and none the card may still run.
+    // back: none is recording, and none the card may still run (checked
+    // above; and no one can take it until it is back in its pool).
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
+    pooled.buffers.reset();
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
     let resets = pooled.resets.fetch_add(1, Relaxed) + 1;
-    let pooled = if resets >= REFRESH_AFTER
-        && refresh()
-        && let Some(allocator) = spares::take(kind)
-    {
+    let replacing = resets >= REFRESH_AFTER && refresh();
+    let replacement = if replacing { pooled.replacement.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
+    if replacing && replacement.is_none() && !pooled.replacement_asked.swap(true, Relaxed) {
+        // Made and warmed on the spares' thread; until it is there, this one
+        // serves on (a replacement waits for a later reset).
+        spares::replace(&pooled, kind, pooled.buffers.for_replacement());
+    }
+    let pooled = if let Some(spare) = replacement {
+        BUFFERS_WAITING.fetch_sub(u64::from(spare.recycled), Relaxed);
         // Its memory kept by the resets goes with it, on the spares' thread.
         let new = Arc::new(Pooled {
-            allocator,
+            allocator: spare.allocator,
             kind,
             home: pooled.home.clone(),
             // Unused so far, as of now (not let go idle at once).
-            state: Mutex::new(State { frame: crate::queue::presented(), ..State::default() }),
+            state: State::new(false, crate::queue::presented()),
             resets: AtomicU64::new(0),
+            buffers: Buffers::warmed(spare.recycled),
+            replacement_asked: AtomicBool::new(false),
+            replacement: Mutex::new(None),
         });
         COUNTS[ALIVE].fetch_add(1, Relaxed);
         REFRESHED.fetch_add(1, Relaxed);
@@ -349,16 +591,61 @@ fn refresh() -> bool {
 mod spares {
     use std::sync::{Arc, Condvar, Mutex};
 
-    use windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator;
+    use windows::Win32::Graphics::Direct3D12::{ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList};
 
-    use super::{KINDS, Pooled};
+    use super::{KINDS, Pooled, RECYCLED_MOST};
 
     /// New allocators kept ready, by kind.
     const READY: usize = 2;
 
+    /// A new allocator, and the command buffers the host driver keeps
+    /// recycled for it ([`warm`]).
+    pub(super) struct Spare {
+        pub(super) allocator: ID3D12CommandAllocator,
+        pub(super) recycled: u32,
+    }
+    // SAFETY: D3D12 allocators are free-threaded; a spare is used by no list
+    // until it is taken.
+    unsafe impl Send for Spare {}
+
+    /// Has the host driver keep `n` command buffers recycled for the new
+    /// `allocator`, which nothing else uses: one list opened on it `n` times
+    /// (vkd3d-proton allocates a command buffer at each open, the allocator
+    /// having none recycled, and takes it back at the list's close), then
+    /// released, and the allocator reset (which recycles them all). The
+    /// command buffers hold no commands. How many it keeps.
+    pub(super) fn warm(device: &ID3D12Device, allocator: &ID3D12CommandAllocator, kind: usize, n: u32) -> windows::core::Result<u32> {
+        let n = n.min(RECYCLED_MOST);
+        if n == 0 {
+            return Ok(0);
+        }
+        // SAFETY: an allocator no list records on; the list is closed before
+        // each reset onto it, and released before the allocator's reset.
+        unsafe {
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, KINDS[kind], allocator, None)?;
+            list.Close()?;
+            for _ in 1..n {
+                list.Reset(allocator, None)?;
+                list.Close()?;
+            }
+            drop(list);
+            allocator.Reset()?;
+        }
+        Ok(n)
+    }
+
+    /// A replacement asked for ([`replace`]): for that allocator, of a
+    /// kind, warmed to so many command buffers.
+    struct Asked {
+        pooled: std::sync::Weak<Pooled>,
+        kind: usize,
+        recycled: u32,
+    }
+
     #[derive(Default)]
     struct Work {
-        ready: [Vec<ID3D12CommandAllocator>; 2],
+        ready: [Vec<Spare>; 2],
+        asked: Vec<Asked>,
         retired: Vec<Arc<Pooled>>,
         started: bool,
     }
@@ -366,7 +653,8 @@ mod spares {
     // nothing (no lease, no thread holds it).
     unsafe impl Send for Work {}
 
-    static WORK: Mutex<Work> = Mutex::new(Work { ready: [Vec::new(), Vec::new()], retired: Vec::new(), started: false });
+    static WORK: Mutex<Work> =
+        Mutex::new(Work { ready: [Vec::new(), Vec::new()], asked: Vec::new(), retired: Vec::new(), started: false });
     static WAKE: Condvar = Condvar::new();
 
     fn work() -> std::sync::MutexGuard<'static, Work> {
@@ -374,7 +662,7 @@ mod spares {
     }
 
     /// A new allocator of `kind`, if one is ready; the thread makes another.
-    pub(super) fn take(kind: usize) -> Option<ID3D12CommandAllocator> {
+    pub(super) fn take(kind: usize) -> Option<Spare> {
         let mut w = work();
         start(&mut w);
         let got = w.ready[kind].pop();
@@ -382,16 +670,36 @@ mod spares {
         got
     }
 
-    /// Tests: `allocator` is ready for a replacement.
-    #[cfg(test)]
-    pub(super) fn ready(kind: usize, allocator: ID3D12CommandAllocator) {
-        work().ready[kind].push(allocator);
-    }
-
     /// Tests: allocators retired and not yet released.
     #[cfg(test)]
     pub(super) fn retired_waiting() -> usize {
         work().retired.len()
+    }
+
+    /// Asks for a replacement of `pooled`, of `kind`, which kept `recycled`
+    /// command buffers: made and warmed to as many on the thread ([`warm`]),
+    /// so the lists opened on it allocate none, and given to `pooled` alone
+    /// (its own next reset swaps it in; were any allocator due to take it,
+    /// the one that asked could go unreplaced, its kept memory growing:
+    /// draws14-p, 190 MB more of the PC's memory). Warmed
+    /// to that allocator's own count, not more: the buffers are in the PC's
+    /// memory on a card that shares it, which the refresh is there to keep
+    /// down (warming every spare to the most any allocator kept took 680 MB
+    /// more of it, draws13-p).
+    pub(super) fn replace(pooled: &Arc<Pooled>, kind: usize, recycled: u32) {
+        let recycled = if warming() { recycled } else { 0 };
+        let mut w = work();
+        start(&mut w);
+        w.asked.push(Asked { pooled: Arc::downgrade(pooled), kind, recycled });
+        WAKE.notify_one();
+    }
+
+    /// Whether replacements are warmed (`LARP_ALLOCATOR_WARM`, on unless
+    /// set off): off, each comes with no command buffer, as before warming,
+    /// to compare the memory both ways in one build.
+    fn warming() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| larp_core::switch::asked("LARP_ALLOCATOR_WARM").unwrap_or(true))
     }
 
     /// An allocator no lease and no thread holds, released on the thread.
@@ -415,16 +723,42 @@ mod spares {
 
     fn run() {
         loop {
-            let (retired, want) = {
+            let (retired, want, asked) = {
                 let mut w = work();
-                while w.retired.is_empty() && w.ready.iter().all(|r| r.len() >= READY) {
+                while w.retired.is_empty() && w.asked.is_empty() && w.ready.iter().all(|r| r.len() >= READY) {
                     w = WAKE.wait(w).unwrap_or_else(|e| e.into_inner());
                 }
                 let want: Vec<usize> = (0..2).filter(|&k| w.ready[k].len() < READY).collect();
-                (std::mem::take(&mut w.retired), want)
+                (std::mem::take(&mut w.retired), want, std::mem::take(&mut w.asked))
             };
             // Released here, with no lock held.
             drop(retired);
+            for Asked { pooled, kind, recycled } in asked {
+                let Some(host) = crate::host::host() else { continue };
+                if pooled.strong_count() == 0 {
+                    continue;
+                }
+                crate::made::at(if kind == super::COPY { "copy command allocator" } else { "command allocator" }, 0);
+                // SAFETY: plain object creation.
+                let made = unsafe { host.device.CreateCommandAllocator::<ID3D12CommandAllocator>(KINDS[kind]) }
+                    .and_then(|a| warm(&host.device, &a, kind, recycled).map(|recycled| Spare { allocator: a, recycled }));
+                match made {
+                    Ok(spare) => {
+                        // (Released here at once if its allocator went meanwhile.)
+                        if let Some(pooled) = pooled.upgrade() {
+                            super::BUFFERS_WAITING.fetch_add(u64::from(spare.recycled), std::sync::atomic::Ordering::Relaxed);
+                            *pooled.replacement.lock().unwrap_or_else(|e| e.into_inner()) = Some(spare);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "command allocators: a replacement could not be made; the old one stays");
+                        // Asked again at its next reset.
+                        if let Some(pooled) = pooled.upgrade() {
+                            pooled.replacement_asked.store(false, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
             for kind in want {
                 let Some(host) = crate::host::host() else {
                     // No host device (yet): ready ones come from elsewhere.
@@ -434,7 +768,7 @@ mod spares {
                 crate::made::at(if kind == super::COPY { "copy command allocator" } else { "command allocator" }, 0);
                 // SAFETY: plain object creation.
                 match unsafe { host.device.CreateCommandAllocator::<ID3D12CommandAllocator>(KINDS[kind]) } {
-                    Ok(a) => work().ready[kind].push(a),
+                    Ok(a) => work().ready[kind].push(Spare { allocator: a, recycled: 0 }),
                     Err(e) => {
                         tracing::warn!(error = %e, "command allocators: a spare could not be made; refreshing pauses");
                         std::thread::sleep(std::time::Duration::from_secs(5));
@@ -464,6 +798,86 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use super::{COPY, DIRECT, HOME_MOST, Home, drain_preserving_capacity, home_keeps};
+
+    /// As vkd3d-proton recycles them: a new allocator allocates for every
+    /// list; after a reset only lists past the most it has had open in a
+    /// cycle allocate; it keeps at most 256.
+    #[test]
+    fn lists_allocate_command_buffers_only_past_those_recycled() {
+        let b = super::Buffers::default();
+        let open = |n: u32| (0..n).filter(|_| b.opening()).count();
+        assert_eq!(open(3), 3, "a new allocator has none");
+        b.reset();
+        assert_eq!(open(2), 0);
+        b.reset();
+        assert_eq!(open(3), 0, "the unused one was kept");
+        assert_eq!(open(2), 2);
+        b.reset();
+        assert_eq!(open(5), 0);
+        assert_eq!(open(300), 300);
+        b.reset();
+        assert_eq!(open(256), 0);
+        assert_eq!(open(1), 1, "at most 256 kept");
+    }
+
+    /// A replacement is warmed to what its allocator used itself, so a count
+    /// once reached is not passed on from one replacement to the next.
+    #[test]
+    fn an_allocator_counts_its_own_use_apart_from_what_it_was_warmed_with() {
+        let b = super::Buffers::warmed(50);
+        let open = |n: u32| (0..n).filter(|_| b.opening()).count();
+        assert_eq!(b.held(), 50);
+        assert_eq!(open(5), 0, "warmed: no allocation");
+        b.reset();
+        assert_eq!(open(8), 0);
+        b.reset();
+        assert_eq!(b.used_most.load(Relaxed), 8, "its own most, not the 50 it was warmed with");
+        assert_eq!(b.held(), 50, "the host driver still keeps the 50");
+        assert_eq!(open(60), 10);
+        assert_eq!(b.held(), 60);
+        b.reset();
+        assert_eq!(b.used_most.load(Relaxed), 60);
+        let c = super::Buffers::default();
+        (0..300).for_each(|_| {
+            c.opening();
+        });
+        assert_eq!(c.held(), 300);
+        c.reset();
+        assert_eq!(c.held(), super::RECYCLED_MOST, "the host driver frees those past its most");
+    }
+
+    /// A burst of lists (as at a load) in one allocator's life warms its
+    /// replacement once; the replacement, used as usual, passes on its own
+    /// use, not the burst (before, each replacement passed on the count it
+    /// was warmed with, and the burst stayed in every generation).
+    #[test]
+    fn a_burst_of_lists_does_not_pass_from_replacement_to_replacement() {
+        const BURST: u32 = 120;
+        const USUAL: u32 = 6;
+        // One allocator's life: `cycles` resets of `opens(n)` lists each.
+        let life = |warmed: u32, opens: &dyn Fn(u64) -> u32| {
+            let b = super::Buffers::warmed(warmed);
+            let mut allocated = 0;
+            for n in 0..super::REFRESH_AFTER {
+                allocated += (0..opens(n)).filter(|_| b.opening()).count();
+                b.reset();
+            }
+            (b.for_replacement(), allocated, b.held())
+        };
+        let (first, allocated, held) = life(0, &|n| if n == 3 { BURST } else { USUAL });
+        assert_eq!(first, BURST, "the burst in its life warms its replacement");
+        assert_eq!(allocated, BURST as usize);
+        assert_eq!(held, BURST);
+        let (second, allocated, held) = life(first, &|_| USUAL);
+        assert_eq!(allocated, 0, "warmed: no list allocates");
+        assert_eq!(held, BURST, "it holds what it was warmed with");
+        assert_eq!(second, USUAL, "it passes on its own use");
+        let (third, allocated, held) = life(second, &|_| USUAL);
+        assert_eq!((third, allocated, held), (USUAL, 0, USUAL), "the burst is gone a generation on");
+        // A burst past vkd3d's most warms to its most.
+        let (most, ..) = life(0, &|_| 1000);
+        assert_eq!(most, super::RECYCLED_MOST);
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -501,6 +915,256 @@ mod tests {
         assert_eq!(free_count.load(Relaxed), 0);
     }
 
+    /// A device, and its allocators and lists of the direct kind, kept in
+    /// [`Pooled`]s of `home` as [`super::take`] makes them.
+    struct Device {
+        device: windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    }
+
+    impl Device {
+        fn new() -> Self {
+            use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+            use windows::Win32::Graphics::Direct3D12::D3D12CreateDevice;
+            let mut device = None;
+            // SAFETY: plain device creation on the default adapter.
+            unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice");
+            Self { device: device.expect("a device") }
+        }
+
+        /// A new allocator in a thread's hands (`taken`), whose pool is `home`.
+        fn pooled(&self, home: &Arc<Home<Arc<super::Pooled>>>) -> Arc<super::Pooled> {
+            // SAFETY: plain object creation.
+            let allocator = unsafe { self.device.CreateCommandAllocator(super::KINDS[DIRECT]) }.expect("an allocator");
+            super::COUNTS[super::ALIVE].fetch_add(1, Relaxed);
+            Arc::new(super::Pooled {
+                allocator,
+                kind: DIRECT,
+                home: Arc::downgrade(home),
+                state: super::State::new(true, 0),
+                resets: std::sync::atomic::AtomicU64::new(0),
+                buffers: super::Buffers::default(),
+                replacement_asked: std::sync::atomic::AtomicBool::new(false),
+                replacement: std::sync::Mutex::new(None),
+            })
+        }
+
+        /// A closed list.
+        fn list(&self, on: &super::Pooled) -> windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList {
+            use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
+            // SAFETY: plain object creation on an allocator no list records on.
+            let list: ID3D12GraphicsCommandList =
+                unsafe { self.device.CreateCommandList(0, super::KINDS[DIRECT], &on.allocator, None) }.expect("a list");
+            // SAFETY: the list is recording.
+            unsafe { list.Close() }.expect("closed");
+            list
+        }
+    }
+
+    /// Opens `list` on `pooled` as [`super::open_with`] does: the lease.
+    fn open(pooled: &Arc<super::Pooled>, list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList) -> super::Lease {
+        assert!(super::claim(pooled, 0), "no list records on it");
+        let lease = super::Lease { pooled: pooled.clone(), recording: std::sync::atomic::AtomicBool::new(true) };
+        // SAFETY: a closed list, onto an allocator no other list records on.
+        unsafe { list.Reset(&lease.pooled.allocator, None) }.expect("the list's reset");
+        lease
+    }
+
+    /// Waits until the jobs asked so far have run.
+    fn jobs_done() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::releaser::run_soon(move || tx.send(()).unwrap());
+        rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the jobs ran");
+    }
+
+    /// An allocator let go while its reset is still to run is in no pool: a
+    /// list opened meanwhile takes another ready one if its thread's pool has
+    /// one, and otherwise has the pending reset run on its own thread first
+    /// (it does not wait for the jobs thread, nor make a new allocator); the
+    /// allocator is reset once, and takes lists again.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_list_opened_while_a_reset_is_pending_takes_a_ready_allocator_or_resets_it_first() {
+        let d = Device::new();
+        let home = Arc::new(Home::new());
+        let held = super::HELD_AT_FREE.load(Relaxed);
+        assert!(super::kept(DIRECT, &home).is_none(), "none kept, none pending: a new one is made");
+        let first = d.pooled(&home);
+        let list = d.list(&first);
+        let lease = open(&first, &list);
+        // SAFETY: the list is recording.
+        unsafe { list.Close() }.expect("closed");
+        lease.closed();
+        // The jobs thread is kept busy, so the reset stays pending.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        crate::releaser::run_soon(move || {
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(30));
+        });
+        // The frame moves on (as `Taken::let_go`), then the lease comes back.
+        let mut taken = super::Taken { frame: 0, by_kind: [vec![first.clone()], Vec::new()], home: None };
+        taken.let_go();
+        drop(lease);
+        assert_eq!(first.resets.load(Relaxed), 0, "pending");
+        // A ready one in the pool is taken, the pending one left alone.
+        let other = d.pooled(&home);
+        other.state.set_taken(false);
+        assert!(home.keep(DIRECT, other.clone(), false, &AtomicUsize::new(0)).is_none());
+        let got = super::kept(DIRECT, &home).expect("the ready one");
+        assert!(Arc::ptr_eq(&got, &other));
+        assert_eq!(first.resets.load(Relaxed), 0, "still pending");
+        got.state.set_taken(true);
+        let lease = open(&got, &list);
+        // SAFETY: the list is recording.
+        unsafe { list.Close() }.expect("closed");
+        lease.closed();
+        drop(lease);
+        // With none ready, the pending one is reset here and taken.
+        let back = super::kept(DIRECT, &home).expect("the pending one, reset");
+        assert!(Arc::ptr_eq(&back, &first));
+        assert_eq!(first.resets.load(Relaxed), 1, "reset once");
+        back.state.set_taken(true);
+        let lease = open(&back, &list);
+        // SAFETY: the list is recording.
+        unsafe { list.Close() }.expect("closed");
+        lease.closed();
+        go.send(()).unwrap();
+        jobs_done();
+        assert_eq!(first.resets.load(Relaxed), 1, "the job found nothing left to reset");
+        assert_eq!(super::HELD_AT_FREE.load(Relaxed), held);
+        drop(lease);
+    }
+
+
+    /// Lists recorded on a thread's allocators while their leases come back
+    /// on other threads and the frame turns: no reset runs while a list is
+    /// recording on, or a thread holds, the allocator (vkd3d's Reset would
+    /// fail on a recording list; `free` counts one held), and each allocator
+    /// is back in its pool only after its reset.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn resets_off_the_thread_never_meet_a_recording_list() {
+        const ROUNDS: usize = 3000;
+        let d = Device::new();
+        let home = Arc::new(Home::new());
+        let held = super::HELD_AT_FREE.load(Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel::<super::Lease>();
+        // Leases come back on other threads, a little later.
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        let threads: Vec<_> = (0..3)
+            .map(|i| {
+                let rx = rx.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        let lease = rx.lock().unwrap().recv();
+                        let Ok(lease) = lease else { return };
+                        for _ in 0..(i * 200) {
+                            std::hint::spin_loop();
+                        }
+                        drop(lease);
+                    }
+                })
+            })
+            .collect();
+        let mut taken = super::Taken { frame: 0, by_kind: [Vec::new(), Vec::new()], home: None };
+        let lists: Vec<_> = {
+            let p = d.pooled(&home);
+            let l = (0..4).map(|_| d.list(&p)).collect();
+            taken.by_kind[DIRECT].push(p);
+            l
+        };
+        let mut made = 1;
+        for round in 0..ROUNDS {
+            if round % 5 == 4 {
+                // The frame turns: every allocator of the thread let go.
+                taken.let_go();
+            }
+            let list = &lists[round % lists.len()];
+            // As `open_with`: one of the thread's, its pool's, or a new one.
+            let p = if let Some(p) = taken.by_kind[DIRECT].iter().find(|p| p.state.now() & super::RECORDING == 0).cloned() {
+                p
+            } else {
+                let p = match super::kept(DIRECT, &home) {
+                    Some(p) => {
+                        assert!(p.resets.load(Relaxed) > 0, "pooled only after its reset");
+                        p.state.set_taken(true);
+                        p
+                    }
+                    None => {
+                        made += 1;
+                        d.pooled(&home)
+                    }
+                };
+                taken.by_kind[DIRECT].push(p.clone());
+                p
+            };
+            let lease = open(&p, list);
+            // SAFETY: the list is recording.
+            unsafe {
+                list.Close().expect("closed");
+            }
+            lease.closed();
+            tx.send(lease).unwrap();
+        }
+        drop(tx);
+        for t in threads {
+            t.join().unwrap();
+        }
+        taken.let_go();
+        jobs_done();
+        assert_eq!(super::HELD_AT_FREE.load(Relaxed), held, "no allocator reset while held");
+        assert!(made < ROUNDS / 10, "allocators came back to the pool and were taken again ({made} made)");
+    }
+
+    /// A spare warmed to `n` takes `n` lists without the host driver
+    /// allocating a command buffer: each open onto it is as quick as one onto
+    /// a reset allocator's recycled buffers, where opens onto a new
+    /// allocator allocate. (Opens timed; medians compared.)
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_warmed_spare_takes_its_lists_on_recycled_command_buffers() {
+        const N: u32 = 12;
+        let d = Device::new();
+        let make = || -> windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator {
+            // SAFETY: plain object creation.
+            unsafe { d.device.CreateCommandAllocator(super::KINDS[DIRECT]) }.expect("an allocator")
+        };
+        let home = Arc::new(Home::new());
+        let lists: Vec<_> = {
+            let p = d.pooled(&home);
+            (0..N).map(|_| d.list(&p)).collect()
+        };
+        // Times N opens onto `a`, one list after another closed.
+        let opens = |a: &windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator| {
+            let mut t: Vec<u128> = lists
+                .iter()
+                .map(|l| {
+                    let began = std::time::Instant::now();
+                    // SAFETY: a closed list onto an allocator no list records on.
+                    unsafe { l.Reset(a, None) }.expect("reset");
+                    let took = began.elapsed().as_nanos();
+                    // SAFETY: the list is recording.
+                    unsafe { l.Close() }.expect("closed");
+                    took
+                })
+                .collect();
+            t.sort_unstable();
+            t[t.len() / 2]
+        };
+        let fresh = opens(&make());
+        let warmed = make();
+        assert_eq!(super::spares::warm(&d.device, &warmed, DIRECT, N).expect("warmed"), N);
+        let onto_warmed = opens(&warmed);
+        let recycled = make();
+        let _ = opens(&recycled);
+        // SAFETY: no list records on it, none is submitted.
+        unsafe { recycled.Reset() }.expect("reset");
+        let onto_recycled = opens(&recycled);
+        eprintln!("median open: new allocator {fresh} ns, warmed {onto_warmed} ns, reset {onto_recycled} ns");
+        assert!(onto_warmed * 2 < fresh, "a warmed spare allocates no command buffers ({onto_warmed} against {fresh} ns)");
+        assert!(onto_warmed < onto_recycled * 3, "as quick as recycled ones ({onto_warmed} against {onto_recycled} ns)");
+        assert_eq!(super::spares::warm(&d.device, &make(), DIRECT, 0).expect("none"), 0);
+        assert_eq!(super::spares::warm(&d.device, &make(), DIRECT, 1000).expect("capped"), super::RECYCLED_MOST);
+    }
+
     /// A real device (vkd3d-proton under Wine): an allocator reset
     /// `REFRESH_AFTER` times is replaced by a ready one at its next reset and
     /// released on the spares' thread; one unused `IDLE_FRAMES` frames at the
@@ -530,15 +1194,17 @@ mod tests {
                 allocator: make(),
                 kind: DIRECT,
                 home: Arc::downgrade(&home),
-                state: Mutex::new(State { frame, ..State::default() }),
+                state: State::new(false, frame),
                 resets: AtomicU64::new(0),
+                buffers: super::Buffers::default(),
+                replacement_asked: std::sync::atomic::AtomicBool::new(false),
+                replacement: Mutex::new(None),
             })
         };
         let first = pooled(0);
         let first_raw = first.allocator.clone();
         let spare = make();
         let spare_raw = spare.clone();
-        spares::ready(DIRECT, spare);
         let refreshed = REFRESHED.load(Relaxed);
         free(first);
         for _ in 1..REFRESH_AFTER {
@@ -546,8 +1212,27 @@ mod tests {
             assert_eq!(p.allocator, first_raw, "kept until {REFRESH_AFTER} resets");
             free(p);
         }
+        // At reset REFRESH_AFTER with no replacement made for it, it stays,
+        // and one is asked for (once).
         let p = home.pop(DIRECT, &FREE_COUNT).expect("back in its pool");
-        assert_eq!(p.allocator, spare_raw, "replaced by the ready one at reset {REFRESH_AFTER}");
+        assert_eq!(p.allocator, first_raw, "kept while no replacement is there");
+        assert!(p.replacement_asked.load(Relaxed), "a replacement asked for");
+        // The one made for it, warmed: it replaces it at the next reset.
+        *p.replacement.lock().unwrap() = Some(spares::Spare { allocator: spare, recycled: 3 });
+        // Another allocator due is not given it: it stays and asks for its own.
+        let q = pooled(0);
+        q.resets.store(REFRESH_AFTER, Relaxed);
+        let q_raw = q.allocator.clone();
+        free(q);
+        let q = home.pop(DIRECT, &FREE_COUNT).expect("back in its pool");
+        assert_eq!(q.allocator, q_raw, "not replaced by another's replacement");
+        assert!(q.replacement_asked.load(Relaxed));
+        assert!(p.replacement.lock().unwrap().is_some(), "still there for the one it was made for");
+        drop(q);
+        free(p);
+        let p = home.pop(DIRECT, &FREE_COUNT).expect("back in its pool");
+        assert_eq!(p.allocator, spare_raw, "replaced by the one made for it");
+        assert_eq!(p.buffers.recycled.load(Relaxed), 3, "its command buffers counted as recycled");
         assert_eq!(REFRESHED.load(Relaxed), refreshed + 1);
         assert_eq!(p.resets.load(Relaxed), 0);
         drop(first_raw);
@@ -578,7 +1263,7 @@ mod tests {
     fn lock_frame(home: &Home<Arc<super::Pooled>>, frame: u64) {
         let by_kind = home.by_kind.lock().unwrap();
         for p in &by_kind[DIRECT] {
-            super::lock(p).frame = frame;
+            p.state.frame.store(frame, Relaxed);
         }
     }
 
@@ -660,11 +1345,8 @@ impl Taken {
     fn let_go(&mut self) {
         for kind in &mut self.by_kind {
             drain_preserving_capacity(kind, |pooled| {
-                let mut state = lock(&pooled);
-                state.taken = false;
-                if state.leases == 0 {
-                    drop(state);
-                    free(pooled);
+                if pooled.state.let_go() {
+                    free_later(pooled);
                 }
             });
         }
@@ -727,20 +1409,24 @@ fn open_with<T>(
     };
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
-    let made = with(&lease.pooled.allocator)?;
+    let made = {
+        // The host driver's part, apart by whether it allocates a command buffer.
+        let _place = crate::submitzones::enter(if lease.pooled.buffers.opening() {
+            crate::submitzones::Place::OpenAllocating
+        } else {
+            crate::submitzones::Place::OpenRecycled
+        });
+        with(&lease.pooled.allocator)?
+    };
     Ok((lease, made))
 }
 
 /// Claims `pooled` for a list to record on, if none is recording on it.
 fn claim(pooled: &Pooled, frame: u64) -> bool {
-    let mut state = lock(pooled);
-    if state.recording {
+    if !pooled.state.claim() {
         return false;
     }
-    state.recording = true;
-    state.leases += 1;
-    if state.frame != frame {
-        state.frame = frame;
+    if pooled.state.frame.swap(frame, Relaxed) != frame {
         COUNTS[USED].fetch_add(1, Relaxed);
     }
     true
@@ -749,7 +1435,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept in this thread's [`Home`] pool or made,
 /// taken by a thread (`taken`) or by one list alone.
 fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> windows::core::Result<Arc<Pooled>> {
-    let kept = home.and_then(|h| h.pop(kind, &FREE_COUNT));
+    let kept = home.and_then(|h| kept(kind, h));
     if let Some(h) = home
         && refresh()
     {
@@ -758,23 +1444,33 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
     let pooled = match kept {
         Some(p) => p,
         None => {
-            let Some(host) = crate::host::host() else {
-                return Err(windows::core::Error::empty());
+            // One the spares' thread made ahead (making one takes
+            // milliseconds), or made here.
+            let (allocator, recycled) = match spares::take(kind) {
+                Some(spare) => (spare.allocator, spare.recycled),
+                None => {
+                    let Some(host) = crate::host::host() else {
+                        return Err(windows::core::Error::empty());
+                    };
+                    crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+                    // SAFETY: plain object creation.
+                    (unsafe { host.device.CreateCommandAllocator::<ID3D12CommandAllocator>(KINDS[kind]) }?, 0)
+                }
             };
-            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
-            // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
             Arc::new(Pooled {
                 allocator,
                 kind,
                 home: home.map(Arc::downgrade).unwrap_or_default(),
-                state: Mutex::default(),
+                state: State::default(),
                 resets: AtomicU64::new(0),
+                buffers: Buffers::warmed(recycled),
+                replacement_asked: AtomicBool::new(false),
+                replacement: Mutex::new(None),
             })
         }
     };
-    lock(&pooled).taken = taken;
+    pooled.state.set_taken(taken);
     Ok(pooled)
 }
 
@@ -869,9 +1565,66 @@ pub(crate) fn line() -> String {
         return String::new();
     }
     format!(
-        "; command allocators (LARP_ALLOCATOR_REFRESH): {} alive, {} replaced and {} let go idle since the start",
+        "; command allocators (LARP_ALLOCATOR_REFRESH): {} alive, {} replaced and {} let go idle since the start, \
+         holding {} command buffers, {} more in replacements not yet swapped in",
         COUNTS[ALIVE].load(Relaxed),
         REFRESHED.load(Relaxed),
-        IDLE_GONE.load(Relaxed)
+        IDLE_GONE.load(Relaxed),
+        BUFFERS_HELD.load(Relaxed),
+        BUFFERS_WAITING.load(Relaxed)
     )
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::{LEASES, RECORDING, State, BY_THREAD};
+
+    #[test]
+    fn a_claim_takes_a_lease_and_waits_for_the_close() {
+        let s = State::new(true, 0);
+        assert!(s.claim());
+        assert!(!s.claim(), "one list records on it at a time");
+        s.closed();
+        assert!(s.claim(), "closed, it takes another list");
+        assert_eq!(s.now() & LEASES, 2);
+        assert!(!s.returned(true), "a lease is still out");
+        assert!(!s.returned(false), "taken by its thread");
+        assert_eq!(s.now(), BY_THREAD);
+        assert!(s.let_go(), "no lease out: let go");
+        assert_eq!(s.now(), 0);
+    }
+
+    #[test]
+    fn the_last_lease_lets_go_of_one_no_thread_holds() {
+        let s = State::new(true, 0);
+        assert!(s.claim());
+        assert!(!s.let_go(), "a lease is out");
+        assert_eq!(s.now(), RECORDING | 1);
+        assert!(s.returned(true));
+        assert_eq!(s.now(), 0);
+    }
+
+    #[test]
+    fn a_lease_coming_back_while_its_thread_lets_go_frees_once() {
+        for _ in 0..2000 {
+            let s = State::new(true, 0);
+            assert!(s.claim());
+            s.closed();
+            let frees = std::sync::atomic::AtomicU32::new(0);
+            std::thread::scope(|t| {
+                t.spawn(|| {
+                    if s.returned(false) {
+                        frees.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+                t.spawn(|| {
+                    if s.let_go() {
+                        frees.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            });
+            assert_eq!(frees.into_inner(), 1);
+            assert_eq!(s.now(), 0);
+        }
+    }
 }

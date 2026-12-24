@@ -90,7 +90,7 @@ impl TitleTexture {
             D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
         );
         // Both textures have identical descriptions and outlive the synchronous submission.
-        unsafe { list.list.CopyResource(&self.1.texture, &src.1.texture) };
+        unsafe { list.list().CopyResource(&self.1.texture, &src.1.texture) };
     }
 }
 
@@ -275,7 +275,7 @@ fn generated_copyback_scopes_on_hardware() {
     read.uses(plain.guest(), &plain.1, target);
     let rtv = host.rtv(0, Some(&plain.1.texture), None);
     unsafe {
-        read.list
+        read.list()
             .ClearRenderTargetView(rtv, &[1.0, 0.0, 0.0, 1.0], None)
     };
     title_transition(&read, plain.guest() as usize, u32::MAX, target, 0);
@@ -341,14 +341,14 @@ fn read_twin_texel(host: &Host, depth: &TitleTexture) -> u32 {
     // Only the native twin is named in this separate submission. Return it to its resting state.
     unsafe {
         probe
-            .list
+            .list()
             .ResourceBarrier(&[transition(texture, rest, source)])
     };
-    let (buffer, _) = crate::capture::read_back(&host.device, &probe.list, texture)
+    let (buffer, _) = crate::capture::read_back(&host.device, &probe.list(), texture)
         .expect("copy twin to readback");
     unsafe {
         probe
-            .list
+            .list()
             .ResourceBarrier(&[transition(texture, source, rest)])
     };
     probe.defer_read_back(buffer, texel.as_mut_ptr(), [4, 1, 4]);
@@ -395,7 +395,7 @@ fn terminal_depth_uav_twin_copy_on_hardware() {
         };
         let dsv = host.dsv(&depth.1.texture, Some(&view));
         unsafe {
-            list.list
+            list.list()
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, CLEAR, 0, None)
         };
 
@@ -774,7 +774,7 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
         list.mark_title();
         title_barrier(&list, first.entry(NOTHING, TARGET, DISCARD));
         let rtv = host.rtv(0, Some(&first.1.texture), None);
-        unsafe { list.list.ClearRenderTargetView(rtv, &[0.75; 4], None) };
+        unsafe { list.list().ClearRenderTargetView(rtv, &[0.75; 4], None) };
         // One is let go and the other taken into use in one call, with no
         // wait for the first's draws but its own.
         title_barriers(
@@ -814,10 +814,10 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
             },
         };
         // Both are borrowed, and outlive the synchronous submission.
-        unsafe { list.list.CopyTextureRegion(&at, 0, 0, 0, &from, None) };
+        unsafe { list.list().CopyTextureRegion(&at, 0, 0, 0, &from, None) };
         title_barrier(&list, second.entry(COPY_TO, COPY_FROM, 0));
         let (buffer, placed) =
-            crate::capture::read_back(&host.device, &list.list, &second.1.texture).unwrap();
+            crate::capture::read_back(&host.device, &list.list(), &second.1.texture).unwrap();
         let shape = placed.Footprint;
         let rows = (shape.Height * shape.Depth) as usize;
         let (row, pitch) = (shape.Width as usize * 8, shape.RowPitch as usize);
@@ -923,7 +923,7 @@ fn pooled_zero_clears() {
     list.mark_title();
     title_barrier(&list, plain.entry(NOTHING, TARGET, DISCARD));
     let rtv = host.rtv(0, Some(&plain.1.texture), None);
-    unsafe { list.list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
+    unsafe { list.list().ClearRenderTargetView(rtv, &[0.0; 4], None) };
     list.close();
     host.execute(&[&list]);
     assert_eq!(
@@ -992,13 +992,13 @@ fn pooled_zero_clears() {
     list.mark_title();
     title_barrier(&list, texture.entry(NOTHING, TARGET, DISCARD));
     let rtv = host.rtv(0, Some(&texture.1.texture), None);
-    unsafe { list.list.ClearRenderTargetView(rtv, &colour, None) };
+    unsafe { list.list().ClearRenderTargetView(rtv, &colour, None) };
     assert_eq!(
         said(),
         [],
         "the title's clear value is the one the texture has"
     );
-    unsafe { list.list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
+    unsafe { list.list().ClearRenderTargetView(rtv, &[0.0; 4], None) };
     assert_eq!(
         said(),
         [MISMATCH],
@@ -1113,7 +1113,7 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     list.mark_title();
     title_barrier(&list, live.entry(NOTHING, TARGET, 1));
     let rtv = host.rtv(0, Some(&live.1.texture), None);
-    unsafe { list.list.ClearRenderTargetView(rtv, &[1.0; 4], None) };
+    unsafe { list.list().ClearRenderTargetView(rtv, &[1.0; 4], None) };
     title_barrier(&list, live.entry(TARGET, COPY_FROM, 0));
     list.close();
     host.execute(&[&list]);
@@ -1131,7 +1131,7 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     let mut list = host.new_list().unwrap();
     list.mark_title();
     let (buffer, placed) =
-        crate::capture::read_back(&host.device, &list.list, &live.1.texture).unwrap();
+        crate::capture::read_back(&host.device, &list.list(), &live.1.texture).unwrap();
     let shape = placed.Footprint;
     let (row, rows) = (shape.Width as usize * 8, shape.Height as usize);
     let mut texels = vec![0u16; row / 2 * rows];

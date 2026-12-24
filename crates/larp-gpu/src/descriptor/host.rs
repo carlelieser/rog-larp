@@ -1959,18 +1959,6 @@ impl HostHeap {
         write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
     }
 
-    /// The shift in bytes currently recorded for host slot `slot` in this
-    /// heap's shift table (0 for non-raw views, out-of-range slots, or heaps
-    /// without a shift table; 0, 4, 8 or 12 for raw buffer views;
-    /// `SHIFT_STRUCTURE` for acceleration-structure views).
-    #[inline]
-    pub(crate) fn shift_of(&self, slot: u32) -> u32 {
-        self.shifts
-            .as_ref()
-            .and_then(|s| s.1.held.get(slot as usize))
-            .map_or(0, |h| u32::from(h.load(std::sync::atomic::Ordering::Acquire)))
-    }
-
     /// Host slot `index` now holds a view with stride/kind word `stride_val`
     /// (`larp_shader::emit::SLOT_STRIDES`), written outside the title's view writes:
     /// kept with [`table_atomics`] only ([`write_stride`]).
@@ -2352,6 +2340,15 @@ impl HostHeap {
         {
             return;
         }
+        // A buffer view written over a slot that holds one already: the
+        // slot is among `buffers` (its bit is set and cleared only here,
+        // with the set, and every caller holds the slot's making stripe, so
+        // no other change of this slot's place runs meanwhile), and only
+        // the change is noted.
+        if stride.is_some() && self.is_buffer_bit(index) {
+            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            return;
+        }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
             if let Some(w) = self.is_buffer.get(word) {
@@ -2481,10 +2478,19 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            use windows::core::Interface;
+            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let same = matches!((&*kept, &resource), (Some(k), Some(r)) if k.as_raw() == r.as_raw());
+            let old = std::mem::replace(&mut *kept, resource);
+            drop(kept);
             // A running submission may still read the old resource through
-            // this slot.
-            if let Some(old) = old {
+            // this slot. The same resource made again in it is still held
+            // by the slot: its old reference goes here, with no retirement
+            // (a pass through the submission window's locks and, with a
+            // submission running, an allocation, for nothing let go).
+            if let Some(old) = old
+                && !same
+            {
                 crate::host::retire_reference(old);
             }
         }
@@ -5051,6 +5057,7 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
+#[cfg(test)]
 fn fits(texture: &ID3D12Resource, format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
     // SAFETY: a live resource.
     fits_desc(&unsafe { texture.GetDesc() }, format, unordered, casts)
@@ -5438,11 +5445,13 @@ fn make_with(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
+                // Its description as made, both checks from it.
+                let made = copy.desc();
+                if !fits_desc(&made, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
                     return None;
                 }
                 if let Some(d) = &desc
-                    && !in_texture(texture, &view_words(d), 4, false)
+                    && !in_texture_desc(&made, &view_words(d), 4, false)
                 {
                     return None;
                 }
@@ -5505,11 +5514,14 @@ fn make_with(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
+            // One description of the texture (or its twin) for both checks.
+            // SAFETY: a live resource.
+            let made = unsafe { texture.GetDesc() };
+            if !fits_desc(&made, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
                 return None;
             }
             if let Some(d) = &desc
-                && !in_texture(texture, &view_words(d), 2, true)
+                && !in_texture_desc(&made, &view_words(d), 2, true)
             {
                 return None;
             }
@@ -5755,8 +5767,7 @@ pub(crate) fn texture_size(view: &View) -> Option<[u32; 2]> {
         // (A resource description's dimension, width and height.)
         View::Placed(false, resource, _) if resource[0] == TEXTURE_2D => Some([resource[4], resource[6]]),
         View::Shader(resource, _) => {
-            // SAFETY: a live resource.
-            let desc = unsafe { crate::resource::host_resource(*resource as crate::object::This)?.GetDesc() };
+            let desc = crate::resource::host_copy_desc(*resource as crate::object::This)?;
             (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D).then_some([desc.Width as u32, desc.Height])
         }
         _ => None,
@@ -7660,14 +7671,13 @@ mod tests {
             },
             |old| {
                 assert!(SHADER_HEAPS.try_write().is_ok(), "retirement still holds the registry");
-                if retired.is_empty() {
-                    // Even the last slot is reusable before the first retirement.
-                    let mut slots = next_a.try_lock().expect("released allocator lock");
-                    assert_eq!(free_run(&slots.1, 2, 1), Some(2));
-                    slots.1[2] = true;
-                    assert_eq!(kept_a[2].try_lock().unwrap().replace(99), None);
-                }
-                retired.push(old);
+                assert!(retired.is_empty(), "all of the batch retired at once");
+                // Even the last slot is reusable before the retirement.
+                let mut slots = next_a.try_lock().expect("released allocator lock");
+                assert_eq!(free_run(&slots.1, 2, 1), Some(2));
+                slots.1[2] = true;
+                assert_eq!(kept_a[2].try_lock().unwrap().replace(99), None);
+                retired.extend(old);
             },
         );
         assert_eq!(lookups, [ka, kb, ka, ka], "only adjacent ranges share a lookup");
@@ -7772,8 +7782,18 @@ mod tests {
     #[test]
     #[ignore = "requires D3D12 with the debug layer (Graphics Tools); run alone"]
     fn sampler_heaps_null_fill_their_title_slots_without_validation_messages() {
-        // SAFETY: set before the host is made, on the one test thread that uses it.
-        unsafe { std::env::set_var("LARP_D3D12_DEBUG", "1") };
+        // In a process of its own with the layer on: setting the switch in
+        // this one would reach the processes other tests start meanwhile
+        // (`crate::host::alone_in_process`), which then ask for the layer.
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "sampler_heaps_null_fill_their_title_slots_without_validation_messages",
+            &[("LARP_D3D12_DEBUG", "1")],
+            sampler_heaps_null_fill_body,
+        );
+    }
+
+    fn sampler_heaps_null_fill_body() {
         let host = host().expect("a D3D12 host");
         let _ = host.log_messages();
         for count in [128, SAMPLERS, 0] {

@@ -128,6 +128,25 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_TIMES"))
 }
 
+/// Whether the layer's own CPU times are taken (`crate::framewaits`,
+/// `crate::submitzones`): with `LARP_CARD_TIMES`, or alone with
+/// `LARP_CPU_TIMES` ([`cpu_only`]).
+#[inline(always)]
+pub(crate) fn cpu_times() -> bool {
+    times() || cpu_only()
+}
+
+/// `LARP_CPU_TIMES` without `LARP_CARD_TIMES`: the layer's CPU times with
+/// no timestamps in the lists. A timestamp in a list costs the host driver
+/// work at the list's close (vkd3d-proton records a command buffer of its
+/// own there to reset the list's queries) and at its submission, which
+/// would be counted in the very calls these times measure. Their report
+/// then comes with the frame-rate line.
+pub(crate) fn cpu_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !times() && larp_core::switch::on("LARP_CPU_TIMES"))
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 pub fn on() -> bool {
@@ -344,7 +363,7 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+        marked(&list.list(), &list.zones, key, scope, name());
     }
 }
 
@@ -392,7 +411,7 @@ pub(crate) fn close(list: &HostList) {
     if !on() {
         return;
     }
-    close_on(&list.list, &list.zones);
+    close_on(&list.list(), &list.zones);
 }
 
 /// [`close`] of `list`, whose marks are `zones`.

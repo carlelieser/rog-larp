@@ -1554,7 +1554,7 @@ pub(crate) fn record(list: &HostList, work: &Work) -> bool {
         ][which]
             .into()
     });
-    let l = &list.list;
+    let l = &list.list();
     let surface = match work {
         Work::Sky { surface, .. } => {
             // SAFETY: a live resource.
@@ -1725,7 +1725,7 @@ pub(crate) fn record_haze(list: &HostList, haze: &Haze) -> bool {
     words[5] = TAN_Y.to_bits();
     words[6] = (placed >> 32) as u32;
     words[7] = placed as u32;
-    let l = &list.list;
+    let l = &list.list();
     // SAFETY: as in [`record`]: the volumes are in the state the title's
     // program wrote them in.
     unsafe {
@@ -1940,7 +1940,7 @@ mod tests {
                 Anonymous: Default::default(),
             };
             let (to, from) = if up { (&image, &at) } else { (&at, &image) };
-            list.list.CopyTextureRegion(to, 0, 0, 0, from, None);
+            list.list().CopyTextureRegion(to, 0, 0, 0, from, None);
         }
     }
 
@@ -2059,7 +2059,7 @@ mod tests {
             let back = host.read_back_buffer(Pool::Upload, 512).expect("a readback buffer");
             let list = host.new_list().unwrap();
             // SAFETY: live buffers; the list is open.
-            unsafe { list.list.CopyBufferRegion(&back, 0, &lent.probe, 0, 64) };
+            unsafe { list.list().CopyBufferRegion(&back, 0, &lent.probe, 0, 64) };
             copy(&list, &lent.sight, &back, false);
             list.close();
             host.execute(&[&list]);
@@ -2187,7 +2187,7 @@ mod tests {
         // SAFETY: live buffers of these sizes; the list is open, and has run
         // when the mapping is read.
         unsafe {
-            list.list.CopyBufferRegion(&back, 0, &lent.probe, 0, lent.probe_bytes);
+            list.list().CopyBufferRegion(&back, 0, &lent.probe, 0, lent.probe_bytes);
             list.close();
             host.execute(&[&list]);
             list.release();
@@ -2250,7 +2250,7 @@ mod tests {
                     Anonymous: Default::default(),
                 };
                 to.Anonymous.SubresourceIndex = layer;
-                list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                list.list().CopyTextureRegion(&to, 0, 0, 0, &from, None);
             }
         }
         list.close();
@@ -2604,7 +2604,7 @@ mod tests {
                 Anonymous: Default::default(),
             };
             let (to, from) = if up { (&image, &at) } else { (&at, &image) };
-            list.list.CopyTextureRegion(to, 0, 0, 0, from, None);
+            list.list().CopyTextureRegion(to, 0, 0, 0, from, None);
         }
     }
 

@@ -211,7 +211,9 @@ struct ItemBlock {
 
 #[derive(Default)]
 struct Kepts {
-    by_resource: HashMap<usize, Arc<Kept>>,
+    /// By the title texture: few (those the title reads by raw address),
+    /// looked up for the textures each submitted list wrote.
+    by_resource: crate::host::FastMap<usize, Arc<Kept>>,
     /// By the buffer's mapped address: what the check finds a reader's
     /// pointer in.
     #[cfg(feature = "diagnostics")]
@@ -324,8 +326,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         return Err("no host copy of the texture");
     };
     let host = crate::host::host().ok_or("no host")?;
-    // SAFETY: a live texture.
-    let d = unsafe { copy.texture.GetDesc() };
+    let d = copy.desc();
     let parts = u32::from(d.MipLevels).max(1)
         * if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
     if parts > 1 {
@@ -447,8 +448,10 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<Back> {
         // Order: the map's lock, then each list's. Most textures the lists
         // wrote have no buffer: a host copy is counted up only for those
         // that have.
+        // Each list's written textures met with the buffers, whichever
+        // side is smaller walked.
         for run in runs {
-            run.for_each_wrote(|resource, copy| note_written(&kepts.by_resource, &mut work, resource, copy));
+            run.for_each_wrote_in(&kepts.by_resource, |k, copy| note_written(&mut work, k, copy));
         }
         !kepts.first.is_empty()
     };
@@ -461,13 +464,11 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<Back> {
     work
 }
 
-/// A list wrote texture `resource`, whose host copy is `copy`: both join
-/// `work` if the texture has a buffer in `by_resource` that is not in it yet.
-/// `work` owns the host copy from here until the copy out of it has run.
-fn note_written(by_resource: &HashMap<usize, Arc<Kept>>, work: &mut Vec<Back>, resource: usize, copy: &Arc<HostTexture>) {
-    if let Some(k) = by_resource.get(&resource)
-        && !work.iter().any(|Back(w, _, _)| Arc::ptr_eq(w, k))
-    {
+/// A list wrote a texture whose buffer is `k` and whose host copy is
+/// `copy`: both join `work` if the buffer is not in it yet. `work` owns the
+/// host copy from here until the copy out of it has run.
+fn note_written(work: &mut Vec<Back>, k: &Arc<Kept>, copy: &Arc<HostTexture>) {
+    if !work.iter().any(|Back(w, _, _)| Arc::ptr_eq(w, k)) {
         work.push(Back(k.clone(), copy.clone(), UNSENT));
     }
 }
@@ -633,8 +634,7 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     let this = resource as crate::object::This;
     let copy = crate::resource::host_copy(this).ok_or("no host copy of the texture")?;
     let host = crate::host::host().ok_or("no host")?;
-    // SAFETY: a live texture.
-    let d = unsafe { copy.texture.GetDesc() };
+    let d = copy.desc();
     let subresource = item_subresource(&d, level, slice).ok_or("readback item subresource is out of range")?;
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut rows = 0u32;
@@ -949,11 +949,13 @@ pub(crate) mod tests {
     /// entry by its texture's place in `buffers`, whose textures are read
     /// through the buffer beside them.
     fn work_for(buffers: &[(usize, Arc<Kept>)], lists: &[&[(usize, &Arc<HostTexture>)]]) -> Vec<(usize, Back)> {
-        let by_resource = buffers.iter().cloned().collect();
+        let by_resource: crate::host::FastMap<usize, Arc<Kept>> = buffers.iter().cloned().collect();
         let mut work = Vec::new();
         for list in lists {
             for &(resource, copy) in *list {
-                note_written(&by_resource, &mut work, resource, copy);
+                if let Some(k) = by_resource.get(&resource) {
+                    note_written(&mut work, k, copy);
+                }
             }
         }
         let texture = |k: &Arc<Kept>| buffers.iter().find(|(_, b)| Arc::ptr_eq(b, k)).expect("a buffer of the map").0;

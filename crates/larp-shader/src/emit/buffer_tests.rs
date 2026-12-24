@@ -4528,6 +4528,244 @@ pub(super) mod gpu {
         );
     }
 
+    /// A loop that walks the set bits of `word` in a wave of 64 lanes, as the title's loops
+    /// over the lights a group of lanes uses do: each pass reads the word from the first
+    /// lane (`v_readfirstlane_b32`), takes its lowest bit, lets the lanes whose own number
+    /// has that bit count one, and goes on with the bit taken off while more than one was
+    /// set. Each lane stores its count at byte `4 * (lane + 1)`.
+    fn bit_walk(word: u32) -> Vec<u32> {
+        const S_AND_EXEC_VCC: u32 = 0x8000_0000 | 0x0F << 23 | 126 << 16 | 106 << 8 | 126;
+        const SAVE: u32 = 0xBE80_0000 | 20 << 16 | 0x04 << 8 | 126; // s_mov_b64 s[20:21], exec
+        const RESTORE: u32 = 0xBE80_0000 | 126 << 16 | 0x04 << 8 | 20; // s_mov_b64 exec, s[20:21]
+        let sop1 = |op: u32, d: u32, a: u32| 0xBE80_0000 | d << 16 | op << 8 | a;
+        let sop2 = |op: u32, d: u32, a: u32, b: u32| 0x8000_0000 | op << 23 | d << 16 | b << 8 | a;
+        let lp = host_float_tests::vop2;
+        let mut body = vec![
+            0x3400_0000 | 6 << 17 | 0x82,              // v_lshlrev_b32 v6, 2, v0
+            vop1(0x001, 7, 128),                       // v_mov_b32 v7, 0
+            sop1(0x03, 30, 0xFF), word,                // s_mov_b32 s30, word
+            vop1(0x001, 1, 30),                        // v_mov_b32 v1, s30
+        ];
+        let head = body.len();
+        body.extend([
+            vop1(0x002, 31, vgpr(1)),                  // v_readfirstlane_b32 s31, v1
+            sop1(0x13, 32, 31),                        // s_ff1_i32_b32 s32, s31
+            sop2(0x0E, 32, 32, 159),                   // s_and_b32 s32, s32, 31
+            sop2(0x1E, 33, 129, 32),                   // s_lshl_b32 s33, 1, s32
+            lp(0x1B, 2, 0, 33),                        // v_and_b32 v2, s33, v0
+            0x7C00_0000 | 0xC5 << 17 | 2 << 9 | 128,   // v_cmp_ne_u32 vcc, 0, v2
+            SAVE,
+            S_AND_EXEC_VCC,                            // s_and_b64 exec, exec, vcc
+            lp(0x25, 7, 7, 129),                       // v_add_nc_u32 v7, 1, v7
+            RESTORE,
+            sop2(0x12, 34, 31, 33),                    // s_xor_b32 s34, s31, s33
+            0xBF00_0000 | 0x07 << 16 | 33 << 8 | 31,   // s_cmp_lg_u32 s31, s33
+            vop1(0x001, 1, 34),                        // v_mov_b32 v1, s34
+        ]);
+        let back = head as i32 - (body.len() as i32 + 1);
+        body.push(sopp(0x05, back as i16)); // s_cbranch_scc1 the loop's head
+        // buffer_store_dword v7, v6, s[8:11], 0 offen offset:4
+        body.extend([0x38 << 26 | 0x1C << 18 | 1 << 12 | 4, 0x80 << 24 | 2 << 16 | 7 << 8 | 6]);
+        body
+    }
+
+    /// A loop that walks the set bits of a word runs without the iteration limit
+    /// (`counted::Counted::walks_set_bits`) and still makes every pass: each lane counts the
+    /// bits its number shares with the word. With no bit set the loop makes two passes (the
+    /// second for bit 31, which no lane number has) and every lane counts 0.
+    #[test]
+    fn a_loop_walking_the_set_bits_of_a_word_makes_one_pass_a_bit() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for word in [0x8000_0F13u32, 0xFFFF_FFFF, 0x0000_0020, 0] {
+            let body = bit_walk(word);
+            let shader = build_cs_full(&body, false, test_cs_io([64, 1, 1]), true, false, None, 0, (|_| {}, |_| {}));
+            let want: Vec<u32> = (0..64u32).map(|l| (l & word).count_ones()).collect();
+            run_on_capable_backends(device, |label, host| {
+                let got = run_words(host, &shader, [0; 4], 65)?;
+                assert_eq!(&got[1..], &want[..], "{label} word {word:#x}");
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+
+    /// Two loops in a row in a wave of 64 lanes, each lane leaving them on its own count:
+    /// in the first, lanes `32..64` count from 2^31 - 1 (past the iteration limit) and the
+    /// others from 10; in the second, lanes `8..16` from 2^31 - 1 and the others from 5. Each
+    /// lane that is left stores its iterations at byte `4 * (lane + 1)`.
+    fn two_limited_loops() -> Vec<u32> {
+        const S_AND_EXEC_VCC: u32 = 0x8000_0000 | 0x0F << 23 | 126 << 16 | 106 << 8 | 126;
+        const SAVE: u32 = 0xBE80_0000 | 20 << 16 | 0x04 << 8 | 126; // s_mov_b64 s[20:21], exec
+        const RESTORE: u32 = 0xBE80_0000 | 126 << 16 | 0x04 << 8 | 20; // s_mov_b64 exec, s[20:21]
+        let lp = host_float_tests::vop2;
+        let count_down = [
+            lp(0x25, 7, 7, 129),                       // v_add_nc_u32 v7, 1, v7
+            lp(0x25, 8, 8, 193),                       // v_add_nc_u32 v8, -1, v8
+            0x7C00_0000 | 0xC5 << 17 | 8 << 9 | 128,   // v_cmp_ne_u32 vcc, 0, v8
+            S_AND_EXEC_VCC,                            // s_and_b64 exec, exec, vcc
+            sopp(0x09, -5) ,                           // s_cbranch_execnz the loop's head
+        ];
+        let mut body = vec![
+            0x3400_0000 | 6 << 17 | 0x82,              // v_lshlrev_b32 v6, 2, v0
+            vop1(0x001, 7, 128),                       // v_mov_b32 v7, 0
+            vop1(0x001, 9, 138),                       // v_mov_b32 v9, 10
+            vop1(0x001, 8, 0xFF), 0x7FFF_FFFF,         // v_mov_b32 v8, 2^31 - 1
+            0x7C00_0000 | 0xC4 << 17 | 160,            // v_cmp_gt_u32 vcc, 32, v0
+            lp(0x01, 8, 9, vgpr(8)),                   // v_cndmask_b32 v8, v8, v9, vcc
+            SAVE,
+        ];
+        body.extend(count_down);
+        body.extend([
+            RESTORE,
+            lp(0x25, 10, 0, 200),                      // v_add_nc_u32 v10, -8, v0
+            vop1(0x001, 9, 0xFF), 0x7FFF_FFFF,         // v_mov_b32 v9, 2^31 - 1
+            vop1(0x001, 8, 133),                       // v_mov_b32 v8, 5
+            0x7C00_0000 | 0xC4 << 17 | 10 << 9 | 136,  // v_cmp_gt_u32 vcc, 8, v10
+            lp(0x01, 8, 9, vgpr(8)),                   // v_cndmask_b32 v8, v8, v9, vcc
+            SAVE,
+        ]);
+        body.extend(count_down);
+        // buffer_store_dword v7, v6, s[8:11], 0 offen offset:4
+        body.extend([RESTORE, 0x38 << 26 | 0x1C << 18 | 1 << 12 | 4, 0x80 << 24 | 2 << 16 | 7 << 8 | 6]);
+        body
+    }
+
+    /// A lane a loop stops at the iteration limit leaves the program, whichever loop stops it,
+    /// now that each counted back edge returns through a block of its own: the lanes that
+    /// leave both loops by their own test store 15, those stopped in either store nothing.
+    #[test]
+    fn a_lane_stopped_by_the_iteration_limit_leaves_from_either_loop() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let body = two_limited_loops();
+        let shader = build_cs_full(&body, false, test_cs_io([64, 1, 1]), true, false, None, 0, (|_| {}, |_| {}));
+        let want: Vec<u32> = (0..64u32).map(|l| if l >= 32 || (8..16).contains(&l) { 0 } else { 15 }).collect();
+        run_on_capable_backends(device, |label, host| {
+            let got = run_words(host, &shader, [0; 4], 65)?;
+            assert_eq!(&got[1..], &want[..], "{label}");
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// A console wave of 64 lanes; lanes `0..k` enter a region (`s_and_saveexec` + EXECZ
+    /// skip, each `k` an inline constant 0..=64), and with `inner` lanes `0..inner` a region
+    /// within it. There a select picks 2 or 1 by `pick`, and the lane stores the pick at byte
+    /// `4 * (lane + 1)`. With `leave`, before the store the wave ends where `s1` is not 0.
+    fn region_select_body(k: u32, inner: Option<u32>, pick: Pick, leave: bool) -> Vec<u32> {
+        const fn v_cmp_gt_v0(k: u32) -> u32 {
+            0x7C00_0000 | 0xC4 << 17 | (128 + k) // v_cmp_gt_u32 vcc, k, v0
+        }
+        let s_cselect_b64 = |sdst: u32, src0: u32, src1: u32| 0x8000_0000 | 0x0B << 23 | sdst << 16 | src1 << 8 | src0;
+        let mut select: Vec<u32> = match pick {
+            // s_cmp_eq_u32 s0, 0; s_cselect_b64 s[22:23], exec, 0; v_cndmask_b32 v7, 1, 2, s[22:23]
+            Pick::Uniform => {
+                let mut w = vec![sopc(0x06, 0, 128), s_cselect_b64(22, 126, 128)];
+                w.extend(vop3(0x101, 7, 129, 130, 22));
+                w
+            }
+            // v_cmp_lt_u32 vcc, 2, v0; v_mov_b32 v5, 2; v_cndmask_b32 v7, 1, v5, vcc
+            Pick::Lane => vec![0x7C00_0000 | 0xC1 << 17 | 130, vop1(0x001, 5, 130), host_float_tests::vop2(0x01, 7, 5, 129)],
+        };
+        if leave {
+            // s_cmp_eq_u32 s1, 0; s_cbranch_scc1 +1; s_endpgm
+            select.extend([sopc(0x06, 1, 128), sopp(0x05, 1), S_ENDPGM]);
+        }
+        // buffer_store_dword v7, v6, s[8:11], 0 offen offset:4
+        select.extend([0x38 << 26 | 0x1C << 18 | 1 << 12 | 4, 0x80 << 24 | 2 << 16 | 7 << 8 | 6]);
+        let region = |cond: u32, saved: u32, inside: Vec<u32>| {
+            let mut w = vec![v_cmp_gt_v0(cond), s_and_saveexec_vcc64(saved), s_cbranch_execz(inside.len() as u32)];
+            w.extend(inside);
+            w.push(s_or_exec64(saved));
+            w
+        };
+        let inside = match inner {
+            Some(j) => region(j, 24, select),
+            None => select,
+        };
+        // v_lshlrev_b32 v6, 2, v0
+        let mut body = vec![0x3400_0000 | 6 << 17 | 0x82];
+        body.extend(region(k, 20, inside));
+        body
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Pick {
+        /// On SCC of a root constant, through a mask of EXEC or nothing.
+        Uniform,
+        /// On a compare of the lane's id.
+        Lane,
+    }
+
+    /// A select's mask is read as the lanes that run it see it (`Structured::selects`): a
+    /// mask of EXEC-or-nothing on a uniform condition, under one or two regions of lanes,
+    /// is that condition alone, the same for every lane; a mask of a compare of the lane's
+    /// own stays the lane's. On the card each lane stores what the console stores, with the
+    /// regions entered by none, some or all lanes and the wave ending early or not.
+    #[test]
+    fn a_select_in_a_region_reads_its_mask_as_the_lanes_that_run_it_do() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, inner, pick, leave) in [
+            (5, None, Pick::Uniform, false),
+            (64, None, Pick::Uniform, false),
+            (0, None, Pick::Uniform, false),
+            (40, Some(9), Pick::Uniform, false),
+            (9, Some(40), Pick::Uniform, false),
+            (7, None, Pick::Uniform, true),
+            (20, Some(6), Pick::Uniform, true),
+            (5, None, Pick::Lane, false),
+            (40, Some(9), Pick::Lane, false),
+        ] {
+            let body = region_select_body(k, inner, pick, leave);
+            let what = format!("k={k} inner={inner:?} {pick:?} leave={leave}");
+            let native = cs_native(&body, false, test_cs_io([64, 1, 1]), true, None, 0);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+            let st = structure::structure(&p).expect("structure");
+            let cnd = p
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(b, block)| block.insts.iter().enumerate().map(move |(i, inst)| (b, i, inst)))
+                .find(|(_, _, inst)| inst.name() == "v_cndmask_b32")
+                .map(|(b, i, _)| (b, i))
+                .expect("the select");
+            let lane_atoms = |m: structure::Bool| {
+                st.bools.support(m).iter().filter(|a| !matches!(a, structure::Atom::Uniform(_))).count()
+            };
+            match pick {
+                Pick::Uniform => {
+                    let m = st.selects.get(&cnd).copied().unwrap_or_else(|| panic!("{what}: the mask is restricted"));
+                    assert_eq!(lane_atoms(m), 0, "{what}: the uniform pick reads no lane's bit");
+                }
+                Pick::Lane => {
+                    let m = st.selects.get(&cnd).copied();
+                    assert!(m.is_none_or(|m| lane_atoms(m) > 0), "{what}: the lane's compare stays the lane's");
+                }
+            }
+            let shader = build_cs_full(&body, false, test_cs_io([64, 1, 1]), true, false, None, 0, (|_| {}, |_| {}));
+            for case in [[0u32, 0, 0, 0], [1, 0, 0, 0], [0, 1, 0, 0], [3, 1, 0, 0]] {
+                let entered = |l: u32| l < k && inner.is_none_or(|j| l < j);
+                let ended = leave && case[1] != 0 && (0..64).any(entered);
+                let want: Vec<u32> = (0..64u32)
+                    .map(|l| {
+                        if !entered(l) || ended {
+                            return 0;
+                        }
+                        match pick {
+                            Pick::Uniform => if case[0] == 0 { 2 } else { 1 },
+                            Pick::Lane => if l > 2 { 2 } else { 1 },
+                        }
+                    })
+                    .collect();
+                run_on_capable_backends(device, |label, host| {
+                    let got = run_words(host, &shader, case, 65)?;
+                    assert_eq!(&got[1..], &want[..], "{label} {what} case {case:?}");
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("{e}"));
+            }
+        }
+    }
+
     /// Regression test (High #3): an escaping per-lane scalar (`s16`) driving a whole-wave
     /// `s_cbranch_scc0` around `s_mov_b32 s17, 1` must NOT let `s17_phi` enter `wave_uniform`
     /// even though both incoming values are constants and `all_lane_blocks` marks both
@@ -6466,10 +6704,11 @@ pub(super) mod gpu {
         }
         let small_umins = small_ops.iter().filter(|o| *o == "binary.i32").count();
         let dyn_umins = dyn_ops.iter().filter(|o| *o == "binary.i32").count();
+        // (Both are `binary.i32`: the wrap check is one UMax.)
         assert_eq!(
             dyn_umins,
-            small_umins + 1,
-            "small constant offset must omit UMin(0x7fffffc0) while dynamic offset keeps it (small={small_umins}, dyn={dyn_umins})"
+            small_umins + 2,
+            "small constant offset must omit the UMax wrap check and UMin(0x7fffffc0) while dynamic offset keeps both (small={small_umins}, dyn={dyn_umins})"
         );
     }
 
@@ -6519,6 +6758,88 @@ pub(super) mod gpu {
                             "{backend} LARP_HOST_FLOAT={bits} {what} {case:x?}: got {g:#010x}, want {w:#010x}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// `v_readfirstlane_b32` where a guard (EXEC cleared, no branch) holds in some lane or
+    /// in none: the console reads the first lane of EXEC, and with EXEC empty lane 0. The
+    /// lowering reads the first lane where the guard holds through a lane read whose lane,
+    /// where it holds nowhere, is a lane here the same for every lane (`a_lane_here`), so
+    /// the read stays one value for the wave; that read is not used then. On the card both
+    /// give the root constant of the one thread.
+    #[test]
+    fn a_first_lane_read_under_a_guard_reads_the_same_with_the_guard_held_nowhere() {
+        for k in [0u32, 1] {
+            let body = [
+                v_cmp_eq_v0(k),
+                s_and_saveexec_vcc(20),
+                // v_readfirstlane_b32 s16, v1
+                0x7E00_0000 | 16 << 17 | 0x02 << 9 | u32::from(vgpr(1)),
+                s_or_exec(20),
+                vop1(0x001, 0, sgpr(16)),
+            ];
+            let (_, ops) = super::super::shader::recording(|| build_valu_cs(&body));
+            assert!(
+                ops.iter().any(|o| o == "waveActiveBallot"),
+                "k={k}: the read under a guard takes the guard's ballot: {ops:?}"
+            );
+            let cases = [[7u32, 0, 0, 0], [0xdead_beef, 1, 2, 3], [0, 0, 0, 0]];
+            for (backend, got) in host_float_tests::eval_shader(0, &body, &cases) {
+                let want: Vec<u32> = cases.iter().map(|c| c[0]).collect();
+                assert_eq!(got, want, "{backend} k={k}");
+            }
+        }
+    }
+
+    /// [`crate::emit::bitcode::Module::zero_tests_as_least_size`] gives the bits the compares
+    /// as written give, on the host: two raw factors (the select stays on every host), every
+    /// pair of zeros, NaNs, infinities, denormals and ordinary values, with and without it.
+    #[test]
+    fn legacy_mul_least_size_zero_test_gives_the_same_bits() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::emit::lower::TEST_LEAST_SIZE_ZERO_TESTS.set(None);
+            }
+        }
+        let _reset = Reset;
+        let body = [host_float_tests::vop2(0x07, 0, 2, 256 + 1)]; // v_mul_legacy_f32 v0, v1, v2
+        let values = [
+            0.0f32.to_bits(),
+            (-0.0f32).to_bits(),
+            1,
+            0x8000_0001,
+            0x007f_ffff,
+            f32::MIN_POSITIVE.to_bits(),
+            (-3.0f32).to_bits(),
+            2.5f32.to_bits(),
+            f32::MAX.to_bits(),
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+            f32::NAN.to_bits(),
+            0xffc0_0001,
+            1e-30f32.to_bits(),
+            (-1e-30f32).to_bits(),
+        ];
+        let cases: Vec<[u32; 4]> =
+            values.iter().flat_map(|&a| values.iter().map(move |&b| [a, b, 0, 0])).collect();
+        let run = |on: bool| {
+            crate::emit::lower::TEST_LEAST_SIZE_ZERO_TESTS.set(Some(on));
+            host_float_tests::eval_shader(0, &body, &cases)
+        };
+        let (off, on) = (run(false), run(true));
+        assert!(!off.is_empty(), "no host ran the shader");
+        for ((backend, a), (_, b)) in off.iter().zip(&on) {
+            for ((case, x), y) in cases.iter().zip(a).zip(b) {
+                assert_eq!(x, y, "{backend} {case:x?}: as written {x:#010x}, least size {y:#010x}");
+            }
+            // (and the legacy rule itself: a zero factor gives +0)
+            for (case, x) in cases.iter().zip(a) {
+                let zero = |v: u32| v & 0x7fff_ffff == 0;
+                if zero(case[0]) || zero(case[1]) {
+                    assert_eq!(*x, 0, "{backend} {case:x?}: {x:#010x}");
                 }
             }
         }
@@ -6792,9 +7113,29 @@ pub(super) mod gpu {
         };
         let vector_x4 = pure_reading(&mubuf(0x0E, 0, 0, 4, false, 0), 4);
         let narrow = pure_reading(&[mubuf(0x08, 0, 0, 4, false, 0), mubuf(0x0A, 1, 0, 4, false, 2)].concat(), 2);
+        // The table entry a constant view (`table_constants`): dwords at immediate offsets
+        // 0, 4 and 20 bytes, and 16 bytes at 32, past the constants' start the word names.
+        let constants_reading = {
+            let mut code: Vec<u32> = vec![s_mov_b32(1, 0x80), s_mov_b32(3, 0x80)];
+            code.extend_from_slice(&s_load_dwordx4(4, 0));
+            code.extend_from_slice(&s_load_dwordx4(8, 2));
+            code.extend_from_slice(&smem_buf(0x08, 12, 4, 0));
+            code.extend_from_slice(&smem_buf(0x08, 13, 4, 4));
+            code.extend_from_slice(&smem_buf(0x08, 14, 4, 20));
+            code.extend_from_slice(&smem_buf(0x0A, 16, 4, 32));
+            for (k, s) in [12u8, 13, 14, 16, 17, 18, 19].into_iter().enumerate() {
+                code.push(vop1(0x001, k as u8, sgpr(s)));
+            }
+            code.extend((0..7u8).flat_map(|k| buffer_store_dword(k, 8, 4 * u16::from(k))));
+            code.push(S_ENDPGM);
+            let code = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut used = pure_native.used.clone();
+            used[0].kind = ResourceType::Cbv;
+            lower_program(&NativeProgram { code, used, vgprs: 8, ..pure_native.clone() }).0
+        };
 
         // 2. Mixed Table + ResourceHeap `Source::Phi` (`!through_tables(src, true)`):
-        //    MUST fall back cleanly to `t253` (`SLOT_SHIFTS`) with `index & 0xCFFF_FFFF`.
+        //    MUST fall back cleanly to `t253` (`SLOT_SHIFTS`) at the word's slot.
         let mut mixed_words: Vec<u32> = vec![s_mov_b32(3, 0x80), s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
         mixed_words.extend_from_slice(&s_load_dwordx4(8, 2)); // Table SRV
         mixed_words.extend_from_slice(&s_load_dwordx4(12, 6)); // Table UAV
@@ -7139,9 +7480,9 @@ pub(super) mod gpu {
                 Ok(h) => h,
                 Err(_) => continue,
             };
-            // Pure-table shifts 0, 4, 8, 12 from t253 (slot 0), each under a table word whose
-            // packed bits hold another shift: the slot's view was remade after the word was
-            // built, so only t253 matches the view the dispatch reads. The UAV (slot 1) has 0.
+            // Pure-table shifts 0, 4, 8, 12 from t253 (slot 0): a table word is its slot alone
+            // (larp-gpu `table_word`), and the shift is read by slot, so a view remade at the
+            // slot after the word was built reads with its own shift. The UAV (slot 1) has 0.
             let poison_t253 = [12u32, 0, 12, 12];
             for (shift, want) in [
                 (0u32, 0x1111_0000u32),
@@ -7149,12 +7490,10 @@ pub(super) mod gpu {
                 (8, 0x3333_0008),
                 (12, 0x4444_000C),
             ] {
-                let stale = (shift + 4) % 16;
-                let word = ((stale >> 2) << 28) | 0;
                 let t253 = [shift, 0, 12, 12];
-                let (out, sentinel) = run_p3c1(&host, &pure_shader, &[word, 1], &t253, 0, 0)
+                let (out, sentinel) = run_p3c1(&host, &pure_shader, &[0, 1], &t253, 0, 0)
                     .unwrap_or_else(|e| panic!("{label} pure shift {shift}: {e}"));
-                assert_eq!(out[0], want, "{label}: pure-table shift={shift} under packed {stale} mismatch");
+                assert_eq!(out[0], want, "{label}: pure-table shift={shift} mismatch");
                 assert_eq!(sentinel, 0xDEAD_BEEF, "{label}: sentinel corrupted on shift={shift}");
             }
             // Pure-table BYTES_IN_HEAP at offset 16 bytes (units = 1 -> slot 14 byte 16).
@@ -7191,17 +7530,38 @@ pub(super) mod gpu {
                 assert_eq!(out[1], src_dword(byte) >> 16, "{case}: ushort at byte 2");
             }
 
-            // Pure-table raw UAV t253 shift = 8 under a stale packed 4 (writes byte 8 -> out[2],
-            // leaves out[0] and out[1] == 0).
-            let (out, sentinel) = run_p3c1(&host, &pure_shader, &[0, (1 << 28) | 1], &[0, 8, 12, 12], 0, 0)
+            // Constants in the heap view (`CONSTANTS_IN_HEAP`, 16-byte units: slot 14 from
+            // byte 0 or 16) or a slot's raw view from its start (slot 0): each read at its
+            // immediate offset past where they begin (the base the translation clamps to
+            // 2^31 - 1 so the host folds the offset into the load).
+            // A word whose units pass 2^27 (bytes past 2^31, past any heap view) reads
+            // past the view's end: zeros (`src_dword` past its data).
+            for (word, base) in [
+                (super::super::CONSTANTS_IN_HEAP | 1, 16u32),
+                (super::super::CONSTANTS_IN_HEAP, 0),
+                (0, 0),
+                (super::super::CONSTANTS_IN_HEAP | 0x0800_0001, 1 << 20),
+            ] {
+                let case = format!("{label} constants word {word:#x}");
+                let (out, sentinel) = run_p3c1(&host, &constants_reading, &[word, 1], &poison_t253, 0, 0)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+                let want: Vec<u32> =
+                    [0, 4, 20, 32, 36, 40, 44].iter().map(|&b| src_dword(base + b)).collect();
+                assert_eq!(out[..7], want[..], "{case}");
+                assert_eq!(sentinel, 0xDEAD_BEEF, "{case}: sentinel corrupted");
+            }
+
+            // Pure-table raw UAV t253 shift = 8 (writes byte 8 -> out[2], leaves out[0] and
+            // out[1] == 0).
+            let (out, sentinel) = run_p3c1(&host, &pure_shader, &[0, 1], &[0, 8, 12, 12], 0, 0)
                 .unwrap_or_else(|e| panic!("{label} raw UAV shift=8: {e}"));
-            assert_eq!(out[1], 0, "{label}: raw UAV t253 shift=8 must not take the packed 4");
+            assert_eq!(out[1], 0, "{label}: raw UAV t253 shift=8 must not write byte 4");
             assert_eq!(out[0], 0, "{label}: raw UAV shift=8 must not write byte 0");
             assert_eq!(out[2], 0x1111_0000, "{label}: raw UAV shift=8 must write byte 8 (out[2])");
             assert_eq!(sentinel, 0xDEAD_BEEF);
 
             // Guardrail B: CONSTANTS_IN_HEAP | 2 (`0x8000_0002`) on raw UAV (`props != (11, 0)`)
-            // MUST preserve bit 31 (`& 0xCFFF_FFFF`) and clamp via UMin(15) to NULL_SLOT (slot 15),
+            // MUST keep bit 31 (the word is taken as it is) and clamp via UMin(15) to NULL_SLOT (slot 15),
             // NEVER indexing live sentinel slot 2!
             let (out, sentinel) = run_p3c1(
                 &host,
@@ -7223,9 +7583,9 @@ pub(super) mod gpu {
             let (out_tbl, _) = run_p3c1(
                 &host,
                 &mixed_shader,
-                &[(1 << 28) | 0, 1],
+                &[0, 1],
                 &mixed_t253,
-                1,      // s0 != 0 -> Table arm (slot 0 with packed shift 4 stripped by 0xCFFF_FFFF -> t253[0] = 4)
+                1,      // s0 != 0 -> Table arm (slot 0 -> t253[0] = 4)
                 3 * 32, // ResourceHeap slot 3
             )
             .unwrap_or_else(|e| panic!("{label} mixed Table arm: {e}"));
@@ -7234,7 +7594,7 @@ pub(super) mod gpu {
             let (out_heap, _) = run_p3c1(
                 &host,
                 &mixed_shader,
-                &[(1 << 28) | 0, 1],
+                &[0, 1],
                 &mixed_t253,
                 0,      // s0 == 0 -> ResourceHeap arm (slot 3 -> t253[3] = 8)
                 3 * 32, // ResourceHeap slot 3
@@ -7265,12 +7625,14 @@ pub(super) mod gpu {
 
             // A raw SRV list word whose slot lies past the heap (a read one entry past a
             // list finds whatever the title keeps there) reads the null view at
-            // VIEW_LIMIT, not slot `0x0FFF_FFF0` of a 16-slot heap. Slots 0, 3 and 14 hold
+            // VIEW_LIMIT, not slot `0x0FFF_FFF0` of a 16-slot heap; so does a word with
+            // any of bits 28..30 set, which the layer never writes (`(1 << 28) | 0` is
+            // not slot 0). Slots 0, 3 and 14 hold
             // `src_buf`, so a read of a live slot would not give 0. Its shift is read at the
             // slot clamped into t253, which is as long as the layer's (`SLOT_STRIDES_COUNT`).
             let full_t253 = vec![0u32; super::super::SLOT_STRIDES_COUNT as usize];
             null_srv_at_limit.set(true);
-            for word in [16u32, 0x0FFF_FFF0, (3 << 28) | 0x0FFF_FFF0] {
+            for word in [16u32, 0x0FFF_FFF0, (3 << 28) | 0x0FFF_FFF0, 1 << 28, (1 << 30) | 3] {
                 let (out, sentinel) = run_p3c1(&host, &pure_shader, &[word, 1], &full_t253, 0, 0)
                     .unwrap_or_else(|e| panic!("{label} raw SRV word {word:#010x} past the heap: {e}"));
                 assert_eq!(out[0], 0, "{label}: raw SRV word {word:#010x} past the heap must read the null view");

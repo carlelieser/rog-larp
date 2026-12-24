@@ -197,6 +197,8 @@ pub(crate) struct OnList {
     /// True once any occlusion query segment/open query was recorded on the
     /// list since its last reset (even after `EndQuery` / `close` cleared `open`).
     touched: std::sync::atomic::AtomicBool,
+    /// A resolve's answers were held since the last reset ([`OnList::hold`]).
+    holds: std::sync::atomic::AtomicBool,
 }
 
 impl OnList {
@@ -213,6 +215,7 @@ impl OnList {
     /// The list's steps name `answers` (a resolve's): held until its reset.
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
         self.state().hold(&answers);
+        self.holds.store(true, Ordering::Relaxed);
     }
     fn state(&self) -> std::sync::MutexGuard<'_, Queries> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -296,7 +299,7 @@ impl Queries {
         let chunk = &self.chunks[(slot / CHUNK) as usize];
         // SAFETY: an open list; our heap, the slot begun on it.
         unsafe {
-            list.list
+            list.list()
                 .EndQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
         };
         for q in &mut self.open {
@@ -332,7 +335,7 @@ impl Queries {
         // SAFETY: an open list and our heap; no other host occlusion query
         // is active on it.
         unsafe {
-            list.list
+            list.list()
                 .BeginQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
         };
         self.segment = Some(slot);
@@ -573,6 +576,12 @@ fn drain_open<T>(open: &mut Vec<T>, mut finish: impl FnMut(T)) {
 /// old answer, and the counts are resolved into the chunks' buffers.
 pub(crate) fn close(list: &crate::host::HostList) {
     use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION;
+    // No query begun or ended on the list since its reset (each sets
+    // `touched`): none used, none open; nothing to lock for. Nearly every
+    // list closes so.
+    if !list.queries().touched.load(Ordering::Relaxed) {
+        return;
+    }
     let mut q = list.queries().state();
     if q.used == 0 && q.open.is_empty() {
         return;
@@ -596,7 +605,7 @@ pub(crate) fn close(list: &crate::host::HostList) {
         // SAFETY: an open list; our heap and read-back buffer, the slots
         // begun and ended on this list.
         unsafe {
-            list.list
+            list.list()
                 .ResolveQueryData(&chunk.heap, D3D12_QUERY_TYPE_OCCLUSION, 0, (used - from).min(CHUNK), &chunk.back, 0)
         };
     }
@@ -604,6 +613,13 @@ pub(crate) fn close(list: &crate::host::HostList) {
 
 /// `list` is reset: its slots are free, the answers it held let go.
 pub(crate) fn reset(list: &crate::host::HostList) {
+    // Nothing recorded or held since the last reset, which left it all
+    // empty.
+    let on = list.queries();
+    if !on.touched.load(Ordering::Relaxed) && !on.holds.load(Ordering::Relaxed) {
+        return;
+    }
+    on.holds.store(false, Ordering::Relaxed);
     let mut q = list.queries().state();
     q.used = 0;
     q.segment = None;

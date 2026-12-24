@@ -119,6 +119,8 @@ pub mod frame;
 mod finals;
 pub mod cardzones;
 mod fillclose;
+mod releaser;
+mod descwrites;
 mod formatviews;
 mod halves;
 pub mod hdr;
@@ -198,6 +200,7 @@ pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_siz
 pub use hostmem::title_wc_heap;
 pub use drivercache::shutdown as shutdown_driver_cache_trim;
 pub use titleviews::title_memory_view;
+pub use stall::also_with as stall_also_with;
 
 #[doc(hidden)]
 pub fn manifest_pipeline_sources() -> &'static [(&'static str, &'static str)] {

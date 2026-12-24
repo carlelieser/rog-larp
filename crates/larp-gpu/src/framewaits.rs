@@ -52,9 +52,19 @@ pub(crate) enum Call {
     /// A wait for a frame event that blocks (the flip event before each
     /// present).
     EventWait,
+    /// A view, sampler or descriptor copy made into a descriptor heap.
+    Descriptors,
+    /// A resource or heap made (committed, placed, at an address).
+    Creates,
+    /// A resource's `Map` or `Unmap`.
+    Maps,
+    /// A fence's `GetCompletedValue`, `SetEventOnCompletion` or CPU `Signal`.
+    Fences,
+    /// A command list's `Close` or `Reset`, or an allocator's `Reset`.
+    ListOpenClose,
 }
 
-const CALLS: usize = 6;
+const CALLS: usize = 11;
 const NAMES: [&str; CALLS] = [
     "ExecuteCommandLists",
     "a queue's Signal",
@@ -62,6 +72,11 @@ const NAMES: [&str; CALLS] = [
     "the present",
     "polls of a frame event",
     "blocking waits for a frame event",
+    "descriptor writes and copies",
+    "resource and heap creates",
+    "maps and unmaps",
+    "fence reads, event waits set and CPU signals",
+    "list closes and resets, allocator resets",
 ];
 
 /// Something the title's threads do in a frame, placed in the frame by
@@ -94,7 +109,7 @@ fn now() -> u64 {
 
 /// `what` happens now.
 pub(crate) fn happened(what: Then) {
-    if !crate::cardzones::times() {
+    if !crate::cardzones::cpu_times() {
         return;
     }
     let ms = now().saturating_sub(PRESENT_AT.load(Relaxed)) / 1_000_000;
@@ -122,7 +137,7 @@ pub(crate) struct Timed(Option<(Call, Instant)>);
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
 pub(crate) fn call(what: Call) -> Timed {
-    if !crate::cardzones::times() || INSIDE.replace(true) {
+    if !crate::cardzones::cpu_times() || INSIDE.replace(true) {
         return Timed(None);
     }
     match what {
@@ -147,7 +162,7 @@ impl Drop for Timed {
 
 /// A wait for a frame event slept `us` microseconds.
 pub(crate) fn slept(us: u64) {
-    if us > 0 && crate::cardzones::times() {
+    if us > 0 && crate::cardzones::cpu_times() {
         SLEPT[0].fetch_add(1, Relaxed);
         SLEPT[1].fetch_add(us, Relaxed);
     }
@@ -171,7 +186,7 @@ const PENDING_MOST: usize = 4096;
 
 /// The title called a queue's `Signal` of `fence` to `value`.
 pub(crate) fn signalled(fence: usize, value: u64) {
-    if !crate::cardzones::times() {
+    if !crate::cardzones::cpu_times() {
         return;
     }
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
@@ -184,7 +199,7 @@ pub(crate) fn signalled(fence: usize, value: u64) {
 /// `fence` has taken `value`: the title's signals of it up to there have
 /// what they asked for.
 pub(crate) fn reached(fence: usize, value: u64) {
-    if !crate::cardzones::times() {
+    if !crate::cardzones::cpu_times() {
         return;
     }
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
@@ -248,7 +263,7 @@ thread_local! {
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
-    if !crate::cardzones::times() {
+    if !crate::cardzones::cpu_times() {
         return sleep();
     }
     let key = at + 1;
@@ -352,16 +367,18 @@ pub(crate) fn report(frames: f64) {
             )
         })
         .collect();
+    crate::submitzones::report(frames);
     if calls.is_empty() && fences.is_empty() {
         return;
     }
     tracing::info!(
         "the title's frame in the layer (LARP_CARD_TIMES), per frame over {frames:.0} frames: its calls as ms inside (calls a \
          frame, the longest in ms): {}; of the waits for a frame event {:.1} a frame slept, {:.2} ms; from the title's signal \
-         of a fence to the fence's value: {}",
+         of a fence to the fence's value: {}; descriptor writes a frame by kind: {}",
         calls.join("; "),
         slept as f64 / frames,
         slept_us as f64 / 1e3 / frames,
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
+        crate::descwrites::report(frames),
     );
 }

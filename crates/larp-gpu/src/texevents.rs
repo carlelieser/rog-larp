@@ -1277,13 +1277,18 @@ impl Registry {
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        if self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words }).is_none() {
+            shown_filter(handle, true);
+        }
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
     fn forget_slot(&mut self, handle: u64) {
-        self.lingering.remove(&handle);
+        if self.lingering.remove(&handle).is_some() {
+            shown_filter(handle, false);
+        }
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
+        shown_filter(handle, false);
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
             if slots.is_empty() {
@@ -1323,6 +1328,37 @@ impl Registry {
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
+
+/// How many title slots of each of [`SHOWN_FILTER`]'s places are in the
+/// registry's `by_handle` or `lingering` (once for each they are in), by
+/// handle: changed under the registry's lock, with the maps; read without
+/// it. A count of 0 tells that no slot of the place is in either, so that a
+/// title slot written with a view not the registry's ([`not_shown`]), as
+/// nearly all are, need not take the registry's lock to find nothing to
+/// forget.
+static SHOWN_FILTER: [std::sync::atomic::AtomicU32; SHOWN_PLACES] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; SHOWN_PLACES];
+const SHOWN_PLACES: usize = 4096;
+
+fn shown_place(handle: u64) -> usize {
+    // (Slots are 32 or 64 bytes apart: the bits above, mixed.)
+    ((handle >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize % SHOWN_PLACES
+}
+
+/// Counts `handle` into or out of the registry's shown slots.
+fn shown_filter(handle: u64, into: bool) {
+    let at = &SHOWN_FILTER[shown_place(handle)];
+    if into {
+        at.fetch_add(1, Relaxed);
+    } else {
+        at.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Whether `handle` may be in the registry's shown or lingering slots.
+fn may_be_shown(handle: u64) -> bool {
+    SHOWN_FILTER[shown_place(handle)].load(Relaxed) != 0
+}
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut g = TextureLock::new(REGISTRY.lock().unwrap_or_else(|e| e.into_inner()));
@@ -2585,14 +2621,26 @@ pub(crate) fn slot_written(handle: u64) {
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
 /// texture object lies at its address (counted).
-pub(crate) fn left(view: &View) {
-    if let View::Placed(false, resource, desc) = view
-        && resource[0] != BUFFER
-    {
-        match crate::resource::object_at(address(desc)) {
-            Some(crate::resource::ObjectAt::HostWritten) => add(LEFT_HOST_WRITTEN, 1),
-            Some(crate::resource::ObjectAt::Created) => add(LEFT_CREATED, 1),
-            None => {}
+/// [`takes`]; when it does not, the placed view of an object is counted
+/// (`LEFT_*`). One look at the objects at the view's address (a lookup in
+/// two global tables) for both.
+pub(crate) fn takes_else_left(view: &View) -> bool {
+    let View::Placed(false, resource, desc) = view else { return false };
+    if resource[0] == BUFFER {
+        return false;
+    }
+    if crate::mips::is_handle(address(desc)) {
+        return true;
+    }
+    match crate::resource::object_at(address(desc)) {
+        None => true,
+        Some(crate::resource::ObjectAt::HostWritten) => {
+            add(LEFT_HOST_WRITTEN, 1);
+            false
+        }
+        Some(crate::resource::ObjectAt::Created) => {
+            add(LEFT_CREATED, 1);
+            false
         }
     }
 }
@@ -2800,7 +2848,9 @@ pub(crate) fn unshown(handle: u64) {
 
 /// The title slot at `handle` shows no texture of the registry any more.
 pub(crate) fn not_shown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    if may_be_shown(handle) {
+        with_registry(|r| r.forget_slot(handle));
+    }
     not_held(handle);
 }
 
@@ -3536,6 +3586,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         over.retain(|(handle, hosted)| {
             if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
                 r.lingering.remove(handle);
+                shown_filter(*handle, false);
             }
             // One made again since shows what the registry records for it:
             // another texture, or this one again (a slot freed and given to
@@ -4082,8 +4133,12 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         let mut unbind = Vec::new();
         for a in addresses {
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
-                if let Some(shown) = r.by_handle.remove(&handle) {
-                    r.lingering.insert(handle, (shown, hosted.clone()));
+                if let Some(shown) = r.by_handle.remove(&handle)
+                    && r.lingering.insert(handle, (shown, hosted.clone())).is_some()
+                {
+                    // (Out of one, into the other: counted once, unless it
+                    // lingered already.)
+                    shown_filter(handle, false);
                 }
                 unbind.push((handle, hosted));
             }
@@ -4746,8 +4801,7 @@ fn feed_made(
             o.fed.get(&key).and_then(|f| f.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone()))
         });
         let footprints = cached.or_else(|| {
-            // SAFETY: a live resource.
-            let f = Arc::new(footprints(&unsafe { host.texture.GetDesc() }, first, 0)?);
+            let f = Arc::new(footprints(&host.desc(), first, 0)?);
             with_objects(|o| {
                 if let Some(fed) = o.fed.get_mut(&key) {
                     fed.footprints.push((first, f.clone()));
@@ -6653,6 +6707,26 @@ pub(crate) fn test_drain_pending(address: u64) -> usize {
 
 #[cfg(test)]
 mod tests {
+    /// A handle counted into the shown slots' filter is reported as maybe
+    /// shown until counted out as often.
+    #[test]
+    fn the_shown_filter_counts_a_slot_in_and_out() {
+        // (A handle of no title heap: other tests' slots meet its place only
+        // by chance, and then only add to its count.)
+        let handle = 0x7F00_0000_0000_0040u64;
+        let count = || super::SHOWN_FILTER[super::shown_place(handle)].load(Relaxed);
+        let before = count();
+        super::shown_filter(handle, true);
+        super::shown_filter(handle, true);
+        assert!(super::may_be_shown(handle));
+        super::shown_filter(handle, false);
+        assert!(super::may_be_shown(handle), "still in one of the maps");
+        super::shown_filter(handle, false);
+        if before == 0 && count() == 0 {
+            assert!(!super::may_be_shown(handle));
+        }
+    }
+
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::panic::{AssertUnwindSafe, catch_unwind};

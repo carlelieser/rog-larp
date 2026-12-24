@@ -1,7 +1,7 @@
 //! Retail call sites, split boundaries and the per-worker bindings skipped by a split.
 
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 static FREE: AtomicUsize = AtomicUsize::new(0);
 
@@ -12,6 +12,23 @@ const LOCK: usize = 0x04E9_B640;
 const EVENT: usize = 0x5930;
 const EXEC: usize = 0x043C_4370;
 const HISTORY: usize = 0x0329_8510;
+/// The title's count of spare recording blocks (`lock cmpxchg` at
+/// title+0x49FD, given back at title+0x57471).
+const SPARES: usize = 0x09C3_D7EC;
+/// The title's per-rank block budgets (`subrender_rank_budget`), moved.
+const RANK_BUDGETS: usize = 0x09C3_D7F0;
+/// The title's block pool records and their count.
+const POOLS: usize = 0x09C3_BE60;
+const POOL_COUNT: usize = 0x09C3_D7E0;
+/// Room for this many records: up to the records' lock at title+0x9C3D7B0.
+const RECORDS: usize = (0x09C3_D7B0 - POOLS) / 0x30;
+/// The render thread's mark of the slot it waits on, after a batch.
+const MARK: usize = 0x055A_CF10;
+/// The title's WaitForSingleObject(handle, INFINITE) wrapper.
+const WAIT: usize = 0x0017_84D0;
+/// The worker queue's lock, and the title's unlock of it.
+const QUEUE: usize = 0x09C3_BE30;
+const UNLOCK: usize = 0x04E9_B630;
 
 unsafe extern "C" {
     fn larp_light_begin();
@@ -31,6 +48,7 @@ fn calls(
         (0x043C_3B41, LOCK, batch_lock as *const ()),
         (0x043C_42AC, LOCK, pop_lock as *const ()),
         (0x043C_430F, EXEC, execute as *const ()),
+        (0x043C_3D4F, MARK, consume as *const ()),
         (0x015B_4B71, MARKER, larp_light_begin as *const ()),
         (0x015B_5120, DEPTH, larp_light_depth as *const ()),
         (0x015B_58AE, MARKER, past_46 as *const ()),
@@ -60,6 +78,7 @@ pub(in crate::subrender) fn place(
         free_phase as *const () as usize,
         &FREE,
     )?;
+    larp_gpu::stall_also_with(say_stall);
     calls(|site, bytes, hook| {
         // SAFETY: the caller checked the retail hash and runner before startup.
         // Each replacement matches this call's ABI, and call_site verifies its bytes.
@@ -385,7 +404,17 @@ unsafe fn reorder(batch: bool) -> bool {
     // to the title's aligned semaphore, published by its signalling thread.
     unsafe {
         with_ring(base + 0x09C3_BA30, base + 0x09C3_BE48, |ring| {
-            state().reorder(ring, workers, batch, |s, task| {
+            let mut before = [0usize; CAP];
+            let mut len = 0;
+            while len < ring.count.min(CAP) {
+                let slot = ring.entries[ring.slot(len)];
+                if slot == 0 {
+                    break;
+                }
+                before[len] = slot;
+                len += 1;
+            }
+            let promoted = state().reorder(ring, workers, batch, |s, task| {
                 let addr = (task as *const usize).read();
                 if addr == 0 {
                     return Job {
@@ -398,9 +427,112 @@ unsafe fn reorder(batch: bool) -> bool {
                 let ready = phase.dep == 0
                     || (*(phase.dep as *const AtomicI32)).load(Ordering::Acquire) < 0;
                 s.job(task, addr, phase, base, ready)
-            })
+            });
+            // The queue keeps the title's slots in its order; the tasks
+            // move between them ([`Identity`]). Queued slots are untouched:
+            // workers read a slot's task only after popping it, under this
+            // lock, and the title's rebalance (title+0x4DEB5A0, under the
+            // records' lock) only its ended flag, rank and block word.
+            let mut after = [0usize; CAP];
+            for (i, a) in after[..len].iter_mut().enumerate() {
+                *a = ring.entries[ring.slot(i)];
+            }
+            carry(&before[..len], &after[..len], |slot| identity(slot), |slot, t| set_identity(slot, t));
+            for (i, &slot) in before[..len].iter().enumerate() {
+                let at = ring.slot(i);
+                ring.entries[at] = slot;
+            }
+            promoted
         })
     }
+}
+
+/// # Safety
+/// `slot` is a live task record of the title's.
+unsafe fn identity(slot: usize) -> Identity {
+    // SAFETY: the caller's record; the offsets of [`Identity`].
+    unsafe {
+        Identity {
+            phase: ((slot) as *const usize).read(),
+            id: ((slot + 0x08) as *const u32).read(),
+            list: ((slot + 0x10) as *const usize).read(),
+            seq: ((slot + 0x2C) as *const u32).read(),
+        }
+    }
+}
+
+/// # Safety
+/// `slot` is a task record of the title's no worker holds.
+unsafe fn set_identity(slot: usize, t: Identity) {
+    // SAFETY: the caller's record; the offsets of [`Identity`].
+    unsafe {
+        ((slot) as *mut usize).write(t.phase);
+        ((slot + 0x08) as *mut u32).write(t.id);
+        ((slot + 0x10) as *mut usize).write(t.list);
+        ((slot + 0x2C) as *mut u32).write(t.seq);
+    }
+}
+
+/// The render thread's progress through a batch's slots in [`consume`]:
+/// the first task's place in the frame's order, and how many slots from
+/// the first it has marked and waited for.
+static BATCH: Mutex<(u32, usize)> = Mutex::new((0, 0));
+
+/// The render thread's call, slot by slot after a batch is queued, that
+/// marks the slot it waits on (title+0x55ACF10, on the block word) before
+/// waiting for the slot's event and submitting the slot's list.
+///
+/// Slot `i` must hold the batch's `i`-th task when its list is submitted.
+/// Tasks moved between queued slots, so it is found among the ended slots:
+/// slots are marked, waited for and their events set again (for the title's
+/// own wait that follows) in slot order, as the title waits, from the first
+/// not yet waited until the task is in one of them; then it and slot `i`'s
+/// task (both ended, so no worker holds either) trade slots. With no task
+/// moved this is the title's own mark and wait.
+extern "system" fn consume(word: usize) -> u64 {
+    let base = image();
+    let head = base + POOLS + 0x28;
+    // SAFETY: the verified callee at this site, on the block word it gets.
+    let mark: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(base + MARK) };
+    // SAFETY: the title's WaitForSingleObject(INFINITE) wrapper.
+    let wait: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(base + WAIT) };
+    let Some(i) = word.checked_sub(head).map(|d| d / 0x30).filter(|&i| i < RECORDS) else {
+        return mark(word);
+    };
+    let record = |k: usize| base + POOLS + k * 0x30;
+    let mut batch = BATCH.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the batch's records, 0x30 bytes from title+0x9C3BE60, their
+    // count at title+0x9C3D7E0, which the render thread set queueing them.
+    // Queued slots' tasks change only under the queue's lock, taken here to
+    // read them; an ended slot's task no longer changes.
+    unsafe {
+        let count = ((base + POOL_COUNT) as *const u32).read().min(RECORDS as u32) as usize;
+        if i == 0 {
+            lock(base + QUEUE);
+            let seq = (0..count).map(|k| identity(record(k)).seq).min().unwrap_or(0);
+            // SAFETY: the title's unlock of the queue it was just locked by.
+            let unlock: extern "system" fn(usize) -> usize = std::mem::transmute(base + UNLOCK);
+            unlock(base + QUEUE);
+            *batch = (seq, 0);
+        }
+        let (first, waited) = &mut *batch;
+        settle(
+            i,
+            count,
+            *first,
+            waited,
+            |k| identity(record(k)),
+            |k, t| set_identity(record(k), t),
+            |k| {
+                mark(record(k) + 0x28);
+                let event = ((record(k) + 0x18) as *const usize).read();
+                wait(event);
+                // Set again for the title's own wait on it.
+                wake(event);
+            },
+        );
+    }
+    0
 }
 
 extern "system" fn batch_lock(mutex: usize) -> usize {
@@ -418,6 +550,112 @@ extern "system" fn pop_lock(mutex: usize) -> usize {
     // SAFETY: this lock immediately precedes the worker's pop.
     PROMOTED.set(unsafe { reorder(false) });
     result
+}
+
+/// What each title worker is executing, by the title's worker index, for
+/// a stall's report: the phase's id in bits 32-63, its entry's offset in
+/// the title (in 16 bytes) in bits 8-31, its part in bits 1-7 and bit 0
+/// set; 0 between tasks.
+static RUNNING: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+
+/// Notes the task at `addr` (a phase, 0 for none) as this worker's.
+fn note_running(addr: usize, part: Part, base: usize) -> Option<usize> {
+    // SAFETY: a title worker, whose TLS block the title initialized.
+    let block = unsafe { tls() };
+    if block == 0 {
+        return None;
+    }
+    // SAFETY: as above; the worker's index byte, as bind_part reads it.
+    let worker = usize::from(unsafe { *((block + 0x1294) as *const u8) });
+    let slot = RUNNING.get(worker)?;
+    let (id, entry) = if addr == 0 {
+        (0, 0)
+    } else {
+        // SAFETY: the phase the worker holds for the call.
+        let phase = unsafe { (addr as *const Phase).read() };
+        (u64::from(phase.id), (phase.entry.wrapping_sub(base) as u64 >> 4) & 0xFF_FFFF)
+    };
+    slot.store(id << 32 | entry << 8 | (part as u64) << 1 | 1, Ordering::Relaxed);
+    Some(worker)
+}
+
+/// The title's recording-block spares (the count its block allocator
+/// takes from once a context's own blocks are used up) and what every
+/// worker is executing, said once with a stall's stacks.
+fn say_stall() {
+    let base = image();
+    // SAFETY: a u32 in the mapped title's data, read for a report.
+    let spares = unsafe { ((base + SPARES) as *const u32).read_volatile() };
+    let mut running = String::new();
+    for (w, slot) in RUNNING.iter().enumerate() {
+        let v = slot.load(Ordering::Relaxed);
+        if v != 0 {
+            let part = [Part::Whole, Part::A1, Part::A2, Part::B, Part::C, Part::WaterA, Part::WaterB]
+                .get(((v >> 1) & 0x7F) as usize)
+                .copied()
+                .unwrap_or_default();
+            running += &format!(" worker {w}: phase {} at title+{:#x} ({part:?});", v >> 32, ((v >> 8) & 0xFF_FFFF) << 4);
+        }
+    }
+    // The title's block pool records (0x30 bytes each from title+0x9C3BE60,
+    // their count at title+0x9C3D7E0; the word at +0x28: byte 0 blocks,
+    // 1 in use, 2 borrowed from the spares, bits 28-31 a sleeping worker),
+    // as its rebalance at title+0x4DEB5A0 walks them.
+    // SAFETY: the title's static array and count, read for a report.
+    let pools = unsafe {
+        let count = ((base + POOL_COUNT) as *const u32).read_volatile().min(135) as usize;
+        let (mut blocks, mut used, mut borrowed) = (0u32, 0u32, 0u32);
+        let mut sleepers = String::new();
+        let mut near = String::new();
+        // The worker queue as it stands (read without its lock: a report).
+        let mut ring_tasks = [0usize; CAP];
+        let mut ring_count = 0;
+        let counters = (base + 0x09C3_BE48) as *const u32;
+        let (head, queued) = (counters.add(1).read_volatile() as usize, counters.add(2).read_volatile() as usize);
+        let entries = (base + 0x09C3_BA30) as *const usize;
+        for i in 0..queued.min(CAP) {
+            ring_tasks[i] = entries.add((head + 1 + i) % CAP).read_volatile();
+            ring_count += 1;
+        }
+        for r in 0..count {
+            let record = base + POOLS + r * 0x30;
+            let word = ((record + 0x28) as *const u32).read_volatile();
+            let (b, u, l) = (word & 0xFF, word >> 8 & 0xFF, word >> 16 & 0xFF);
+            blocks += b;
+            used += u;
+            borrowed += l;
+            let ended = ((record + 0x20) as *const u8).read_volatile() != 0;
+            let rank = ((record + 0x24) as *const u32).read_volatile();
+            if !ended && rank < 12 {
+                let phase = ((record as *const usize).read_volatile() as *const Phase).read();
+                let queued = (0..ring_count).any(|i| ring_tasks[i] == record);
+                near += &format!(" #{r} n {rank} {u}/{b} phase {} at title+{:#x}{};", phase.id, phase.entry.wrapping_sub(base), if queued { " queued" } else { "" });
+            }
+            if word >> 28 != 0 || (u >= b && b != 0) {
+                let flag = ((record + 0x20) as *const u8).read_volatile();
+                let n = ((record + 0x24) as *const u32).read_volatile();
+                sleepers += &format!(" #{r} {u}/{b} borrowed {l} sleeper {} flag {flag} n {n};", word >> 28);
+            }
+        }
+        format!(" {count} records, {used} of {blocks} blocks in use, {borrowed} borrowed, {ring_count} queued; unended at the near ranks:{near} full or slept on:{sleepers}")
+    };
+    let mut ranks = String::new();
+    if let Some(live) = super::super::LIVE.get() {
+        if let Some(i) = live.table.tables.iter().position(|t| t.rva == RANK_BUDGETS) {
+            for r in 0..super::super::BUILT + live.added.len() {
+                // SAFETY: the moved array of u32 budgets, one per rank.
+                let budget = unsafe { ((live.homes[i] + r * 4) as *const u32).read_volatile() };
+                ranks += &format!(" {budget}");
+            }
+        }
+    }
+    let (split, pops, promoted) = match STATE.try_lock() {
+        Ok(s) => (format!("{}", s.frame.lighting != 0 || s.frame.water != 0), s.pops, s.promoted),
+        Err(_) => ("(state locked)".to_string(), 0, 0),
+    };
+    tracing::warn!(
+        "stall: recording tasks: title block spares {spares}; rank budgets{ranks}; split frame {split}, {pops} pops, {promoted} promoted;{running} pools:{pools}"
+    );
 }
 
 extern "system" fn execute(task: usize, ctx: usize, async_ctx: usize) -> u64 {
@@ -440,6 +678,7 @@ extern "system" fn execute(task: usize, ctx: usize, async_ctx: usize) -> u64 {
         Part::WaterB => wait_for(Part::WaterA),
         _ => {}
     }
+    let worker = note_running(addr, part, base);
     let previous = PART.replace(part);
     // SAFETY: original worker call at the verified site, with its three arguments.
     let exec: extern "system" fn(usize, usize, usize) -> u64 =
@@ -448,6 +687,9 @@ extern "system" fn execute(task: usize, ctx: usize, async_ctx: usize) -> u64 {
     let result = exec(task, ctx, async_ctx);
     let elapsed = start.elapsed().as_micros();
     PART.set(previous);
+    if let Some(w) = worker {
+        RUNNING[w].store(0, Ordering::Relaxed);
+    }
     // An early return before marker 0x47 must also release B.
     if part == Part::A2 {
         signal(Part::A2);
@@ -474,6 +716,7 @@ mod tests {
             (0x043C_3B41, 0x00AD_7AFA),
             (0x043C_42AC, 0x00AD_738F),
             (0x043C_430F, 0x0000_005C),
+            (0x043C_3D4F, 0x011E_91BC),
             (0x015B_4B71, 0xFEDB_4EDA),
             (0x015B_5120, 0x03B1_7A4B),
             (0x015B_58AE, 0xFEDB_419D),

@@ -1228,6 +1228,11 @@ impl Module {
                 let effects = effects.as_deref().expect("effects computed");
                 self.drop_dead_insts(effects);
             }
+            if zeros && crate::emit::lower::least_size_zero_tests() && self.zero_tests_as_least_size() {
+                // (with the declarations it may have added)
+                let effects = self.effects();
+                self.drop_dead_insts(&effects);
+            }
             self.drop_unused_functions();
             self.drop_unused_tables();
         }
@@ -1595,6 +1600,88 @@ impl Module {
             }
         }
         changed
+    }
+
+    /// The condition `a == 0 || b == 0` of each legacy product left a select,
+    /// `(a == 0 || b == 0) ? +0 : a * b` (or its bits), as `min(|a|, |b|) == 0`, made for that
+    /// select alone. The two hold for the same `a` and `b`: a NaN is no zero, and the least of
+    /// a NaN and `x` is `x` (DXIL's `FMin`), so the least is a zero only where a factor is one.
+    /// Mesa makes one `v_mul_dx9_zero_f32` of exactly that form
+    /// (`nir_opt_algebraic.py`, "Optimize open-coded fmulz"), and of the two compares only
+    /// where it may take either of them away, which it may not where another product reads
+    /// it too; then the product, both compares, their `or` and the select stay. Mesa makes
+    /// the plain product of the one instruction only where it proves both factors finite (or
+    /// one finite and no zero), which is where [`Self::drop_zero_signs`] leaves the bits
+    /// masked: a select it leaves is one no host changes ([`Self::select_is_kept`]), or one
+    /// whose zero's sign nothing sees.
+    fn zero_tests_as_least_size(&mut self) -> bool {
+        let zero_test = |m: &Self, c: V| -> Option<V> {
+            let V::Inst(i) = c else { return None };
+            let Op::Cmp(pred::OEQ, x, y) = m.insts[i as usize].op else { return None };
+            let zero = |v| m.float_k(v).is_some_and(|k| k == 0.0);
+            if zero(y) && !zero(x) {
+                Some(x)
+            } else if zero(x) && !zero(y) {
+                Some(y)
+            } else {
+                None
+            }
+        };
+        let float = |m: &Self, v: V| m.types[m.type_of(v).0 as usize] == TypeDef::Float;
+        // (select, its block, the factors)
+        let mut found: Vec<(u32, usize, V, V)> = Vec::new();
+        for (b, block) in self.blocks.iter().enumerate() {
+            for &i in &block.body {
+                let Op::Select(c, t, f) = self.insts[i as usize].op else { continue };
+                let none = self.int_value(t).or_else(|| self.float_k(t).map(|k| i64::from(k.to_bits())));
+                if none != Some(0) {
+                    continue;
+                }
+                let Some((_, a, bb)) = self.product_of_bits(f) else { continue };
+                let V::Inst(ci) = c else { continue };
+                let Op::Bin(Bin::Or, x, y) = self.insts[ci as usize].op else { continue };
+                let (Some(p), Some(q)) = (zero_test(self, x), zero_test(self, y)) else { continue };
+                if (p == a && q == bb || p == bb && q == a) && a != bb && float(self, a) && float(self, bb) {
+                    found.push((i, b, a, bb));
+                }
+            }
+        }
+        if found.is_empty() {
+            return false;
+        }
+        let f32t = self.float();
+        let i32t = self.int(32);
+        let unary_ty = self.func_ty(f32t, vec![i32t, f32t]);
+        self.ptr(unary_ty);
+        let binary_ty = self.func_ty(f32t, vec![i32t, f32t, f32t]);
+        self.ptr(binary_ty);
+        let unary = self.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+        let binary = self.function("dx.op.binary.f32", binary_ty, Some(Attr::ReadNone), false);
+        let (fabs, fmin, zero) = (self.i32(6), self.i32(36), self.f32(0));
+        let mut at: FxHashMap<u32, (V, V)> = FxHashMap::default();
+        let mut blocks: Vec<usize> = Vec::new();
+        for &(i, b, a, bb) in &found {
+            at.insert(i, (a, bb));
+            blocks.push(b);
+        }
+        blocks.sort_unstable();
+        blocks.dedup();
+        for b in blocks {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            for id in body {
+                if let Some(&(a, bb)) = at.get(&id) {
+                    let ma = self.call(b, unary, vec![fabs, a]);
+                    let mb = self.call(b, unary, vec![fabs, bb]);
+                    let least = self.call(b, binary, vec![fmin, ma, mb]);
+                    let z = self.cmp(b, pred::OEQ, least, zero);
+                    if let Op::Select(c, ..) = &mut self.insts[id as usize].op {
+                        *c = z;
+                    }
+                }
+                self.blocks[b].body.push(id);
+            }
+        }
+        true
     }
 
     /// Whether no compiler can make the plain product of the legacy product `i` written as a
@@ -9711,6 +9798,88 @@ mod tests {
         }
     }
 
+    /// [`Module::zero_tests_as_least_size`]: a legacy product's select asks `min(|a|, |b|) == 0`
+    /// in place of `a == 0 || b == 0`, each select a compare of its own (the two compares go
+    /// once nothing else reads them), and a select of another condition stays as it was.
+    #[test]
+    fn legacy_mul_zero_tests_become_one_compare_of_the_least_size() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::emit::lower::TEST_LEAST_SIZE_ZERO_TESTS.set(None);
+            }
+        }
+        let _reset = Reset;
+        let build = |on: bool| {
+            crate::emit::lower::TEST_LEAST_SIZE_ZERO_TESTS.set(Some(on));
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let f32t = k.m.float();
+            let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+            let raw = |k: &mut Kit, at| {
+                let x = k.m.call(k.b, k.reads, vec![k0, at]);
+                k.m.cast(k.b, Cast::Bitcast, x, f32t)
+            };
+            let (a, b, c) = (raw(&mut k, k0), raw(&mut k, k1), raw(&mut k, k2));
+            let f0 = k.m.f32(0);
+            // a * b and a * c share `a == 0`; a * b also feeds a select of its own.
+            let za = k.m.cmp(k.b, pred::OEQ, a, f0);
+            let zb = k.m.cmp(k.b, pred::OEQ, b, f0);
+            let zc = k.m.cmp(k.b, pred::OEQ, c, f0);
+            let ab = k.m.bin(k.b, Bin::Mul, a, b);
+            let ac = k.m.bin(k.b, Bin::Mul, a, c);
+            let z_ab = k.m.bin(k.b, Bin::Or, za, zb);
+            let z_ac = k.m.bin(k.b, Bin::Or, za, zc);
+            let s_ab = k.m.select(k.b, z_ab, f0, ab);
+            let s_ac = k.m.select(k.b, z_ac, f0, ac);
+            let other = k.m.cmp(k.b, pred::OLT, a, b);
+            let s_other = k.m.select(k.b, other, f0, ab);
+            let outs: Vec<V> = [s_ab, s_ac, s_other].into_iter().map(|v| k.m.cast(k.b, Cast::Bitcast, v, i32t)).collect();
+            k.m.call(k.b, k.writes, vec![outs[0], outs[1]]);
+            k.m.call(k.b, k.writes, vec![outs[2], outs[2]]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(ALL);
+            k.m
+        };
+        let named = |m: &Module, f: u32| m.funcs[f as usize].name.clone();
+        for on in [false, true] {
+            let m = build(on);
+            let body = &m.blocks[0].body;
+            let ops: Vec<&Op> = body.iter().map(|&i| &m.insts[i as usize].op).collect();
+            let ors = ops.iter().filter(|o| matches!(o, Op::Bin(Bin::Or, ..))).count();
+            let least = ops
+                .iter()
+                .filter(|o| matches!(o, Op::Call(f, args) if named(&m, *f) == "dx.op.binary.f32" && m.int_value(args[0]) == Some(36)))
+                .count();
+            let selects: Vec<V> = body
+                .iter()
+                .filter_map(|&i| match m.insts[i as usize].op {
+                    Op::Select(c, ..) => Some(c),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(selects.len(), 3, "on={on}: the three selects stay");
+            if !on {
+                assert_eq!((ors, least), (2, 0), "off: the compares as written");
+                continue;
+            }
+            assert_eq!((ors, least), (0, 2), "on: one least size per legacy product, no `or` left");
+            let least_size_test = |c: V| {
+                let V::Inst(i) = c else { return false };
+                let Op::Cmp(pred::OEQ, x, z) = m.insts[i as usize].op else { return false };
+                let V::Inst(x) = x else { return false };
+                m.float_k(z) == Some(0.0)
+                    && matches!(&m.insts[x as usize].op, Op::Call(f, args) if named(&m, *f) == "dx.op.binary.f32"
+                        && m.int_value(args[0]) == Some(36)
+                        && args[1..].iter().all(|&v| matches!(v, V::Inst(j)
+                            if matches!(&m.insts[j as usize].op, Op::Call(g, a) if named(&m, *g) == "dx.op.unary.f32" && m.int_value(a[0]) == Some(6)))))
+            };
+            assert_eq!(selects.iter().filter(|&&c| least_size_test(c)).count(), 2);
+            assert!(matches!(selects[2], V::Inst(i) if matches!(m.insts[i as usize].op, Op::Cmp(pred::OLT, ..))));
+            m.write();
+        }
+    }
+
     /// [`Module::drop_zero_signs`]: a legacy product under an integer mask is a select again
     /// where no reader tells -0 from +0, and where no host can prove that its factors let it
     /// make the plain product of the select; else it keeps the mask.
@@ -9826,6 +9995,15 @@ mod tests {
             }
         }
         let _guard = FloatBitsGuard(crate::emit::lower::set_test_host_float_bits(Some(0)));
+        // (the compares counted below are the ones written, on every host)
+        struct LeastSizeGuard;
+        impl Drop for LeastSizeGuard {
+            fn drop(&mut self) {
+                crate::emit::lower::TEST_LEAST_SIZE_ZERO_TESTS.set(None);
+            }
+        }
+        let _least = LeastSizeGuard;
+        crate::emit::lower::TEST_LEAST_SIZE_ZERO_TESTS.set(Some(false));
 
         // 1. Extended known_u32_max (Phi, Ubfe, Shl+LShr) & f32 finiteness/nonzero bounds.
         let mut k = kit();
