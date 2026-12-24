@@ -99,10 +99,10 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// of them.
 ///
 /// A stage with [`super::HostShader::list_pairs`] (every translation) reads
-/// its lists in the entry form instead: entry `b / 32` of a list is the four
-/// dwords [`list_entry`] makes of its word, at byte `16 * (b / 32)`, and a
-/// view table's user-data dword is the byte offset of the list times 2. The
-/// word form above stays for the hand replacements' code.
+/// its lists in the pair form instead: entry `b / 32` of a list is the two
+/// dwords [`list_pair`] makes of its word, at byte `8 * (b / 32)`, and a view
+/// table's user-data dword is the byte offset of the list times 4. The word
+/// form above stays for the hand replacements' code.
 pub const SLOT_TABLES: u8 = 252;
 
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
@@ -139,55 +139,35 @@ pub fn heap_view_slot() -> u32 {
     view_title_limit() + 1
 }
 
-/// Bytes of one entry of a table's list in the entry form
-/// ([`super::HostShader::list_pairs`]): four dwords, [`list_entry`].
-pub const LIST_ENTRY_BYTES: u32 = 16;
+/// Bytes of one entry of a table's list in the pair form
+/// ([`super::HostShader::list_pairs`]): two dwords, [`list_pair`].
+pub const LIST_PAIR_BYTES: u32 = 8;
 
-/// The most entries of a table a stage reads at places its code fixes
-/// without clamping the slots it finds there ([`super::HostShader::list_reach`]):
-/// past it, every read clamps.
-pub const LIST_REACH_MOST: u32 = 1 << 12;
-
-/// The entry of a table's list in the entry form
+/// The entry of a table's list in the pair form
 /// ([`super::HostShader::list_pairs`]) for the list word `word` (a slot word,
-/// or a [`CONSTANTS_IN_HEAP`] / [`BYTES_IN_HEAP`] word): the word decoded
-/// where the host writes it, once for each kind of use, so that a shader
-/// takes each dword as it is. With `pair` the word, or for a word with bit
-/// 31, bit 31 and the heap view's slot ([`heap_view_slot`]):
+/// or a [`CONSTANTS_IN_HEAP`] / [`BYTES_IN_HEAP`] word), decoded where the
+/// host writes it, so that a shader takes each dword as it is:
 ///
-/// - dword 0, the slot of a handle that is no raw shader view's: `pair`
-///   clamped to the null slot `null` ([`view_heap_limit`], none for 0), as
-///   the shader's heap handle clamps it (a word with bit 31 reads the null
-///   slot).
-/// - dword 1, the slot of a raw view's handle: the low 31 bits of `pair`
-///   (the heap view's slot where the word's bytes lie in the heap view,
-///   else the slot) clamped to the null slot the same way.
-/// - dword 2, the byte at which the bytes begin in the heap view, below
+/// - dword 0, the slot: a slot word as it is; for a word with bit 31, bit 31
+///   and the heap view's slot ([`heap_view_slot`]). A handle that is no raw
+///   shader view's clamps it to the null slot as it clamped the word (bit 31
+///   set either way); a raw view's handle takes its low 31 bits: the heap
+///   view's slot where the word's bytes lie in the heap view, else the slot.
+/// - dword 1, the byte at which the bytes begin in the heap view, below
 ///   2^31: the word's 16-byte units and [`BYTES_PLACE`] steps of 4 bytes,
 ///   at most `0x7fff_ffff`; 0 for a slot word. Constants (on 16 bytes) take
 ///   its bits `4..30`, which drops the place and keeps the 16-byte units,
 ///   at most `0x07ff_ffff` of them, as the word's decoding did.
-/// - dword 3, `pair` itself: bit 31 says the bytes lie in the heap view,
-///   and its slot bits pick the shift of the view ([`SLOT_SHIFTS`]) and its
-///   stride word ([`SLOT_STRIDES`]) as the word's did.
 ///
-/// A read at a place the host's list may not hold (past it, at a place the
-/// code computes) clamps dwords 0 and 1 again, which changes nothing in an
-/// entry made here.
-///
-/// `heap_view` is [`heap_view_slot`] and `null` [`view_heap_limit`] (taken
-/// once by a caller that writes many).
+/// `heap_view` is [`heap_view_slot`] (taken once by a caller that writes many).
 #[inline]
-pub fn list_entry(word: u32, heap_view: u32, null: u32) -> [u32; 4] {
-    let null = if null == 0 { u32::MAX } else { null };
+pub fn list_pair(word: u32, heap_view: u32) -> [u32; 2] {
     if word & BYTES_IN_HEAP == 0 {
-        let slot = word.min(null);
-        return [slot, slot, 0, word];
+        return [word, 0];
     }
     const PLACE_AT: u32 = BYTES_PLACE.trailing_zeros() - 2;
     let bytes = word << 4 | (word >> PLACE_AT & BYTES_PLACE >> PLACE_AT);
-    let pair = BYTES_IN_HEAP | heap_view;
-    [pair.min(null), (pair & !BYTES_IN_HEAP).min(null), bytes.min(0x7fff_ffff), pair]
+    [BYTES_IN_HEAP | heap_view, bytes.min(0x7fff_ffff)]
 }
 
 /// Entries of the loop report's buffer ([`loop_report_slot`]), a power of
@@ -895,15 +875,6 @@ impl Shader {
         )
     }
 
-    /// [`Self::heap_handle`] of a view slot a table list's entry holds already clamped
-    /// ([`list_entry`]: the host took it to the null slot as this would), read from a
-    /// place the host's list is known to hold ([`super::HostShader::list_reach`]): the
-    /// same handle without the `VIEW_LIMIT` clamp.
-    pub fn listed_heap_handle(&mut self, block: usize, index: V, nonuniform: bool, props: (u32, u32)) -> V {
-        let first_lane = super::lower::heap_first_lane_enabled();
-        self.heap_handle_clamped(block, index, false, nonuniform, props, first_lane, false)
-    }
-
     fn heap_handle_with_first_lane(
         &mut self,
         block: usize,
@@ -912,20 +883,6 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
         first_lane: bool,
-    ) -> V {
-        self.heap_handle_clamped(block, index, sampler, nonuniform, props, first_lane, true)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn heap_handle_clamped(
-        &mut self,
-        block: usize,
-        index: V,
-        sampler: bool,
-        nonuniform: bool,
-        props: (u32, u32),
-        first_lane: bool,
-        clamp: bool,
     ) -> V {
         // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636): table-backed
         // descriptor indices come from `rawBufferLoad` (VGPR). Scalarizing a
@@ -947,7 +904,7 @@ impl Shader {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && limit != 0 && clamp {
+        let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
             let i32t = self.t.i32;
             let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
@@ -2127,16 +2084,15 @@ mod mesh_fold_tests {
 }
 
 #[cfg(test)]
-mod list_entry_tests {
-    use super::{BYTES_IN_HEAP, BYTES_PLACE, list_entry};
+mod list_pair_tests {
+    use super::{BYTES_IN_HEAP, BYTES_PLACE, list_pair};
 
-    /// What the translation took of a table list's word before the entry form (`lower`
-    /// `listed`, `in_heap`, `table_constants`, `heap_bytes`, `listed_shift_bounded`,
-    /// `table_slot_word`), and what it takes of the entry: the same for every word, under
-    /// any heap view slot and null slot (`VIEW_LIMIT`) above it, none (0) included; and
-    /// what a read that clamps again takes of an entry, the same.
+    /// What the translation took of a table list's word before the pair form (`lower`
+    /// `listed`, `in_heap`, `table_constants`, `heap_bytes`, `listed_shift_bounded`), and
+    /// what it takes of the pair: the same for every word, under any heap view slot and null
+    /// slot (`VIEW_LIMIT`) above it.
     #[test]
-    fn entries_decode_as_the_words_did() {
+    fn pairs_decode_as_the_words_did() {
         let mut words: Vec<u32> = vec![0, 1, 2, 0x0fff_ffff, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
         for units in [0u32, 1, 2, 0x07ff_fffe, 0x07ff_ffff, 0x0800_0000, 0x0800_0001, 0x0fff_ffff] {
             for place in 0..4 {
@@ -2151,22 +2107,16 @@ mod list_entry_tests {
             words.push(x as u32);
             words.push(x as u32 & !0x7000_0000);
         }
-        for (heap_view, null) in [(14u32, 15u32), (606_783, 1_000_000), (1 << 20, (1 << 21) - 1), (606_783, 0)] {
-            let clamp = |v: u32| if null == 0 { v } else { v.min(null) };
+        for (heap_view, null) in [(14u32, 15u32), (606_783, 1_000_000), (1 << 20, (1 << 21) - 1)] {
             for &w in &words {
-                let [typed, raw, offset, word] = list_entry(w, heap_view, null);
+                let [slot, offset] = list_pair(w, heap_view);
                 let in_heap = (w as i32) < 0;
-                // The word's dword as the pair form had it before (the slot bits and bit 31).
-                let pair = if in_heap { BYTES_IN_HEAP | heap_view } else { w };
-                assert_eq!(word, pair, "{w:#x}: the word");
-                assert_eq!((word as i32) < 0, in_heap, "{w:#x}: in the heap view");
+                assert_eq!((slot as i32) < 0, in_heap, "{w:#x}: in the heap view");
                 // A handle that is no raw view's: the word, to the null slot.
-                assert_eq!(typed, clamp(pair), "{w:#x}: slot alone");
-                assert_eq!(clamp(typed), typed, "{w:#x}: slot alone, clamped again");
+                assert_eq!(slot.min(null), w.min(null), "{w:#x}: slot alone");
                 // A raw view's handle: the heap view's slot or the word, to the null slot.
-                let raw_was = if in_heap { heap_view } else { w };
-                assert_eq!(raw, clamp(raw_was), "{w:#x}: raw slot");
-                assert_eq!(clamp(raw), raw, "{w:#x}: raw slot, clamped again");
+                let raw = if in_heap { heap_view } else { w };
+                assert_eq!((slot & 0x7fff_ffff).min(null), raw.min(null), "{w:#x}: raw slot");
                 // Constants: their 16-byte units, at most 0x07ff_ffff.
                 let constants = if in_heap { (w & 0x0fff_ffff).min(0x07ff_ffff) << 4 } else { 0 };
                 assert_eq!(offset & 0x7fff_fff0, constants, "{w:#x}: constants");

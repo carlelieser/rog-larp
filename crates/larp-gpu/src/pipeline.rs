@@ -1655,7 +1655,6 @@ mod dxil_eviction_tests {
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
             list_pairs: false,
-            list_reach: Vec::new(),
         };
         Translated {
             code: Code::take(&mut host),

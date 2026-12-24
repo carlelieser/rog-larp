@@ -170,7 +170,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, LIST_ENTRY_BYTES, LIST_REACH_MOST, heap_view_slot, list_entry, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, LIST_PAIR_BYTES, heap_view_slot, list_pair, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -566,18 +566,11 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
-    /// It reads its tables' lists ([`SLOT_TABLES`]) in the entry form: each
-    /// entry four dwords, decoded by the host ([`list_entry`]), and a view
-    /// table's user-data dword the list's byte offset times 2. Every
+    /// It reads its tables' lists ([`SLOT_TABLES`]) in the pair form: each
+    /// entry two dwords, decoded by the host ([`list_pair`]), and a view
+    /// table's user-data dword the list's byte offset times 4. Every
     /// translation; never a hand replacement, which reads the word form.
     pub list_pairs: bool,
-    /// By view table (root parameter, in order), the entries its list must
-    /// hold: one past the last the program reads at a place its code fixes
-    /// and takes the slots of as they are, unclamped (at most
-    /// [`LIST_REACH_MOST`]). The host writes the null slot at any of them
-    /// past the table's end, and a list of null slots for a table it does
-    /// not list, so that every such read finds an entry [`list_entry`] made.
-    pub list_reach: Vec<(u8, u32)>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -740,7 +733,6 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         list_pairs: false,
-        list_reach: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -2207,7 +2199,6 @@ fn emit_program(
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
         list_pairs: true,
-        list_reach: l.list_reach,
     };
     Ok((shader, wave_size))
 }
@@ -2781,7 +2772,6 @@ mod tests {
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
             list_pairs: false,
-            list_reach: Vec::new(),
         }
     }
 

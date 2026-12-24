@@ -732,7 +732,6 @@ mod tests {
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
             list_pairs: false,
-            list_reach: Vec::new(),
         };
         (host, ops)
     }

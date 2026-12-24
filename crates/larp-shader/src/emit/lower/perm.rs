@@ -371,7 +371,6 @@ mod tests {
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
                 list_pairs: true,
-                list_reach: l.list_reach,
             }
         }
 

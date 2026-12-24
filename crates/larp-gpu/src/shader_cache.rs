@@ -748,11 +748,6 @@ fn encode_entry(
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
-    word(&mut out, s.list_reach.len() as u32);
-    for &(slot, entries) in &s.list_reach {
-        word(&mut out, u32::from(slot));
-        word(&mut out, entries);
-    }
 
     let flags = u32::from(meta.stores)
         | (u32::from(meta.stores_by_address) << 1)
@@ -879,11 +874,6 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedEntry> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
-    let n = r.word()? as usize;
-    let mut list_reach = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        list_reach.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
 
     let flags = r.word()?;
     if flags & !0xFFFF != 0 {
@@ -947,7 +937,6 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedEntry> {
             constant_reads,
             slot_views,
             list_pairs: flags & (1 << 7) != 0,
-            list_reach,
         },
         meta: NativeMeta {
             used,
