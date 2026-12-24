@@ -4309,8 +4309,10 @@ impl Module {
 
     /// [`FIXED`]: moves each read of one of the host's own tables
     /// ([`Self::fixed_read`]: the program writes none of them, and a raw read
-    /// faults nowhere) whose place is computed before its natural loop
-    /// (innermost first) to a block run once just before the loop's header,
+    /// faults nowhere) whose place is computed before the innermost natural
+    /// loop it is in to a block run once just before that loop's header (not
+    /// further: before an outer loop it would hold its register over all of
+    /// the outer loop's body, where only the inner loop takes it),
     /// with the extracts of its dwords and the chain of clamps and masks a
     /// dword alone feeds ([`Self::hoistable_index`], one value in for one
     /// out). A descriptor's entry in the stage's lists is then read once per
@@ -4419,7 +4421,7 @@ impl Module {
             let mut leaves: Vec<u32> = blocks
                 .iter()
                 .flat_map(|&b| self.blocks[b].body.iter().copied())
-                .filter(|&i| reads[i as usize] || place[i as usize])
+                .filter(|&i| !derived[i as usize] && (reads[i as usize] || place[i as usize]))
                 .collect();
             for &i in &leaves {
                 movable[i as usize] = true;
@@ -4474,7 +4476,10 @@ impl Module {
                             }
                         });
                         let wide = self.int_bits(inst.ty).is_some_and(|bits| bits > 1);
+                        // What left an inner loop stays before it: once per iteration of
+                        // this one, it holds its register over the inner loop alone.
                         let take = invariant
+                            && !derived[i as usize]
                             && match &inst.op {
                                 // A table's read (its result an aggregate of dwords).
                                 Op::Call(..) if self.int_bits(inst.ty).is_none() => movable[i as usize],
@@ -11549,6 +11554,57 @@ mod tests {
         assert_eq!(home(m, handle), Some(then), "the handle stays where it is used");
         assert_eq!(home(m, title), Some(then), "a title's buffer read stays");
         assert_eq!(home(m, varying), Some(then), "a place the loop makes stays");
+        m.write();
+    }
+
+    #[test]
+    fn fixed_moves_a_list_read_out_of_its_innermost_loop_only() {
+        let mut k = kit();
+        let entry = k.b;
+        let h = heap_fns(&mut k.m);
+        let m = &mut k.m;
+        let (i8t, i32t, i1t) = (m.int(8), m.int(32), m.int(1));
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let fb = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+        m.ptr(fb);
+        let binding = m.function("dx.op.createHandleFromBinding", fb, Some(Attr::ReadNone), false);
+        let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let fl = m.func_ty(res_ret, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(fl);
+        let load = m.function("dx.op.rawBufferLoad.i32", fl, Some(Attr::ReadOnly), false);
+        let (table, space, srv) = (m.i32(u32::from(SLOT_TABLES)), m.i32(ROOT_CBV_SPACE), m.i8(0));
+        let bind = m.aggregate(bind_ty, &[table, table, space, srv]);
+        let (op_bind, op_load, undef, pair, eight) =
+            (m.i32(217), m.i32(139), m.undef(i32t), m.i8(3), m.i32(8));
+        let (zero, one, at) = (m.i32(0), m.i32(1), m.i32(496));
+        let x = m.call(entry, k.reads, vec![one, one]);
+        let lists = m.call(entry, binding, vec![op_bind, bind, table, h.no]);
+        let lists = m.call(entry, h.ann, vec![h.op_ann, lists, h.props]);
+        let base = m.bin(entry, Bin::Add, x, at);
+        // entry -> outer -> pre -> inner (its own latch) -> olatch -> outer | exit.
+        let (outer, pre, inner, olatch, exit) =
+            (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        m.terminate(entry, Term::Br(outer));
+        let oc = m.phi(outer, i32t);
+        m.terminate(outer, Term::Br(pre));
+        m.terminate(pre, Term::Br(inner));
+        let ic = m.phi(inner, i32t);
+        let read = m.call(inner, load, vec![op_load, lists, base, undef, pair, eight]);
+        let slot = m.extract(inner, read, 0);
+        m.call(inner, k.writes, vec![slot, ic]);
+        let inext = m.bin(inner, Bin::Add, ic, one);
+        let imore = m.cmp(inner, pred::IULT, inext, x);
+        m.terminate(inner, Term::CondBr(imore, inner, olatch));
+        m.set_phi(ic, vec![(zero, pre), (inext, inner)]);
+        let onext = m.bin(olatch, Bin::Add, oc, one);
+        let omore = m.cmp(olatch, pred::IULT, onext, eight);
+        m.terminate(olatch, Term::CondBr(omore, outer, exit));
+        m.set_phi(oc, vec![(zero, entry), (onext, olatch)]);
+        m.terminate(exit, Term::Ret);
+        m.optimise(FIXED | DEAD);
+        assert_eq!(m.tables_out_of_loops(), (true, false));
+        assert_eq!(home(m, read), Some(pre), "before the inner loop, inside the outer one");
+        assert_eq!(home(m, slot), Some(pre));
         m.write();
     }
 
