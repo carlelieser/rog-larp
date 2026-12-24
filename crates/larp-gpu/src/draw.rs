@@ -1010,8 +1010,8 @@ struct Built {
     /// its words were last found.
     chunk: usize,
     offset: u64,
-    /// The same of its entries in the pair form
-    /// (`larp_shader::emit::list_pair`), which a translated stage reads
+    /// The same of its entries in the entry form
+    /// (`larp_shader::emit::list_entry`), which a translated stage reads
     /// (`Plan::pairs`); the hand replacements read the word form. Each form
     /// is written when a stage that reads it finds the list unwritten in it.
     pair_chunk: usize,
@@ -1233,11 +1233,11 @@ struct Placed {
 }
 
 /// Room for a stage's lists in scratch memory ([`State::place_form`]): in the
-/// word form, a dword an entry; in the pair form, 8 bytes an entry.
+/// word form, a dword an entry; in the entry form, 16 bytes an entry.
 #[derive(Clone, Copy)]
 enum Room {
     Words(*mut u32),
-    Pairs(*mut u64),
+    Pairs(*mut [u32; 4]),
 }
 
 #[derive(Clone, Copy)]
@@ -1269,22 +1269,22 @@ fn table_word(word: u32) -> u32 {
     }
 }
 
-/// Writes the list `words` at `to` in the pair form a translated stage reads
-/// (`larp_shader::emit::list_pair`, `Plan::pairs`): each word's slot and the
-/// byte its bytes begin at in the heap view, decoded here once rather than at
-/// every read in the shader.
+/// Writes the list `words` at `to` in the entry form a translated stage reads
+/// (`larp_shader::emit::list_entry`, `Plan::pairs`): each word's slot for
+/// either kind of handle, clamped to the null slot, the byte its bytes begin
+/// at in the heap view, and the word, decoded here once rather than at every
+/// read in the shader.
 ///
 /// # Safety
 ///
-/// `to` is 8-byte aligned, with room for `words.len()` entries of 8 bytes
-/// that nothing else writes.
+/// `to` has room for `words.len()` entries of 16 bytes that nothing else
+/// writes.
 #[inline]
-unsafe fn write_pairs(words: &[u32], to: *mut u64) {
-    let heap_view = larp_shader::emit::heap_view_slot();
+unsafe fn write_entries(words: &[u32], to: *mut [u32; 4]) {
+    let (heap_view, null) = (larp_shader::emit::heap_view_slot(), larp_shader::emit::view_heap_limit());
     for (k, &word) in words.iter().enumerate() {
-        let [slot, offset] = larp_shader::emit::list_pair(word, heap_view);
-        // SAFETY: entry k of the caller's room; dword 0 (the slot) first in memory.
-        unsafe { to.add(k).write(u64::from(slot) | u64::from(offset) << 32) };
+        // SAFETY: entry k of the caller's room.
+        unsafe { to.add(k).write(larp_shader::emit::list_entry(word, heap_view, null)) };
     }
 }
 
@@ -7689,7 +7689,7 @@ impl State {
         let StageListsScratch { words, starts, selected, viewed, twins, kinds } = lists;
         // The form the stage reads its lists in (`Plan::pairs`), and the bytes of an entry.
         let pairs = plan.pairs;
-        let unit: u64 = if pairs { 8 } else { 4 };
+        let unit: u64 = if pairs { u64::from(larp_shader::emit::LIST_ENTRY_BYTES) } else { 4 };
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let Some(heap) = (match self.heaps[0] {
@@ -7725,9 +7725,21 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        // A list of null slots for a table the shader reads at places its code
+        // fixes, taking the slots unclamped (`TablePlan::reach`), where no list of
+        // the table's is made: such a read finds the null slot, never bytes no
+        // entry is made of.
+        let null_list = |words: &mut Vec<u32>, starts: &mut Vec<Placed>, slot: u8, reach: u32| {
+            if reach != 0 {
+                let start = words.len();
+                words.resize(start + reach as usize, host.title_null());
+                starts.push(Placed { slot, source: Source::Own(start), len: reach as usize, chunk: 0, offset: 0 });
+            }
+        };
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                null_list(words, starts, slot, table_plan.reach);
                 continue;
             };
             // A table of another heap (samplers): as without lists, its
@@ -7741,6 +7753,7 @@ impl State {
                         self.table_entry(list, u, compute);
                     }
                 }
+                null_list(words, starts, slot, table_plan.reach);
                 continue;
             };
             #[cfg(feature = "diagnostics")]
@@ -7791,7 +7804,7 @@ impl State {
                 self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, pairs, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
-            let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
+            let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1)).max(table_plan.reach);
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
             twins.clear();
@@ -7946,7 +7959,7 @@ impl State {
                     unsafe {
                         match to {
                             Room::Words(to) => std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len),
-                            Room::Pairs(to) => write_pairs(from, to.add(at)),
+                            Room::Pairs(to) => write_entries(from, to.add(at)),
                         }
                     }
                 }
@@ -7980,9 +7993,9 @@ impl State {
             }
         };
         // The user-data dword the shader adds a table's bytes to: 32 bytes of the
-        // table are an entry, 4 bytes in the word form and 8 in the pair form.
+        // table are an entry, 4 bytes in the word form and 16 in the entry form.
         if !lone {
-            let times = if pairs { 4 } else { 8 };
+            let times = if pairs { 32 / u64::from(larp_shader::emit::LIST_ENTRY_BYTES) } else { 8 };
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * times) as u32)));
         }
         Some(host.gpu_handle(view))
@@ -8438,7 +8451,7 @@ impl State {
     }
 
     /// Room for `n` entries of lists in `list`'s scratch memory, in the word
-    /// form or (`pairs`) the pair form: the chunk they lie in (its buffer, as
+    /// form or (`pairs`) the entry form: the chunk they lie in (its buffer, as
     /// a number), their byte offset there and their CPU address. The chunk's raw view, what a stage reads its
     /// lists through (`t<SLOT_TABLES>`), is made at a single slot of the
     /// list's own when a list first lies in the chunk. None without scratch
@@ -8492,7 +8505,7 @@ impl State {
         unsafe {
             match to {
                 Room::Words(to) => std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()),
-                Room::Pairs(to) => write_pairs(words, to),
+                Room::Pairs(to) => write_entries(words, to),
             }
         }
         Some((chunk, offset))
@@ -12501,23 +12514,29 @@ mod table_word_tests {
         assert_eq!(table_word(heap_word), heap_word);
     }
 
-    /// The pair form a translated stage reads: each entry 8 bytes, the slot dword
-    /// first, as `larp_shader::emit::list_pair` makes them (the user-data dword
+    /// The entry form a translated stage reads: each entry 16 bytes, its four dwords
+    /// in order as `larp_shader::emit::list_entry` makes them (the user-data dword
     /// then names entry `k` at `32 * k` in both forms).
     #[test]
-    fn pairs_are_written_slot_first_as_list_pair_makes_them() {
-        let words = [0u32, 7, 999_999, larp_shader::emit::CONSTANTS_IN_HEAP | 3, larp_shader::emit::BYTES_IN_HEAP | 0x2000_0005];
-        let mut room = vec![0u64; words.len()];
-        // SAFETY: room for every entry, 8-byte aligned.
-        unsafe { super::write_pairs(&words, room.as_mut_ptr()) };
-        let dwords: Vec<u32> = room.iter().flat_map(|e| [*e as u32, (*e >> 32) as u32]).collect();
-        let heap_view = larp_shader::emit::heap_view_slot();
+    fn entries_are_written_in_order_as_list_entry_makes_them() {
+        use larp_shader::emit::{BYTES_IN_HEAP, CONSTANTS_IN_HEAP};
+        let words = [0u32, 7, 999_999, CONSTANTS_IN_HEAP | 3, BYTES_IN_HEAP | 0x2000_0005];
+        let mut room = vec![[0u32; 4]; words.len()];
+        // SAFETY: room for every entry.
+        unsafe { super::write_entries(&words, room.as_mut_ptr()) };
+        let (heap_view, null) = (larp_shader::emit::heap_view_slot(), larp_shader::emit::view_heap_limit());
+        let clamp = |v: u32| if null == 0 { v } else { v.min(null) };
         for (k, &w) in words.iter().enumerate() {
-            assert_eq!(dwords[2 * k..2 * k + 2], larp_shader::emit::list_pair(w, heap_view), "entry {k}");
+            assert_eq!(room[k], larp_shader::emit::list_entry(w, heap_view, null), "entry {k}");
         }
-        assert_eq!(dwords[2..4], [7, 0]);
-        assert_eq!(dwords[6..8], [larp_shader::emit::CONSTANTS_IN_HEAP | heap_view, 3 << 4]);
-        assert_eq!(dwords[8..10], [larp_shader::emit::BYTES_IN_HEAP | heap_view, 5 << 4 | 2 << 2]);
+        assert_eq!(room[1], [clamp(7), clamp(7), 0, 7]);
+        let pair = BYTES_IN_HEAP | heap_view;
+        assert_eq!(room[3], [clamp(pair), clamp(heap_view), 3 << 4, pair]);
+        assert_eq!(room[4], [clamp(pair), clamp(heap_view), 5 << 4 | 2 << 2, pair]);
+        // In memory, dword 0 first.
+        let bytes: Vec<u8> = room.iter().flatten().flat_map(|d| d.to_le_bytes()).collect();
+        assert_eq!(bytes[16..20], clamp(7).to_le_bytes());
+        assert_eq!(bytes[28..32], 7u32.to_le_bytes());
     }
 }
 

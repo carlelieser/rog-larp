@@ -714,6 +714,7 @@ mod tests {
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
                 list_pairs: true,
+                list_reach: l.list_reach,
             }
         }
 
@@ -776,6 +777,7 @@ mod tests {
                 constant_reads: Vec::new(),
                 slot_views: Vec::new(),
                 list_pairs: false,
+                list_reach: Vec::new(),
             }
         }
 

@@ -1473,8 +1473,10 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     *host = with;
     host.dxil = file.bytes.clone();
     // Its code reads its tables' lists in the word form, as the hand code was
-    // written for (`larp_shader::emit::SLOT_TABLES`), not the translation's pairs.
+    // written for (`larp_shader::emit::SLOT_TABLES`), not the translation's entries,
+    // and asks no list to reach further than the title's tables.
     host.list_pairs = false;
+    host.list_reach.clear();
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
@@ -1579,6 +1581,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         list_pairs: false,
+        list_reach: Vec::new(),
     };
     for p in &native.layout {
         match p.root {

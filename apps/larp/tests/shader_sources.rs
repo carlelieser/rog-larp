@@ -310,6 +310,7 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
         constant_reads: vec![],
         slot_views: vec![],
         list_pairs: false,
+        list_reach: Vec::new(),
     };
     for (lanes, amd) in [(32, false), (64, true)] {
         emit::set_host_amd(amd);
