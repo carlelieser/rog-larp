@@ -4404,6 +4404,11 @@ impl Module {
         let places = |every: bool| -> (Vec<bool>, Vec<bool>) {
         let mut place: Vec<bool> = (0..n as u32)
             .map(|i| {
+                // Only instructions in a block: one that left its block may name a
+                // function `drop_unused_functions` has since taken away.
+                if def_block[i as usize] == usize::MAX {
+                    return false;
+                }
                 let inst = &self.insts[i as usize];
                 let kind = match inst.op {
                     Op::Bin(..) | Op::Cast(..) => {
